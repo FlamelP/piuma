@@ -35,7 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -49,6 +49,13 @@ jobs:
           sudo apt-get install -y libasound2-dev libxkbcommon-x11-0 libwayland-dev fonts-noto-color-emoji fonts-noto-core ffmpeg xvfb libgl1-mesa-dri libegl1
       - run: cargo test --release
       - run: cargo build --release
+      - if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
       - run: pacchetti/linux.sh
       - name: Prova del pacchetto
         run: |
@@ -68,7 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal; rustup default stable
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -79,6 +86,13 @@ jobs:
             ${{ runner.os }}-
       - run: cargo test --release
       - run: cargo build --release
+      - if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
       - uses: actions/download-artifact@v4
         with: { name: emoji, path: emoji }
       - name: Pacchetto
@@ -112,7 +126,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -122,6 +136,13 @@ jobs:
             ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
             ${{ runner.os }}-
       - run: ./crea-app.sh --solo-app
+      - if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
       - run: |
           codesign --verify --strict target/nuova/Piuma.app
           mkdir -p target/dmg
