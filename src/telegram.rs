@@ -1,0 +1,1171 @@
+//! Telegram: chat, gruppi e canali. Leggere la cronologia non segna da solo i messaggi come letti.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use base64::prelude::BASE64_URL_SAFE_NO_PAD;
+use grammers_client::media::{Attribute, Media};
+use grammers_client::client::PasswordToken;
+use grammers_client::peer::{Peer, Role, User};
+use grammers_client::message::{InputMessage, InputReactions, Message};
+use grammers_client::update::Update;
+use grammers_client::{Client, InvocationError, SignInError, tl};
+use grammers_mtsender::{SenderPool, UpdatesConfiguration};
+use grammers_session::storages::MemorySession;
+use grammers_session::types::{DcOption, PeerId, PeerInfo, PeerKind, PeerRef, UpdateState, UpdatesState};
+use grammers_session::updates::UpdatesLike;
+use grammers_session::{Session, SessionData};
+use tokio::sync::mpsc;
+
+use crate::actions::{Action, kind_of, mime, picture_path, safe_name};
+use crate::hub::{GroupInfo, Hub, Member, Notice, Status};
+use crate::store::{self, Kind, Msg, Shelf, delivery, role};
+
+pub enum Command {
+    /// Risposta a una richiesta di accesso: numero, codice o password.
+    Input(String),
+    /// Al posto del codice da inquadrare.
+    UsePhone,
+    OpenChat(String),
+    Act(Action),
+}
+
+/// Persone e chat già incontrate: Telegram vuole la loro chiave d'accesso, non solo il numero.
+type Peers = Arc<Mutex<HashMap<String, PeerRef>>>;
+
+fn known(peers: &Peers, id: &str) -> Option<PeerRef> {
+    peers.lock().unwrap_or_else(|p| p.into_inner()).get(id).copied()
+}
+
+fn learn(peers: &Peers, id: String, peer: PeerRef) {
+    peers.lock().unwrap_or_else(|p| p.into_inner()).insert(id, peer);
+}
+
+fn bad_key() -> &'static str {
+    t!("Telegram non riconosce la chiave: controlla api_id e api_hash", "Telegram doesn't recognise the key: check api_id and api_hash")
+}
+const DIALOGS: usize = 300;
+const HISTORY: usize = 60;
+const MEMBERS: usize = 200;
+const GALLERY: usize = 90;
+
+pub async fn run(hub: Arc<Hub>, account: String, commands: mpsc::UnboundedReceiver<Command>) {
+    hub.set_status(&account, Status::Connecting);
+    if let Err(e) = connect(&hub, &account, commands).await {
+        hub.set_status(&account, Status::Error(format!("{e:#}")));
+    }
+}
+
+async fn connect(hub: &Arc<Hub>, account: &str, mut commands: mpsc::UnboundedReceiver<Command>) -> Result<()> {
+    let api_id: i32 = hub.store.setting("tg_api_id").context(t!("manca api_id", "api_id is missing"))?.parse()?;
+    let api_hash = hub.store.setting("tg_api_hash").context(t!("manca api_hash", "api_hash is missing"))?;
+    let path = hub.dir.join(format!("{account}.session.json"));
+    let session = Arc::new(load_session(&path)?);
+
+    let SenderPool { runner, mut updates, handle } = SenderPool::new(Arc::clone(&session), api_id);
+    let client = Client::new(handle.clone());
+    tokio::spawn(runner.run());
+
+    let authorized = match client.is_authorized().await {
+        // La chiave sbagliata si scopre già al primo contatto.
+        Err(e) if e.is("*API_ID_INVALID") => bail!(bad_key()),
+        other => other?,
+    };
+    if !authorized {
+        let password = loop {
+            match scan(hub, account, &client, (api_id, &api_hash), &mut updates, &mut commands).await? {
+                Scan::Done(auth) => {
+                    welcome(&client, session.as_ref(), *auth).await?;
+                    break None;
+                }
+                Scan::Password => {
+                    let tl::enums::account::Password::Password(password) = client.invoke(&tl::functions::account::GetPassword {}).await?;
+                    break Some(PasswordToken::new(password));
+                }
+                Scan::Elsewhere(dc) => {
+                    // L'account sta su un altro server di Telegram: ci si sposta e si chiede un codice nuovo.
+                    handle.disconnect_from_dc(session.home_dc_id()?);
+                    session.set_home_dc_id(dc.0).await?;
+                    match entered(client.invoke(&tl::functions::auth::ImportLoginToken { token: dc.1 }).await)? {
+                        Scan::Done(auth) => {
+                            welcome(&client, session.as_ref(), *auth).await?;
+                            break None;
+                        }
+                        Scan::Password => {
+                            let tl::enums::account::Password::Password(password) = client.invoke(&tl::functions::account::GetPassword {}).await?;
+                            break Some(PasswordToken::new(password));
+                        }
+                        _ => {}
+                    }
+                }
+                Scan::Phone => break by_phone(hub, account, &client, &api_hash, &mut commands).await?,
+                Scan::Shown(..) => {}
+            }
+        };
+        if let Some(password) = password {
+            unlock(hub, account, &client, password, &mut commands).await?;
+        }
+    }
+    save_session(&path, session.as_ref()).await?;
+
+    hub.set_status(account, Status::Syncing(t!("Scarico le chat…", "Downloading chats…").into()));
+    let peers = load_dialogs(hub, account, &client).await?;
+    save_session(&path, session.as_ref()).await?;
+    hub.set_status(account, Status::Online);
+
+    let mut updates = client
+        .stream_updates(updates, UpdatesConfiguration { catch_up: true })
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
+    // I testi partono nell'ordine in cui sono stati scritti, senza fermare quelli in arrivo.
+    let (texts, mut queue) = mpsc::unbounded_channel::<Action>();
+    let writer = Work { hub: hub.clone(), account: account.into(), client: client.clone(), peers: peers.clone() };
+    tokio::spawn(async move {
+        while let Some(action) = queue.recv().await {
+            writer.execute(action).await;
+        }
+    });
+    let mut autosave = tokio::time::interval(Duration::from_secs(60));
+    loop {
+        tokio::select! {
+            update = updates.next() => match update? {
+                update @ (Update::NewMessage(_) | Update::MessageEdited(_)) => {
+                    let fresh = matches!(update, Update::NewMessage(_));
+                    let (Update::NewMessage(message) | Update::MessageEdited(message)) = update else { continue };
+                    let chat = message.peer_id().to_string();
+                    if let Some(peer) = message.peer()
+                        && known(&peers, &chat).is_none()
+                    {
+                        if let Ok(Some(reference)) = peer.to_ref().await {
+                            learn(&peers, chat.clone(), reference);
+                        }
+                        let name = peer.name().unwrap_or_default().to_string();
+                        let role = role_of(peer);
+                        hub.save(account, hub.store.batch(|c| {
+                            store::put_chat(c, account, &chat, Some(&name), 0, None)?;
+                            store::put_role(c, account, &chat, role, "")
+                        }));
+                    }
+                    if let Some(mut msg) = convert(&message) {
+                        quoted(hub, account, &chat, &message, &mut msg);
+                        learn_sender(&peers, &message).await;
+                        hub.save(account, hub.store.batch(|c| {
+                            keep_sender(c, account, &message)?;
+                            store::put_message(c, account, &chat, &msg, true)?;
+                            if msg.edited { store::edit(c, account, &chat, &msg.id, &msg.text) } else { Ok(()) }
+                        }));
+                        if fresh && !msg.from_me {
+                            hub.incoming(account, &chat, &msg.id, msg.ts, &hub.store.name(account, &msg.sender), &msg.summary());
+                        }
+                    }
+                }
+                Update::MessageDeleted(gone) => {
+                    let channel = gone.channel_id().and_then(PeerId::channel).map(|id| id.to_string());
+                    let ids: Vec<_> = gone.messages().iter().map(|id| number(*id)).collect();
+                    hub.save(account, hub.store.forget_ids(account, channel.as_deref(), &ids));
+                }
+                Update::Raw(update) => progress(hub, account, &update.raw),
+                _ => {}
+            },
+            command = commands.recv() => match command {
+                Some(Command::OpenChat(chat)) => if let Some(peer) = known(&peers, &chat) {
+                    // Un errore su una chat non deve chiudere il collegamento.
+                    if let Err(e) = load_history(hub, account, &client, &peers, &chat, peer).await {
+                        eprintln!("telegram: cronologia non disponibile: {e:#}");
+                    }
+                },
+                Some(Command::Input(_) | Command::UsePhone) => {}
+                Some(Command::Act(action @ Action::Text { .. })) => drop(texts.send(action)),
+                Some(Command::Act(action)) => {
+                    let work = Work { hub: hub.clone(), account: account.into(), client: client.clone(), peers: peers.clone() };
+                    // Uno scaricamento lungo non deve fermare l'arrivo dei messaggi.
+                    tokio::spawn(async move { work.execute(action).await });
+                }
+                None => return Ok(()),
+            },
+            _ = autosave.tick() => {
+                updates.sync_update_state().await.map_err(|e| anyhow!("{e}"))?;
+                save_session(&path, session.as_ref()).await?;
+            }
+        }
+    }
+}
+
+/// Gli id crescono: a larghezza fissa restano ordinati anche come testo.
+fn number(id: i32) -> String {
+    format!("{id:010}")
+}
+
+/// Fin dove hanno letto gli altri, e fin dove si è letto da un altro dispositivo.
+fn progress(hub: &Hub, account: &str, update: &tl::enums::Update) {
+    use tl::enums::Update as U;
+    let channel = |id| PeerId::channel(id).map(|p| p.to_string()).unwrap_or_default();
+    let peer = |p: &tl::enums::Peer| PeerId::from(p).to_string();
+    let saved = match update {
+        U::ReadHistoryOutbox(u) => hub.store.read_up_to(account, &peer(&u.peer), &number(u.max_id)),
+        U::ReadChannelOutbox(u) => hub.store.read_up_to(account, &channel(u.channel_id), &number(u.max_id)),
+        U::ReadHistoryInbox(u) => hub.store.set_unread(account, &peer(&u.peer), u.still_unread_count.into()),
+        U::ReadChannelInbox(u) => hub.store.set_unread(account, &channel(u.channel_id), u.still_unread_count.into()),
+        _ => return,
+    };
+    hub.save(account, saved);
+}
+
+/// Il messaggio a cui si risponde, se è già in archivio.
+fn quoted(hub: &Hub, account: &str, chat: &str, message: &Message, msg: &mut Msg) {
+    if let Some(id) = message.reply_to_message_id()
+        && let Some(original) = hub.store.message(account, chat, &number(id))
+    {
+        msg.quote_text = original.summary();
+        msg.quote_sender = if original.from_me { store::ME.into() } else { original.sender };
+        msg.quote_id = original.id;
+    }
+}
+
+async fn ask(hub: &Hub, account: &str, status: Status, commands: &mut mpsc::UnboundedReceiver<Command>) -> Result<String> {
+    hub.set_status(account, status);
+    loop {
+        match commands.recv().await.context(t!("accesso annullato", "sign-in cancelled"))? {
+            Command::Input(text) if !text.trim().is_empty() => {
+                hub.set_status(account, Status::Connecting);
+                return Ok(text.trim().to_string());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A che punto è l'accesso con il codice da inquadrare.
+enum Scan {
+    Done(Box<tl::types::auth::Authorization>),
+    /// Ha la verifica in due passaggi.
+    Password,
+    Elsewhere((i32, Vec<u8>)),
+    /// Il codice da mostrare e quando scade.
+    Shown(Vec<u8>, i32),
+    Phone,
+}
+
+fn entered(answer: Result<tl::enums::auth::LoginToken, InvocationError>) -> Result<Scan> {
+    use tl::enums::auth::{Authorization, LoginToken};
+    Ok(match answer {
+        Ok(LoginToken::Token(t)) => Scan::Shown(t.token, t.expires),
+        Ok(LoginToken::MigrateTo(t)) => Scan::Elsewhere((t.dc_id, t.token)),
+        Ok(LoginToken::Success(t)) => match t.authorization {
+            Authorization::Authorization(auth) => Scan::Done(Box::new(auth)),
+            Authorization::SignUpRequired(_) => bail!(t!("Questo numero non ha ancora un account Telegram", "This number doesn't have a Telegram account yet")),
+        },
+        Err(e) if e.is("SESSION_PASSWORD_NEEDED") => Scan::Password,
+        Err(e) if e.is("*API_ID_INVALID") => bail!(bad_key()),
+        Err(e) => bail!("{e}"),
+    })
+}
+
+/// Mostra il codice e lo rinnova finché qualcuno lo inquadra.
+async fn scan(
+    hub: &Hub,
+    account: &str,
+    client: &Client,
+    (api_id, api_hash): (i32, &str),
+    updates: &mut mpsc::Receiver<UpdatesLike>,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+) -> Result<Scan> {
+    loop {
+        let request = tl::functions::auth::ExportLoginToken { api_id, api_hash: api_hash.into(), except_ids: Vec::new() };
+        let (token, expires) = match entered(client.invoke(&request).await)? {
+            Scan::Shown(token, expires) => (token, expires),
+            other => return Ok(other),
+        };
+        hub.set_status(account, Status::Qr(login_link(&token)));
+        let left = (i64::from(expires) - jiff::Timestamp::now().as_second()).clamp(5, 30);
+        let expired = tokio::time::sleep(Duration::from_secs(left as u64));
+        tokio::pin!(expired);
+        loop {
+            tokio::select! {
+                () = &mut expired => break,
+                update = updates.recv() => if scanned(&update.context(t!("collegamento interrotto", "connection interrupted"))?) { break },
+                command = commands.recv() => match command.context(t!("accesso annullato", "sign-in cancelled"))? {
+                    Command::UsePhone => return Ok(Scan::Phone),
+                    _ => {}
+                },
+            }
+        }
+    }
+}
+
+fn login_link(token: &[u8]) -> String {
+    format!("tg://login?token={}", BASE64_URL_SAFE_NO_PAD.encode(token))
+}
+
+/// Telegram avvisa appena il telefono conferma.
+fn scanned(update: &UpdatesLike) -> bool {
+    use tl::enums::{Update::LoginToken, Updates};
+    match update {
+        UpdatesLike::Updates(Updates::UpdateShort(short)) => matches!(short.update, LoginToken),
+        UpdatesLike::Updates(Updates::Updates(all)) => all.updates.iter().any(|u| matches!(u, LoginToken)),
+        UpdatesLike::Updates(Updates::Combined(all)) => all.updates.iter().any(|u| matches!(u, LoginToken)),
+        _ => false,
+    }
+}
+
+/// Ciò che la libreria fa da sola con il numero di telefono: ricordare chi siamo e da dove riprendere.
+async fn welcome(client: &Client, session: &PersistentSession, auth: tl::types::auth::Authorization) -> Result<()> {
+    let state = client.invoke(&tl::functions::updates::GetState {}).await.ok();
+    let user = User::from_raw(client, auth.user);
+    let reference = user.to_ref().await.map_err(|e| anyhow!("{e}"))?.context(t!("account senza chiave", "account without a key"))?;
+    let me = PeerInfo::User { id: user.id().bare_id().context(t!("account senza numero", "account without a number"))?, auth: Some(reference.auth), bot: Some(user.is_bot()), is_self: Some(true) };
+    session.cache_peer(me).await?;
+    if let Some(tl::enums::updates::State::State(s)) = state {
+        session.set_update_state(UpdateState::All(UpdatesState { pts: s.pts, qts: s.qts, date: s.date, seq: s.seq, channels: Vec::new() })).await?;
+    }
+    Ok(())
+}
+
+/// Con il numero e il codice ricevuto. Restituisce la password da chiedere, se c'è.
+async fn by_phone(
+    hub: &Hub,
+    account: &str,
+    client: &Client,
+    api_hash: &str,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+) -> Result<Option<PasswordToken>> {
+    let phone = ask(hub, account, Status::NeedPhone, commands).await?;
+    let token = client.request_login_code(&phone, api_hash).await?;
+    loop {
+        let code = ask(hub, account, Status::NeedCode, commands).await?;
+        match client.sign_in(&token, &code).await {
+            Ok(_) => return Ok(None),
+            Err(SignInError::PasswordRequired(password)) => return Ok(Some(password)),
+            Err(SignInError::InvalidCode) => {} // si richiede di nuovo
+            Err(e) => return Err(anyhow!("{e}")),
+        }
+    }
+}
+
+async fn unlock(
+    hub: &Hub,
+    account: &str,
+    client: &Client,
+    mut password: PasswordToken,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+) -> Result<()> {
+    loop {
+        let hint = password.hint().unwrap_or_default().to_string();
+        let answer = ask(hub, account, Status::NeedPassword(hint), commands).await?;
+        match client.check_password(password, answer).await {
+            Ok(_) => return Ok(()),
+            Err(SignInError::InvalidPassword(again)) => password = again,
+            Err(e) => return Err(anyhow!("{e}")),
+        }
+    }
+}
+
+async fn load_dialogs(hub: &Hub, account: &str, client: &Client) -> Result<Peers> {
+    let peers = Peers::default();
+    let mut dialogs = client.iter_dialogs().limit(DIALOGS);
+    while let Some(dialog) = dialogs.next().await? {
+        let id = dialog.peer_id().to_string();
+        learn(&peers, id.clone(), dialog.peer_ref());
+        let mut unread = None;
+        let mut read = 0;
+        let (mut pinned, mut archived, mut muted) = (false, false, 0);
+        if let tl::enums::Dialog::Dialog(d) = &dialog.raw {
+            unread = Some(i64::from(d.unread_count));
+            read = d.read_outbox_max_id;
+            pinned = d.pinned;
+            archived = d.folder_id == Some(1);
+            let tl::enums::PeerNotifySettings::Settings(notify) = &d.notify_settings;
+            muted = muted_until(notify.mute_until.unwrap_or(0));
+        }
+        let role = role_of(dialog.peer());
+        let title = dialog.peer().name().unwrap_or_default().to_string();
+        let last = dialog.last_message.as_ref().and_then(convert);
+        let saved = hub.store.batch(|c| {
+            if let Some(message) = &dialog.last_message {
+                keep_sender(c, account, message)?;
+            }
+            if let Some(msg) = &last {
+                store::put_message(c, account, &id, msg, false)?;
+            }
+            store::put_chat(c, account, &id, Some(&title), 0, unread)?;
+            store::put_role(c, account, &id, role, "")
+        });
+        hub.save(account, saved);
+        hub.save(account, hub.store.read_up_to(account, &id, &number(read)));
+        hub.save(account, hub.store.set_pinned(account, &id, pinned));
+        hub.save(account, hub.store.set_archived(account, &id, archived));
+        hub.save(account, hub.store.set_muted(account, &id, muted));
+    }
+    Ok(peers)
+}
+
+async fn load_history(hub: &Hub, account: &str, client: &Client, peers: &Peers, chat: &str, peer: PeerRef) -> Result<()> {
+    let mut history = client.iter_messages(peer).limit(HISTORY);
+    let mut found = Vec::new();
+    while let Some(message) = history.next().await? {
+        learn_sender(peers, &message).await;
+        found.push(message);
+    }
+    hub.save(
+        account,
+        hub.store.batch(|c| {
+            for message in &found {
+                keep_sender(c, account, message)?;
+                if let Some(msg) = convert(message) {
+                    store::put_message(c, account, chat, &msg, false)?;
+                }
+            }
+            Ok(())
+        }),
+    );
+    // Con tutti i messaggi in archivio si trovano anche quelli a cui si risponde.
+    for message in &found {
+        let mut msg = Msg::default();
+        quoted(hub, account, chat, message, &mut msg);
+        if !msg.quote_id.is_empty() {
+            hub.save(account, hub.store.set_quote(account, chat, &number(message.id()), &msg));
+        }
+    }
+    Ok(())
+}
+
+async fn learn_sender(peers: &Peers, message: &Message) {
+    if let Some(peer) = message.sender()
+        && known(peers, &peer.id().to_string()).is_none()
+        && let Ok(Some(reference)) = peer.to_ref().await
+    {
+        learn(peers, peer.id().to_string(), reference);
+    }
+}
+
+fn keep_sender(c: &rusqlite::Connection, account: &str, message: &Message) -> rusqlite::Result<()> {
+    match message.sender() {
+        Some(peer) => store::put_name(c, account, &peer.id().to_string(), peer.name().unwrap_or_default(), 1),
+        None => Ok(()),
+    }
+}
+
+fn role_of(peer: &Peer) -> i64 {
+    match peer {
+        Peer::Group(_) => role::TELEGRAM_GROUP,
+        Peer::Channel(_) => role::TELEGRAM_CHANNEL,
+        _ => role::PLAIN,
+    }
+}
+
+/// Telegram indica "per sempre" con una data lontanissima.
+fn muted_until(seconds: i32) -> i64 {
+    if seconds == i32::MAX { -1 } else { i64::from(seconds) * 1000 }
+}
+
+struct Work {
+    hub: Arc<Hub>,
+    account: String,
+    client: Client,
+    peers: Peers,
+}
+
+impl Work {
+    async fn execute(&self, action: Action) {
+        // Le foto del profilo si chiedono da sole: se mancano restano le iniziali.
+        let quiet = matches!(action, Action::Picture { .. } | Action::Gallery { .. } | Action::Info { .. } | Action::Read { .. } | Action::Typing { .. } | Action::Download { auto: true, .. });
+        let silent = matches!(action, Action::Typing { .. } | Action::ShowOnline { .. });
+        match self.act(action).await {
+            Ok(()) if silent => {}
+            Ok(()) => self.hub.changed(),
+            Err(e) if quiet => eprintln!("telegram: {e:#}"),
+            Err(e) => self.hub.notify(Notice::Failed(format!("Telegram: {}", human(&e)))),
+        }
+    }
+
+    /// Mostra subito il messaggio come in attesa; quando Telegram risponde prende il suo numero vero.
+    async fn deliver(&self, chat: &str, message: InputMessage, mut waiting: Msg, quote: Option<&str>) -> Result<()> {
+        let (store, account) = (&self.hub.store, self.account.as_str());
+        waiting.id = format!("in-attesa-{}", jiff::Timestamp::now().as_nanosecond());
+        waiting.ts = jiff::Timestamp::now().as_second();
+        waiting.from_me = true;
+        waiting.status = delivery::PENDING;
+        let original = quote.and_then(|id| store.message(account, chat, id));
+        if let Some(original) = original {
+            waiting.quote_text = original.summary();
+            waiting.quote_sender = if original.from_me { store::ME.into() } else { original.sender };
+            waiting.quote_id = original.id;
+        }
+        store.put_message(account, chat, &waiting, false)?;
+        self.hub.changed();
+        let reply = quote.and_then(|id| id.parse().ok());
+        let sent = async { anyhow::Ok(self.client.send_message(self.peer(chat)?, message.reply_to(reply)).await?) }.await;
+        match sent {
+            Ok(message) => {
+                let place = waiting.id.clone();
+                (waiting.id, waiting.ts, waiting.status) = (number(message.id()), message.date().as_second(), delivery::SENT);
+                store.batch(|c| {
+                    store::put_message(c, account, chat, &waiting, false)?;
+                    c.execute("DELETE FROM messages WHERE account=?1 AND chat=?2 AND id=?3", [account, chat, &place])?;
+                    Ok(())
+                })
+            }
+            Err(e) => {
+                store.fail(account, chat, &waiting.id)?;
+                Err(e)
+            }
+        }
+    }
+
+    async fn file(&self, path: &Path, caption: &str, as_document: bool) -> Result<(InputMessage, Kind)> {
+        let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let kind = if as_document { Kind::Document } else { kind_of(&extension) };
+        let uploaded = self.client.upload_file(path).await.context(t!("file non caricato", "file not uploaded"))?;
+        let message = InputMessage::new().text(caption);
+        let message = match kind {
+            // Le GIF qui restano com'è il file: Telegram le anima da sé.
+            Kind::Image if extension != "gif" => message.photo(uploaded),
+            Kind::Video => {
+                let source = path.to_path_buf();
+                let frame = tokio::task::spawn_blocking(move || crate::video::still(&source)).await?;
+                let (w, h) = frame.map_or((0, 0), |f| (f.width() as i32, f.height() as i32));
+                message.document(uploaded).mime_type(mime(&extension)).attribute(Attribute::Video {
+                    round_message: false,
+                    supports_streaming: true,
+                    duration: Duration::ZERO,
+                    w,
+                    h,
+                })
+            }
+            _ => message.document(uploaded).mime_type(mime(&extension)),
+        };
+        Ok((message, kind))
+    }
+
+    fn peer(&self, id: &str) -> Result<PeerRef> {
+        known(&self.peers, id).context(t!("persona o chat non ancora caricata", "person or chat not loaded yet"))
+    }
+
+    async fn act(&self, action: Action) -> Result<()> {
+        let (client, store, account) = (&self.client, &self.hub.store, self.account.as_str());
+        match action {
+            Action::Info { chat } => self.info(&chat).await?,
+            Action::Open { .. } => {}
+            Action::Text { chat, text, quote, mentions, .. } => {
+                let message = InputMessage::new().text(text.as_str()).fmt_entities(tags(&text, &mentions));
+                self.deliver(&chat, message, Msg { text, ..Default::default() }, quote.as_deref()).await?;
+            }
+            Action::File { chat, path, caption, as_document, quote, mentions, .. } => {
+                let (message, kind) = self.file(&path, &caption, as_document).await?;
+                let message = message.fmt_entities(tags(&caption, &mentions));
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let text = if caption.is_empty() && kind == Kind::Document { name } else { caption };
+                self.deliver(&chat, message, Msg { text, kind, file: path.to_string_lossy().into(), ..Default::default() }, quote.as_deref()).await?;
+            }
+            Action::Voice { chat, path, seconds, waveform } => {
+                let uploaded = client.upload_file(&path).await.context(t!("vocale non caricato", "voice message not uploaded"))?;
+                let voice = Attribute::Voice { duration: Duration::from_secs(seconds.into()), waveform: Some(five_bits(&waveform)) };
+                let message = InputMessage::new().document(uploaded).mime_type("audio/ogg").attribute(voice);
+                let text = format!("{}:{:02}", seconds / 60, seconds % 60);
+                self.deliver(&chat, message, Msg { text, kind: Kind::Voice, file: path.to_string_lossy().into(), ..Default::default() }, None).await?;
+            }
+            Action::Edit { chat, id, text } => {
+                client.edit_message(self.peer(&chat)?, id.parse()?, InputMessage::new().text(text.as_str())).await?;
+                store.edit(account, &chat, &id, &text)?;
+            }
+            Action::Revoke { chat, id } => {
+                client.delete_messages(self.peer(&chat)?, &[id.parse()?]).await?;
+                store.forget_message(account, &chat, &id)?;
+            }
+            Action::DeleteForMe { chat, id } => {
+                // Un messaggio mai partito esiste solo qui.
+                if let Ok(number) = id.parse::<i32>() {
+                    if self.peer(&chat)?.id.kind() == PeerKind::Channel {
+                        bail!(t!("in questo gruppo un messaggio si può eliminare solo per tutti", "in this group a message can only be deleted for everyone"));
+                    }
+                    client.invoke(&tl::functions::messages::DeleteMessages { revoke: false, id: vec![number] }).await?;
+                }
+                store.forget_message(account, &chat, &id)?;
+            }
+            Action::React { chat, id, emoji } => {
+                let reaction = if emoji.is_empty() { InputReactions::remove() } else { emoji.trim_end_matches('\u{fe0f}').into() };
+                client.send_reactions(self.peer(&chat)?, id.parse()?, reaction).await?;
+                store.react(account, &chat, &id, store::ME, &emoji)?;
+            }
+            Action::Forward { chat, id, to } => {
+                for target in &to {
+                    let sent = client.forward_messages(self.peer(target)?, &[id.parse()?], self.peer(&chat)?).await?;
+                    for msg in sent.iter().flatten().filter_map(convert) {
+                        store.put_message(account, target, &msg, false)?;
+                    }
+                }
+                self.hub.notify(Notice::Done(t!("Messaggio inoltrato", "Message forwarded").into()));
+            }
+            Action::PinMessage { chat, id } => {
+                client.pin_message(self.peer(&chat)?, id.parse()?).await?;
+                self.hub.notify(Notice::Done(t!("Messaggio fissato nella chat", "Message pinned in the chat").into()));
+            }
+            Action::Read { chat } => {
+                store.set_unread(account, &chat, 0)?;
+                self.hub.changed();
+                let peer = self.peer(&chat)?;
+                client.mark_as_read(peer).await?;
+                let dialog = tl::types::InputDialogPeer { peer: (&peer).into() }.into();
+                client.invoke(&tl::functions::messages::MarkDialogUnread { unread: false, parent_peer: None, peer: dialog }).await?;
+            }
+            Action::MarkUnread { chat } => {
+                let dialog = tl::types::InputDialogPeer { peer: (&self.peer(&chat)?).into() }.into();
+                client.invoke(&tl::functions::messages::MarkDialogUnread { unread: true, parent_peer: None, peer: dialog }).await?;
+                store.set_unread(account, &chat, -1)?;
+            }
+            Action::ShowOnline { on } => {
+                client.invoke(&tl::functions::account::UpdateStatus { offline: !on }).await?;
+            }
+            Action::Typing { chat, on } => {
+                let action = if on { tl::enums::SendMessageAction::SendMessageTypingAction } else { tl::enums::SendMessageAction::SendMessageCancelAction };
+                client.invoke(&tl::functions::messages::SetTyping { peer: (&self.peer(&chat)?).into(), top_msg_id: None, action }).await?;
+            }
+            Action::Block { chat, on } => {
+                let id = (&self.peer(&chat)?).into();
+                if on {
+                    client.invoke(&tl::functions::contacts::Block { my_stories_from: false, id }).await?;
+                } else {
+                    client.invoke(&tl::functions::contacts::Unblock { my_stories_from: false, id }).await?;
+                }
+                self.hub.update_live(account, &chat, |live| live.blocked = on);
+            }
+            Action::Picture { chat } => {
+                let peer = client.resolve_peer(self.peer(&chat)?).await?;
+                if let Some(photo) = peer.photo(false).await? {
+                    self.fetch(&photo, picture_path(&self.hub, account, &chat)?).await?;
+                }
+            }
+            Action::Download { chat, id, .. } => {
+                let number: i32 = id.parse()?;
+                let found = client.get_messages_by_id(self.peer(&chat)?, &[number]).await?;
+                let message = found.into_iter().flatten().next().context(t!("il messaggio non c'è più", "the message is gone"))?;
+                let media = message.media().context(t!("questo messaggio non contiene file", "this message has no file"))?;
+                let extension = match &media {
+                    Media::Photo(_) => "jpg".to_string(),
+                    Media::Sticker(_) => "webp".to_string(),
+                    Media::Document(d) => Path::new(d.name().unwrap_or_default())
+                        .extension()
+                        .map(|e| e.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| extension_of(d.mime_type().unwrap_or_default()).to_string()),
+                    _ => bail!(t!("questo messaggio non contiene file", "this message has no file")),
+                };
+                let name = format!("{}-{}.{}", safe_name(&chat), safe_name(&id), safe_name(&extension));
+                let path = self.hub.media_dir(account)?.join(name);
+                self.fetch(&media, path.clone()).await?;
+                store.set_file(account, &chat, &id, &path.to_string_lossy())?;
+            }
+            Action::Gallery { chat, shelf } => {
+                let filter = match shelf {
+                    Shelf::Media => tl::enums::MessagesFilter::InputMessagesFilterPhotoVideo,
+                    Shelf::Documents => tl::enums::MessagesFilter::InputMessagesFilterDocument,
+                    Shelf::Links => tl::enums::MessagesFilter::InputMessagesFilterUrl,
+                };
+                let mut search = client.search_messages(self.peer(&chat)?).filter(filter).limit(GALLERY);
+                let mut found = Vec::new();
+                while let Some(message) = search.next().await? {
+                    found.push(message);
+                }
+                store.batch(|c| {
+                    for message in &found {
+                        keep_sender(c, account, message)?;
+                        if let Some(msg) = convert(message) {
+                            store::put_loose(c, account, &chat, &msg)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            Action::NewChat { phone: id } => {
+                let name = store.name(account, &id);
+                store.batch(|c| store::put_chat(c, account, &id, Some(&name), jiff::Timestamp::now().as_second(), None))?;
+                self.hub.notify(Notice::Open { account: account.into(), chat: id });
+            }
+            Action::Mute { chat, hours } => {
+                let until = match hours {
+                    None => i32::MAX,
+                    Some(0) => 0,
+                    Some(hours) => i32::try_from(jiff::Timestamp::now().as_second() + hours * 3600)?,
+                };
+                let settings = tl::types::InputPeerNotifySettings {
+                    show_previews: None,
+                    silent: None,
+                    mute_until: Some(until),
+                    sound: None,
+                    stories_muted: None,
+                    stories_hide_sender: None,
+                    stories_sound: None,
+                };
+                let peer = tl::enums::InputNotifyPeer::Peer(tl::types::InputNotifyPeer { peer: (&self.peer(&chat)?).into() });
+                client.invoke(&tl::functions::account::UpdateNotifySettings { peer, settings: settings.into() }).await?;
+                store.set_muted(account, &chat, muted_until(until))?;
+            }
+            Action::PinChat { chat, on } => {
+                let peer = tl::enums::InputDialogPeer::Peer(tl::types::InputDialogPeer { peer: (&self.peer(&chat)?).into() });
+                client.invoke(&tl::functions::messages::ToggleDialogPin { pinned: on, peer }).await?;
+                store.set_pinned(account, &chat, on)?;
+            }
+            Action::Archive { chat, on } => {
+                let folder = tl::types::InputFolderPeer { peer: (&self.peer(&chat)?).into(), folder_id: i32::from(on) };
+                client.invoke(&tl::functions::folders::EditPeerFolders { folder_peers: vec![folder.into()] }).await?;
+                store.set_archived(account, &chat, on)?;
+            }
+            Action::Rename { chat, name } => {
+                let peer = self.peer(&chat)?;
+                if peer.id.kind() == PeerKind::Channel {
+                    client.invoke(&tl::functions::channels::EditTitle { channel: (&peer).into(), title: name.clone() }).await?;
+                } else {
+                    let chat_id = peer.id.bare_id_unchecked();
+                    client.invoke(&tl::functions::messages::EditChatTitle { chat_id, title: name.clone() }).await?;
+                }
+                store.batch(|c| store::put_chat(c, account, &chat, Some(&name), 0, None))?;
+            }
+            Action::Describe { chat, text } => {
+                let peer = (&self.peer(&chat)?).into();
+                client.invoke(&tl::functions::messages::EditChatAbout { peer, about: text }).await?;
+                self.info(&chat).await?;
+            }
+            Action::RemoveMember { chat, id } => {
+                client.kick_participant(self.peer(&chat)?, self.peer(&id)?).await?;
+                self.info(&chat).await?;
+            }
+            Action::SetAdmin { chat, id, on } => {
+                let (peer, person) = (self.peer(&chat)?, self.peer(&id)?);
+                if peer.id.kind() == PeerKind::Channel {
+                    let mut rights = client.set_admin_rights(peer, person);
+                    if on {
+                        rights = rights.change_info(true).delete_messages(true).ban_users(true).invite_users(true).pin_messages(true).manage_call(true);
+                    }
+                    rights.await?;
+                } else {
+                    let request = tl::functions::messages::EditChatAdmin { chat_id: peer.id.bare_id_unchecked(), user_id: (&person).into(), is_admin: on };
+                    client.invoke(&request).await?;
+                }
+                self.info(&chat).await?;
+            }
+            Action::InviteLink { chat, reset } => {
+                let request = tl::functions::messages::ExportChatInvite {
+                    legacy_revoke_permanent: reset,
+                    request_needed: false,
+                    peer: (&self.peer(&chat)?).into(),
+                    expire_date: None,
+                    usage_limit: None,
+                    title: None,
+                    subscription_pricing: None,
+                };
+                if let tl::enums::ExportedChatInvite::ChatInviteExported(invite) = client.invoke(&request).await? {
+                    self.hub.update_live(account, &chat, |live| live.group.get_or_insert_default().invite = invite.link);
+                }
+            }
+            Action::Leave { chat } | Action::LeaveChannel { chat } => {
+                let peer = self.peer(&chat)?;
+                if peer.id.kind() == PeerKind::Channel {
+                    client.invoke(&tl::functions::channels::LeaveChannel { channel: (&peer).into() }).await?;
+                } else {
+                    let request = tl::functions::messages::DeleteChatUser {
+                        revoke_history: false,
+                        chat_id: peer.id.bare_id_unchecked(),
+                        user_id: tl::enums::InputUser::UserSelf,
+                    };
+                    client.invoke(&request).await?;
+                }
+                store.clear_chat(account, &chat, true)?;
+                self.hub.notify(Notice::Done(t!("Sei uscito", "You left").into()));
+            }
+            _ => bail!(t!("questa azione non è ancora disponibile", "this action isn't available yet")),
+        }
+        Ok(())
+    }
+
+    /// Scarica su un file provvisorio: se si interrompe non resta una foto a metà.
+    async fn fetch<D: grammers_client::media::Downloadable>(&self, item: &D, path: PathBuf) -> Result<()> {
+        let partial = path.with_extension("part");
+        if let Err(e) = self.client.download_media(item, &partial).await {
+            let _ = std::fs::remove_file(&partial);
+            return Err(e.into());
+        }
+        std::fs::rename(&partial, &path)?;
+        Ok(())
+    }
+
+    async fn info(&self, chat: &str) -> Result<()> {
+        let peer = self.peer(chat)?;
+        let (full, chats) = match peer.id.kind() {
+            PeerKind::Channel => {
+                let tl::enums::messages::ChatFull::Full(found) =
+                    self.client.invoke(&tl::functions::channels::GetFullChannel { channel: (&peer).into() }).await?;
+                (found.full_chat, found.chats)
+            }
+            PeerKind::Chat => {
+                let tl::enums::messages::ChatFull::Full(found) =
+                    self.client.invoke(&tl::functions::messages::GetFullChat { chat_id: peer.id.bare_id_unchecked() }).await?;
+                (found.full_chat, found.chats)
+            }
+            _ => {
+                let tl::enums::users::UserFull::Full(found) =
+                    self.client.invoke(&tl::functions::users::GetFullUser { id: (&peer).into() }).await?;
+                let tl::enums::UserFull::Full(user) = found.full_user;
+                self.hub.update_live(&self.account, chat, |live| {
+                    live.about = user.about.unwrap_or_default();
+                    live.blocked = user.blocked;
+                });
+                return Ok(());
+            }
+        };
+        let mut info = GroupInfo::default();
+        let number = peer.id.bare_id_unchecked();
+        for found in &chats {
+            match found {
+                tl::enums::Chat::Channel(c) if c.id == number => info.i_am_admin = c.creator || c.admin_rights.is_some(),
+                tl::enums::Chat::Chat(c) if c.id == number => info.i_am_admin = c.creator || c.admin_rights.is_some(),
+                _ => {}
+            }
+        }
+        // Su Telegram chi non amministra di solito non può cambiare nome e descrizione.
+        info.only_admins_edit = true;
+        let invite = match full {
+            tl::enums::ChatFull::ChannelFull(c) => {
+                info.description = c.about;
+                info.total = c.participants_count.unwrap_or(0) as usize;
+                c.exported_invite
+            }
+            tl::enums::ChatFull::Full(c) => {
+                info.description = c.about;
+                c.exported_invite
+            }
+            _ => None,
+        };
+        if let Some(tl::enums::ExportedChatInvite::ChatInviteExported(invite)) = invite {
+            info.invite = invite.link;
+        }
+        // Nei canali, e in certi gruppi, l'elenco lo vedono solo gli amministratori: il resto del pannello serve lo stesso.
+        let mut people = self.client.iter_participants(peer);
+        while info.members.len() < MEMBERS
+            && let Ok(Some(person)) = people.next().await
+        {
+            let id = person.user.id().to_string();
+            if let Ok(Some(reference)) = person.user.to_ref().await {
+                learn(&self.peers, id.clone(), reference);
+            }
+            let name = [person.user.first_name(), person.user.last_name()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+            info.members.push(Member {
+                me: person.user.is_self(),
+                name: if person.user.is_self() { t!("Tu", "You").into() } else if name.is_empty() { t!("Account eliminato", "Deleted account").into() } else { name },
+                admin: matches!(person.role, Role::Creator(_) | Role::Admin(_)),
+                address: id.clone(),
+                id,
+            });
+        }
+        self.hub.store.batch(|c| {
+            info.members.iter().filter(|m| !m.me).try_for_each(|m| store::put_name(c, &self.account, &m.id, &m.name, 1))
+        })?;
+        info.total = info.total.max(info.members.len());
+        info.members.sort_by_key(|m| (!m.me, !m.admin, m.name.to_lowercase()));
+        self.hub.update_live(&self.account, chat, |live| live.group = Some(info));
+        Ok(())
+    }
+}
+
+/// Gli errori che capitano scrivendo, in parole normali.
+fn human(e: &anyhow::Error) -> String {
+    let text = format!("{e:#}");
+    let known = [
+        ("CHAT_WRITE_FORBIDDEN", t!("in questa chat non puoi scrivere", "you can't write in this chat")),
+        ("CHAT_SEND_", t!("gli amministratori non permettono di inviare questo", "admins don't allow sending this")),
+        ("USER_BANNED_IN_CHANNEL", t!("Telegram ti impedisce di scrivere nei gruppi pubblici", "Telegram is keeping you from writing in public groups")),
+        ("CHAT_ADMIN_REQUIRED", t!("serve essere amministratore", "you need to be an admin")),
+        ("REACTION_INVALID", t!("questa reazione non è ammessa qui", "this reaction isn't allowed here")),
+        ("MESSAGE_EDIT_TIME_EXPIRED", t!("è passato troppo tempo per modificarlo", "it's too late to edit it")),
+        ("MESSAGE_NOT_MODIFIED", t!("il testo è uguale a prima", "the text is the same as before")),
+        ("FLOOD_WAIT", t!("troppi invii in poco tempo: riprova tra qualche minuto", "too many messages in a short time: try again in a few minutes")),
+        ("SLOWMODE_WAIT", t!("in questo gruppo si scrive un messaggio alla volta: aspetta un po'", "slow mode is on in this group: wait a little")),
+        ("PEER_FLOOD", t!("troppi messaggi a persone nuove: Telegram ti ha limitato per un po'", "too many messages to new people: Telegram limited you for a while")),
+    ];
+    known.iter().find(|(code, _)| text.contains(code)).map_or(text.clone(), |(_, plain)| plain.to_string())
+}
+
+/// Le persone taggate: "nome<US>numero", da cercare nel testo. Telegram conta in unità UTF-16.
+fn tags(text: &str, mentions: &[String]) -> Vec<tl::enums::MessageEntity> {
+    let mut found: Vec<tl::types::MessageEntityMentionName> = Vec::new();
+    for (name, id) in mentions.iter().filter_map(|m| m.split_once('\u{1f}')) {
+        let (Ok(user_id), shown) = (id.parse(), format!("@{name}")) else { continue };
+        for (at, _) in text.match_indices(&shown) {
+            let offset = text[..at].encode_utf16().count() as i32;
+            // "@Anna" non deve prendersi un pezzo di "@Anna Rossi", che viene prima perché più lungo.
+            if found.iter().all(|f| offset < f.offset || offset >= f.offset + f.length) {
+                found.push(tl::types::MessageEntityMentionName { offset, length: shown.encode_utf16().count() as i32, user_id });
+            }
+        }
+    }
+    found.sort_by_key(|f| f.offset);
+    found.into_iter().map(Into::into).collect()
+}
+
+/// L'onda di un vocale: Telegram la vuole a cinque bit per valore, uno in fila all'altro.
+fn five_bits(wave: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; (wave.len() * 5).div_ceil(8)];
+    for (index, value) in wave.iter().enumerate() {
+        let level = u16::from((*value).min(100)) * 31 / 100;
+        let (byte, shift) = (index * 5 / 8, index * 5 % 8);
+        let bits = level << shift;
+        out[byte] |= bits as u8;
+        if bits > 0xFF {
+            out[byte + 1] |= (bits >> 8) as u8;
+        }
+    }
+    out
+}
+
+fn extension_of(mime: &str) -> &'static str {
+    match mime {
+        "video/mp4" => "mp4",
+        "video/quicktime" => "mov",
+        "audio/ogg" => "ogg",
+        "audio/mpeg" => "mp3",
+        "audio/mp4" => "m4a",
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "application/pdf" => "pdf",
+        _ => "bin",
+    }
+}
+
+/// Telegram manda video, vocali e musica come documenti: a distinguerli è il tipo.
+fn document_kind(mime: &str) -> Kind {
+    match mime {
+        "audio/ogg" => Kind::Voice,
+        m if m.starts_with("video/") => Kind::Video,
+        m if m.starts_with("audio/") => Kind::Audio,
+        _ => Kind::Document,
+    }
+}
+
+/// Foto e video che si autodistruggono: si guardano dal telefono, perché qui non se ne deve tenere copia.
+fn expires(message: &tl::enums::Message) -> bool {
+    use tl::enums::MessageMedia as M;
+    let tl::enums::Message::Message(message) = message else { return false };
+    match &message.media {
+        Some(M::Photo(photo)) => photo.ttl_seconds.is_some(),
+        Some(M::Document(document)) => document.ttl_seconds.is_some(),
+        _ => false,
+    }
+}
+
+fn convert(message: &Message) -> Option<Msg> {
+    let kind = match message.media() {
+        Some(Media::Photo(_)) => Kind::Image,
+        Some(Media::Sticker(_)) => Kind::Sticker,
+        Some(Media::Document(ref d)) => document_kind(d.mime_type().unwrap_or_default()),
+        Some(Media::Contact(_)) => Kind::Contact,
+        Some(Media::Poll(_)) => Kind::Poll,
+        Some(Media::Geo(_) | Media::GeoLive(_) | Media::Venue(_)) => Kind::Location,
+        _ => Kind::Text,
+    };
+    if kind == Kind::Text && message.text().is_empty() {
+        return None;
+    }
+    let mut text = message.text().to_string();
+    if let Some(Media::Document(d)) = message.media() {
+        match kind {
+            Kind::Voice => {
+                let seconds = d.duration().unwrap_or(0.0) as u32;
+                text = format!("{}:{:02}", seconds / 60, seconds % 60);
+            }
+            Kind::Document if text.is_empty() => text = d.name().unwrap_or_default().to_string(),
+            _ => {}
+        }
+    }
+    Some(Msg {
+        id: number(message.id()),
+        edited: message.edit_date().is_some() && !message.edit_hide(),
+        ts: message.date().as_second(),
+        from_me: message.outgoing(),
+        sender: message.sender().map(|p| p.id().to_string()).unwrap_or_default(),
+        text,
+        once: if expires(&message.raw) { store::once::PHONE_ONLY } else { 0 },
+        kind,
+        status: delivery::SENT,
+        ..Default::default()
+    })
+}
+
+// La sessione dà accesso all'account: il file è leggibile solo dall'utente.
+type SavedSession = (i32, Vec<DcOption>, Vec<PeerInfo>, UpdatesState);
+
+fn load_session(path: &Path) -> Result<PersistentSession> {
+    let inner = MemorySession::default();
+    let peers = match std::fs::read(path) {
+        Ok(bytes) => {
+            let (home_dc, options, peers, updates_state): SavedSession =
+                serde_json::from_slice(&bytes).context(t!("sessione Telegram illeggibile", "couldn't read the Telegram session"))?;
+            let mut data = SessionData { home_dc, updates_state, ..Default::default() };
+            data.dc_options.extend(options.into_iter().map(|o| (o.id, o)));
+            data.peer_infos.extend(peers.iter().map(|p| (p.id(), p.clone())));
+            return Ok(PersistentSession::new(MemorySession::from(data), peers));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(PersistentSession::new(inner, peers))
+}
+
+async fn save_session(path: &Path, session: &PersistentSession) -> Result<()> {
+    let data = session.snapshot().await?;
+    let bytes = serde_json::to_vec(&data)?;
+    let temporary: PathBuf = path.with_extension("tmp");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    std::fs::rename(temporary, path)?;
+    Ok(())
+}
+
+use session::PersistentSession;
+
+mod session {
+    //! `MemorySession` non si può elencare dall'esterno: si tiene traccia di ciò che va salvato.
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
+
+    use grammers_session::storages::{MemorySession, MemorySessionError};
+    use grammers_session::types::PeerId;
+    use grammers_session::BoxFuture;
+
+    use super::*;
+
+    pub struct PersistentSession {
+        inner: MemorySession,
+        peers: Mutex<HashSet<PeerId>>,
+        options: Mutex<HashSet<i32>>,
+    }
+
+    impl PersistentSession {
+        pub fn new(inner: MemorySession, peers: Vec<PeerInfo>) -> Self {
+            let ids: HashMap<PeerId, ()> = peers.iter().map(|p| (p.id(), ())).collect();
+            Self { inner, peers: Mutex::new(ids.into_keys().collect()), options: Mutex::new((1..=5).collect()) }
+        }
+
+        pub async fn snapshot(&self) -> Result<SavedSession> {
+            let options: Vec<i32> = self.options.lock().unwrap_or_else(|p| p.into_inner()).iter().copied().collect();
+            let ids: Vec<PeerId> = self.peers.lock().unwrap_or_else(|p| p.into_inner()).iter().copied().collect();
+            let mut saved_options = Vec::new();
+            for id in options {
+                saved_options.extend(self.inner.dc_option(id)?);
+            }
+            let mut saved_peers = Vec::new();
+            for id in ids {
+                saved_peers.extend(self.inner.peer(id).await?);
+            }
+            Ok((self.inner.home_dc_id()?, saved_options, saved_peers, self.inner.updates_state().await?))
+        }
+    }
+
+    impl Session for PersistentSession {
+        type Error = MemorySessionError;
+
+        fn home_dc_id(&self) -> Result<i32, Self::Error> {
+            self.inner.home_dc_id()
+        }
+        fn set_home_dc_id(&self, dc_id: i32) -> BoxFuture<'_, Result<(), Self::Error>> {
+            self.inner.set_home_dc_id(dc_id)
+        }
+        fn dc_option(&self, dc_id: i32) -> Result<Option<DcOption>, Self::Error> {
+            self.inner.dc_option(dc_id)
+        }
+        fn set_dc_option(&self, option: &DcOption) -> BoxFuture<'_, Result<(), Self::Error>> {
+            self.options.lock().unwrap_or_else(|p| p.into_inner()).insert(option.id);
+            self.inner.set_dc_option(option)
+        }
+        fn peer(&self, peer: PeerId) -> BoxFuture<'_, Result<Option<PeerInfo>, Self::Error>> {
+            self.inner.peer(peer)
+        }
+        fn cache_peer(&self, peer: PeerInfo) -> BoxFuture<'_, Result<(), Self::Error>> {
+            self.peers.lock().unwrap_or_else(|p| p.into_inner()).insert(peer.id());
+            self.inner.cache_peer(peer)
+        }
+        fn updates_state(&self) -> BoxFuture<'_, Result<UpdatesState, Self::Error>> {
+            self.inner.updates_state()
+        }
+        fn set_update_state(&self, update: UpdateState) -> BoxFuture<'_, Result<(), Self::Error>> {
+            self.inner.set_update_state(update)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn il_codice_da_inquadrare_e_un_link_di_telegram() {
+        assert_eq!(login_link(&[0xfb, 0xff, 0x01]), "tg://login?token=-_8B");
+        let short = tl::types::UpdateShort { update: tl::enums::Update::LoginToken, date: 0 };
+        assert!(scanned(&UpdatesLike::Updates(tl::enums::Updates::UpdateShort(short))));
+        assert!(!scanned(&UpdatesLike::Updates(tl::enums::Updates::TooLong)));
+        let moved = tl::types::auth::LoginTokenMigrateTo { dc_id: 4, token: vec![7] };
+        assert!(matches!(entered(Ok(tl::enums::auth::LoginToken::MigrateTo(moved))), Ok(Scan::Elsewhere((4, token))) if token == [7]));
+    }
+
+    /// Parla davvero con Telegram, con una chiave finta: si lancia a mano.
+    #[tokio::test]
+    #[ignore]
+    async fn chiave_sbagliata() {
+        let session = Arc::new(MemorySession::default());
+        let SenderPool { runner, handle, .. } = SenderPool::new(session, 1);
+        let client = Client::new(handle);
+        tokio::spawn(runner.run());
+        println!("PRIMO {:?}", client.is_authorized().await);
+        let request = tl::functions::auth::ExportLoginToken { api_id: 1, api_hash: "0".repeat(32), except_ids: Vec::new() };
+        println!("CODICE {:?}", entered(client.invoke(&request).await).err());
+    }
+
+    #[test]
+    fn i_nomi_taggati_su_telegram() {
+        let mentions = ["Anna Rossi\u{1f}2".to_string(), "Anna\u{1f}1".into()];
+        let found: Vec<_> = tags("🎂 @Anna Rossi e @Anna", &mentions)
+            .into_iter()
+            .map(|e| match e {
+                tl::enums::MessageEntity::MentionName(m) => (m.offset, m.length, m.user_id),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(found, [(3, 11, 2), (17, 5, 1)]);
+    }
+
+    #[test]
+    fn l_onda_si_stringe_a_cinque_bit() {
+        assert_eq!(five_bits(&[100; 8]), [0xFF; 5]);
+        assert_eq!(five_bits(&[0, 100]), [0xE0, 0x03]);
+    }
+
+    #[tokio::test]
+    async fn la_sessione_sopravvive_al_riavvio() {
+        let dir = std::env::temp_dir().join(format!("piuma-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tg.session.json");
+        let session = load_session(&path).unwrap();
+        session.set_home_dc_id(4).await.unwrap();
+        let mut option = session.dc_option(4).unwrap().unwrap();
+        option.auth_key = Some([7; 256]);
+        session.set_dc_option(&option).await.unwrap();
+        save_session(&path, &session).await.unwrap();
+
+        let again = load_session(&path).unwrap();
+        assert_eq!(again.home_dc_id().unwrap(), 4);
+        assert_eq!(again.dc_option(4).unwrap().unwrap().auth_key, Some([7; 256]));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

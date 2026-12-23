@@ -1,0 +1,7 @@
+target/
+*.db*
+*.session*
+.env
+Piuma.app/
+.impeccable/
+.DS_Store

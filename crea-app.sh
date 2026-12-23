@@ -1,0 +1,46 @@
+#!/bin/sh
+# Compila Piuma e la installa nelle Applicazioni.
+set -e
+cd "$(dirname "$0")"
+cargo build --release
+# Si prepara a parte e si scambia alla fine: se macOS legge l'app a metà, ne ricorda un'icona bianca.
+NUOVA=target/nuova/Piuma.app
+rm -rf target/nuova
+mkdir -p $NUOVA/Contents/MacOS $NUOVA/Contents/Resources
+cp icona/piuma.icns $NUOVA/Contents/Resources/piuma.icns
+cp target/release/piuma $NUOVA/Contents/MacOS/piuma
+cat > $NUOVA/Contents/Info.plist <<'P'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleDevelopmentRegion</key><string>en</string>
+<key>CFBundleName</key><string>Piuma</string>
+<key>CFBundleIdentifier</key><string>app.piuma.desktop</string>
+<key>CFBundleExecutable</key><string>piuma</string>
+<key>CFBundleIconFile</key><string>piuma</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>0.3.0</string>
+<key>CFBundleVersion</key><string>VERSIONE</string>
+<key>NSMicrophoneUsageDescription</key><string>Serve per i messaggi vocali, il dettato e le chiamate.</string>
+<key>NSCameraUsageDescription</key><string>Serve per le videochiamate.</string>
+<key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+P
+mkdir -p $NUOVA/Contents/Resources/{it,en}.lproj
+cat > $NUOVA/Contents/Resources/it.lproj/InfoPlist.strings <<'P'
+"NSMicrophoneUsageDescription" = "Serve per i messaggi vocali, il dettato e le chiamate.";
+"NSCameraUsageDescription" = "Serve per le videochiamate.";
+P
+cat > $NUOVA/Contents/Resources/en.lproj/InfoPlist.strings <<'P'
+"NSMicrophoneUsageDescription" = "Needed for voice messages, dictation and calls.";
+"NSCameraUsageDescription" = "Needed for video calls.";
+P
+# Un numero nuovo a ogni creazione: il Mac tiene in memoria l'icona per versione, e una copia vuota resterebbe lì.
+plutil -replace CFBundleVersion -string "$(date +%Y%m%d.%H%M%S)" $NUOVA/Contents/Info.plist
+codesign --force --sign - $NUOVA
+# Si prepara a parte e si scambia in un colpo: il Mac non vede mai un'app a metà.
+DOVE=/Applications/Piuma.app
+rm -rf target/vecchia
+if [ -d $DOVE ]; then mv $DOVE target/vecchia; fi
+mv $NUOVA $DOVE
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f $DOVE

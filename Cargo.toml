@@ -1,0 +1,52 @@
+[package]
+name = "piuma"
+version = "0.3.0"
+edition = "2024"
+description = "Lightweight native macOS client for multiple WhatsApp and Telegram accounts"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "clipboard"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSSet", "NSDictionary", "NSLocale", "NSString", "NSURL", "NSValue", "NSError"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder", "NSRunningApplication"] }
+objc2-user-notifications = "0.3"
+block2 = "0.6"
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "objc2-core-media", "objc2-core-video", "AVAsset", "AVAssetReader", "AVAssetReaderOutput", "AVAssetTrack", "AVAssetWriter", "AVAssetWriterInput", "AVMediaFormat", "AVVideoSettings", "AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase", "AVCaptureSession", "AVCaptureSessionPreset", "AVCaptureVideoDataOutput", "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "block2", "dispatch2"] }
+objc2-video-toolbox = { version = "0.3", default-features = false, features = ["std", "objc2", "objc2-core-media", "objc2-core-video", "VTCompressionSession", "VTCompressionProperties", "VTDecompressionSession", "VTDecompressionProperties", "VTErrors", "VTSession"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFBase", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "objc2-core-video"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVPixelBuffer", "CVImageBuffer", "CVBuffer", "CVReturn"] }
+emojis = "0.9"
+arboard = { version = "3", default-features = false }
+grammers-client = "0.12"
+grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
+grammers-mtsender = { version = "0.12", default-features = false }
+serde_json = "1"
+base64 = "0.22"
+sha2 = "0.11"
+webp = { version = "0.3", default-features = false }
+rusqlite = "0.43"
+jiff = "0.2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+egui-phosphor = "0.15"
+memmap2 = "0.9"
+rfd = { version = "0.18", default-features = false }
+cpal = "0.18"
+unsafe-libopus = "0.2"
+ogg = "0.9"
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+qrcode = { version = "0.15", default-features = false }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+whatsapp-rust = { version = "0.9", features = ["voip-mlow", "voip-relay-native"] }
+coreaudio-rs = "0.14"
+async-channel = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "unwind"

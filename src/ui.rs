@@ -1,0 +1,1585 @@
+//! La finestra. Rilegge l'archivio solo quando cambia qualcosa.
+
+mod call;
+mod chat;
+mod emoji;
+mod info;
+mod list;
+mod panel;
+mod pictures;
+mod settings;
+mod text;
+pub mod theme;
+mod wall;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use egui_phosphor::regular as icon;
+use eframe::egui::{self, Align2, Color32, CornerRadius, Frame, Key, KeyboardShortcut, Modifiers, Ui};
+use jiff::{Timestamp, tz::TimeZone};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::actions::{self, Action};
+use crate::giphy::Giphy;
+use crate::audio::{self, Player, Recorder, Waves};
+use crate::demo;
+use crate::hub::{Hub, Notice, Status};
+use crate::store::{Account, ChatRow, Kind, Msg, Network, Reader, Section, Shelf};
+use crate::telegram::{self, Command};
+use crate::film::Film;
+use crate::preview::Previews;
+use crate::video::Clip;
+use crate::whatsapp::{self, LinkCard, Sticker};
+use pictures::Pictures;
+use theme::{COVERS, Theme};
+
+const PAGE: usize = 80;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+enum View {
+    #[default]
+    Chat,
+    /// Stati di un account.
+    Statuses(String),
+    /// Impostazioni che valgono per tutti gli account.
+    General,
+    /// Impostazioni, scheda di un account: accesso, nome, profilo.
+    Account(String),
+    TelegramKeys,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Panel {
+    Info,
+    Search,
+    Starred,
+    Forward(String),
+    AddMembers,
+    NewChat,
+    NewGroup,
+    Poll,
+    Contact,
+    Shelf(Shelf),
+    Emoji,
+    Gifs,
+    Stickers,
+}
+
+impl Panel {
+    /// Le tre schede dello stesso menù.
+    fn is_picker(&self) -> bool {
+        matches!(self, Panel::Emoji | Panel::Stickers | Panel::Gifs)
+    }
+}
+
+/// Campi dei moduli nel pannello laterale: si azzerano a ogni apertura.
+#[derive(Default)]
+struct Form {
+    search: String,
+    name: String,
+    options: Vec<String>,
+    multiple: bool,
+    chosen: Vec<String>,
+    editing: Option<(&'static str, String)>,
+    confirm: Option<&'static str>,
+    /// Sezioni aperte per intero nelle informazioni.
+    wide: Vec<&'static str>,
+}
+
+struct Toast {
+    text: String,
+    failed: bool,
+    since: Instant,
+}
+
+struct Link {
+    actions: Option<mpsc::UnboundedSender<Action>>,
+    commands: Option<mpsc::UnboundedSender<Command>>,
+    task: JoinHandle<()>,
+}
+
+pub struct App {
+    hub: Arc<Hub>,
+    runtime: tokio::runtime::Handle,
+    demo: bool,
+    accounts: Vec<Account>,
+    links: HashMap<String, Link>,
+    seen: u64,
+    chats: Vec<ChatRow>,
+    /// Messaggi da leggere per account, senza le chat silenziate.
+    unread: HashMap<String, i64>,
+    messages: Vec<Msg>,
+    /// Chi ha letto, sotto l'ultimo messaggio letto da ciascuno.
+    readers: HashMap<String, Vec<Reader>>,
+    /// Chat fissata che si sta trascinando.
+    held: Option<(String, String)>,
+    giphy: Giphy,
+    /// Adesivi già letti, con la revisione dell'archivio e l'account.
+    stickers: (u64, String, Rc<Vec<Sticker>>),
+    shown: usize,
+    filter: Option<String>,
+    section: Section,
+    search: String,
+    searching: bool,
+    open: Option<ChatRow>,
+    view: View,
+    panel: Option<Panel>,
+    form: Form,
+    toast: Option<Toast>,
+    emoji_search: String,
+    /// Il video aperto a tutta finestra.
+    film: Option<Film>,
+    /// Il video che si sta scaricando per guardarlo.
+    awaited: Option<String>,
+    previews: Previews,
+    /// Il link nel campo, da quando è lì e se se ne vuole l'anteprima.
+    typed_link: Option<(String, Instant, bool)>,
+    /// Dove sta la finestra della chiamata, e quanto è alta.
+    call_place: Option<egui::Pos2>,
+    call_height: f32,
+    /// La videochiamata sta in un riquadro piccolo, per continuare a scrivere.
+    call_small: bool,
+    /// Le immagini della videochiamata in corso.
+    live: HashMap<String, egui::TextureHandle>,
+    /// I vocali già trascritti della chat aperta.
+    transcripts: HashMap<String, String>,
+    /// L'ultima scheda usata tra emoji, sticker e GIF.
+    picker: Panel,
+    pictures: Pictures,
+    /// Scaricamenti già chiesti, per non ripeterli a ogni disegno.
+    requested: HashSet<String>,
+    player: Option<Player>,
+    /// Velocità di ascolto, ricordata tra un vocale e l'altro.
+    speed: f32,
+    waves: Waves,
+    /// Anteprime dei collegamenti già lette, per messaggio.
+    cards: HashMap<String, Option<Rc<LinkCard>>>,
+    /// GIF che si stanno muovendo a schermo, per file.
+    clips: HashMap<String, Clip>,
+    /// Messaggi da salvare appena finiti di scaricare: account, chat, messaggio e nome.
+    saving: Vec<(String, String, String, String)>,
+    recorder: Option<Recorder>,
+    /// Contenuto da vedere una volta, aperto ora.
+    once: Option<(PathBuf, Kind)>,
+    photo: Option<String>,
+    /// Persone taggate nel testo che si sta scrivendo: nome mostrato e indirizzo.
+    mentions: Vec<(String, String)>,
+    mention_index: usize,
+    /// Media, documenti e link già letti, con la revisione dell'archivio e la chat.
+    shelves: HashMap<Shelf, (u64, String, Vec<Msg>)>,
+
+    // Scrittura
+    input: String,
+    focus_input: bool,
+    reply: Option<Msg>,
+    editing: Option<String>,
+    attachments: Vec<(PathBuf, bool)>,
+    once_mode: bool,
+    /// Ci sono solo foto e video, che si possono far vedere una volta.
+    once_allowed: bool,
+    typing_sent: Option<Instant>,
+    scroll_to: Option<String>,
+    /// Ora dell'ultimo messaggio visto in fondo: i successivi si contano sul pulsante per scendere.
+    read_to: i64,
+    /// Da quando si è detto a Telegram che si è in linea.
+    present: Option<Instant>,
+    /// La chat aperta ha uno sfondo: ciò che di solito sta sul foglio nudo prende un fondo suo.
+    walled: bool,
+
+    // Accesso
+    answer: String,
+    api_id: String,
+    api_hash: String,
+    shot: Option<Shot>,
+}
+
+/// Cattura della finestra su file, per controllare l'aspetto senza account veri.
+pub struct Shot {
+    pub path: PathBuf,
+    pub frames: u32,
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context, hub: Arc<Hub>, runtime: tokio::runtime::Handle, demo: bool) -> Self {
+        let speed = hub.store.setting("voice_speed").and_then(|v| v.parse().ok()).filter(|v| [1.0, 1.5, 2.0].contains(v)).unwrap_or(1.0);
+        theme::install(ctx);
+        emoji::install(ctx);
+        let accounts = hub.store.accounts().unwrap_or_default();
+        let mut app = Self {
+            hub,
+            runtime,
+            demo,
+            accounts: accounts.clone(),
+            links: HashMap::new(),
+            seen: 0,
+            chats: Vec::new(),
+            unread: HashMap::new(),
+            messages: Vec::new(),
+            readers: HashMap::new(),
+            held: None,
+            giphy: Giphy::default(),
+            stickers: Default::default(),
+            shown: PAGE,
+            filter: None,
+            section: Section::Chats,
+            search: String::new(),
+            searching: false,
+            open: None,
+            view: View::Chat,
+            panel: None,
+            form: Form::default(),
+            toast: None,
+            transcripts: HashMap::new(),
+            live: HashMap::new(),
+            emoji_search: String::new(),
+            film: None,
+            awaited: None,
+            previews: Previews::default(),
+            typed_link: None,
+            call_place: None,
+            call_height: 0.0,
+            call_small: false,
+            picker: Panel::Emoji,
+            pictures: Pictures::default(),
+            requested: HashSet::new(),
+            player: None,
+            speed,
+            waves: Waves::new({
+                let ctx = ctx.clone();
+                move || ctx.request_repaint()
+            }),
+            clips: HashMap::new(),
+            cards: HashMap::new(),
+            saving: Vec::new(),
+            recorder: None,
+            once: None,
+            photo: None,
+            mentions: Vec::new(),
+            mention_index: 0,
+            shelves: HashMap::new(),
+            input: String::new(),
+            focus_input: false,
+            reply: None,
+            editing: None,
+            attachments: Vec::new(),
+            once_mode: false,
+            once_allowed: false,
+            typing_sent: None,
+            scroll_to: None,
+            read_to: 0,
+            present: None,
+            walled: false,
+            answer: String::new(),
+            api_id: String::new(),
+            api_hash: String::new(),
+            shot: None,
+        };
+        for account in &accounts {
+            app.start(account);
+        }
+        app
+    }
+
+    /// Prepara una schermata precisa della demo.
+    pub fn stage(&mut self, scene: &str, shot: Option<Shot>) {
+        self.shot = shot;
+        self.reload();
+        if let Some(chat) = self.chats.first().cloned() {
+            self.open_chat(chat);
+        }
+        let wa = self.accounts.first().map(|a| a.id.clone()).unwrap_or_default();
+        match scene {
+            "info" => self.show_panel(Panel::Info),
+            "gruppo" => {
+                if let Some(chat) = self.chats.iter().find(|c| c.is_group()).cloned() {
+                    self.open_chat(chat);
+                }
+                self.show_panel(Panel::Info);
+            }
+            "vario" => {
+                if let Some(chat) = self.chats.iter().find(|c| c.title == "Anna Rossi").cloned() {
+                    self.open_chat(chat);
+                }
+            }
+            "film" => {
+                let folder = std::env::temp_dir();
+                let own = folder.join("piuma-demo-film.mp4");
+                let path = if own.exists() { own } else { folder.join("gif-piuma-demo.mp4") };
+                self.photo = Some(path.to_string_lossy().into_owned());
+            }
+            "video-due" | "video-gruppo" | "video-piccolo" => {
+                let group = scene == "video-gruppo";
+                self.call_small = scene == "video-piccolo";
+                let title = if group { "Famiglia" } else { "Anna Rossi" };
+                if let Some(chat) = self.chats.iter().find(|c| c.title == title).cloned()
+                    && let Some(number) = self.hub.calls.open(&chat.account, &chat.id, title, crate::calls::Stage::Talking, "demo", true)
+                {
+                    self.hub.calls.pose(number, if group { 4 } else { 0 });
+                    let scene = |tint: [u8; 3]| {
+                        let pixel = |i: usize| {
+                            let (x, y) = ((i % 160) as f32 - 80.0, (i / 160) as f32);
+                            let body = (x * x + (y - 46.0).powi(2) < 500.0) || (x * x / 2.2 + (y - 120.0).powi(2) < 1900.0);
+                            let k = if body { 1.0 } else { 0.45 + y / 500.0 };
+                            Color32::from_rgb((f32::from(tint[0]) * k) as u8, (f32::from(tint[1]) * k) as u8, (f32::from(tint[2]) * k) as u8)
+                        };
+                        Some(egui::ColorImage::new([160, 120], (0..160 * 120).map(pixel).collect()))
+                    };
+                    let others: Vec<String> = if group {
+                        self.hub.store.people(&chat.account, "", 3).unwrap_or_default().into_iter().map(|p| p.0).collect()
+                    } else {
+                        vec![crate::calls::OTHER.into()]
+                    };
+                    for (who, tint) in others.iter().zip([[196, 150, 120], [120, 160, 190], [170, 180, 120]]) {
+                        self.hub.calls.show(number, who, scene(tint));
+                    }
+                    self.hub.calls.show(number, crate::calls::ME, scene([180, 130, 150]));
+                    self.open_chat(chat);
+                }
+            }
+            "chiamata" => {
+                if let Some(chat) = self.chats.iter().find(|c| c.title == "Anna Rossi").cloned() {
+                    self.hub.calls.open(&chat.account, &chat.id, &chat.title, crate::calls::Stage::Incoming, "demo", false);
+                    self.open_chat(chat);
+                }
+            }
+            "gif" | "audio" | "adesivi" | "emoji" => {
+                if let Some(chat) = self.chats.iter().find(|c| c.title == "Anna Rossi").cloned() {
+                    self.open_chat(chat);
+                }
+                if scene == "emoji" {
+                    self.show_panel(Panel::Emoji);
+                } else if scene == "adesivi" {
+                    self.show_panel(Panel::Stickers);
+                } else if scene == "gif" {
+                    self.show_panel(Panel::Gifs);
+                } else if let Some(msg) = self.messages.iter().find(|m| m.kind == Kind::Voice).cloned() {
+                    self.speed = 1.5;
+                    let from = self.open.as_ref().map(|c| (c.account.clone(), c.id.clone())).unwrap_or_default();
+                    // In pausa: la dimostrazione non deve suonare.
+                    let player = Player::start(msg.id.clone(), from, "Anna Rossi".into(), PathBuf::from(&msg.file), 0.42, self.speed, || {});
+                    player.toggle();
+                    self.player = Some(player);
+                    self.scroll_to = Some(msg.id);
+                }
+            }
+            "allegato" => {
+                let folder = std::env::temp_dir();
+                self.attachments = vec![(folder.join("piuma-demo.jpg"), false), (folder.join("gif-piuma-demo.mp4"), false), (folder.join("Preventivo.pdf"), true)];
+            }
+            "una-volta" => {
+                self.attachments = vec![(std::env::temp_dir().join("piuma-demo.jpg"), false)];
+                self.once_mode = true;
+            }
+            "risposta" => {
+                self.reply = self.messages.iter().rev().find(|m| !m.from_me).cloned();
+                self.input = "Sì, alle otto va benissimo".into();
+            }
+            "community" => {
+                if let Some(chat) = self.chats.iter().find(|c| !c.parent.is_empty()).cloned() {
+                    self.open_chat(chat);
+                }
+                self.show_panel(Panel::Info);
+            }
+            "tggruppo" => {
+                if let Some(chat) = self.chats.iter().find(|c| c.role == crate::store::role::TELEGRAM_GROUP).cloned() {
+                    self.open_chat(chat);
+                }
+                self.show_panel(Panel::Info);
+            }
+            "fondo" => {
+                self.show_panel(Panel::Info);
+                self.form.wide.push("fondo");
+            }
+            "media" => {
+                if let Some(chat) = self.chats.iter().find(|c| c.is_group()).cloned() {
+                    self.open_chat(chat);
+                }
+                self.show_panel(Panel::Shelf(Shelf::Media));
+            }
+            "nuovo" => self.show_panel(Panel::NewChat),
+            "sondaggio" => self.show_panel(Panel::Poll),
+            "stati" => self.view = View::Statuses(wa),
+            "account" => self.view = View::Account(wa),
+            "impostazioni" => self.view = View::General,
+            "tinta" => self.set_wall(wall::EVERYWHERE, Some(wall::Wall::Tint(5))),
+            "sfondo" => {
+                if let Some(file) = std::env::args().skip_while(|a| a != "--foto").nth(1) {
+                    self.photo_wall(wall::EVERYWHERE, file.into());
+                }
+                self.show_panel(Panel::Info);
+            }
+            "sopra" => self.scroll_to = self.messages.first().map(|m| m.id.clone()),
+            "vuoto" => {
+                self.open = None;
+                self.messages.clear();
+            }
+            "telegram" => {
+                if let Some(chat) = self.chats.iter().find(|c| c.network == Network::Telegram).cloned() {
+                    self.open_chat(chat);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn start(&mut self, account: &Account) {
+        if self.demo {
+            self.hub.set_status(&account.id, Status::Online);
+            return;
+        }
+        if let Some(old) = self.links.remove(&account.id) {
+            old.task.abort();
+        }
+        let link = match account.network {
+            Network::WhatsApp => {
+                let (sender, receiver) = mpsc::unbounded_channel();
+                self.hub.connect(&account.id, sender.clone());
+                let task = self.runtime.spawn(whatsapp::run(self.hub.clone(), account.id.clone(), receiver));
+                Link { actions: Some(sender), commands: None, task }
+            }
+            Network::Telegram => {
+                let (sender, receiver) = mpsc::unbounded_channel();
+                // Le risposte date da una notifica passano di qui.
+                let (quick, mut replies) = mpsc::unbounded_channel();
+                self.hub.connect(&account.id, quick);
+                let forward: mpsc::UnboundedSender<Command> = sender.clone();
+                self.runtime.spawn(async move {
+                    while let Some(action) = replies.recv().await {
+                        if forward.send(Command::Act(action)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                let task = self.runtime.spawn(telegram::run(self.hub.clone(), account.id.clone(), receiver));
+                Link { actions: None, commands: Some(sender), task }
+            }
+        };
+        self.links.insert(account.id.clone(), link);
+    }
+
+    fn add(&mut self, network: Network) {
+        match self.hub.store.add_account(network) {
+            Ok(account) => {
+                self.start(&account);
+                self.view = View::Account(account.id.clone());
+                self.accounts.push(account);
+            }
+            Err(e) => self.fail(tf!("Account non aggiunto: {e}", "Couldn't add the account: {e}")),
+        }
+    }
+
+    fn act(&mut self, account: &str, action: Action) {
+        // Segnandola da leggere la si lascia: restando aperta tornerebbe subito letta.
+        if let Action::MarkUnread { chat } = &action
+            && self.open.as_ref().is_some_and(|o| o.account == account && &o.id == chat)
+        {
+            self.save_draft();
+            self.open = None;
+            self.panel = None;
+            self.input.clear();
+            self.reload_messages();
+        }
+        if self.demo {
+            demo::simulate(&self.hub, account, action);
+            return;
+        }
+        if actions::anticipate(&self.hub.store, account, &action).unwrap_or(false) {
+            self.reload();
+        }
+        let Some(link) = self.links.get(account) else { return };
+        let sent = match (&link.actions, &link.commands) {
+            (Some(sender), _) => sender.send(action).is_ok(),
+            (_, Some(sender)) => sender.send(Command::Act(action)).is_ok(),
+            _ => return,
+        };
+        if !sent {
+            self.fail(t!("Questo account non è collegato", "This account isn't connected").into());
+        }
+    }
+
+    fn fail(&mut self, text: String) {
+        self.toast = Some(Toast { text, failed: true, since: Instant::now() });
+    }
+
+    fn setting(&self, key: &str, default: bool) -> bool {
+        self.hub.store.setting(key).map_or(default, |v| v == "1")
+    }
+
+    fn cover(&self, account: &str) -> Color32 {
+        let chosen = self.hub.store.setting(&format!("cover:{account}")).and_then(|v| v.parse::<usize>().ok());
+        let index = chosen.unwrap_or_else(|| self.accounts.iter().position(|a| a.id == account).unwrap_or(0));
+        COVERS[index % COVERS.len()].1
+    }
+
+    fn label(&self, account: &str) -> &str {
+        self.accounts.iter().find(|a| a.id == account).map_or("", |a| a.label.as_str())
+    }
+
+    /// Primo account che aspetta qualcosa dall'utente.
+    /// Su Telegram si risulta in linea con la finestra davanti, come nelle altre app: nasconderlo è vietato dalle sue regole.
+    /// Chi può vederlo si sceglie in Telegram, tra le impostazioni di privacy.
+    fn presence(&mut self, ctx: &egui::Context, on: bool) {
+        const AGAIN: Duration = Duration::from_secs(120);
+        let due = match self.present {
+            Some(at) => !on || at.elapsed() >= AGAIN,
+            None => on,
+        };
+        if self.demo || !due {
+            return;
+        }
+        let ready: Vec<_> = self.accounts.iter().filter(|a| a.network == Network::Telegram && matches!(self.hub.status(&a.id), Some(Status::Online))).map(|a| a.id.clone()).collect();
+        if on && ready.is_empty() {
+            return;
+        }
+        for account in ready {
+            self.act(&account, Action::ShowOnline { on });
+        }
+        self.present = on.then(Instant::now);
+        if on {
+            ctx.request_repaint_after(AGAIN);
+        }
+    }
+
+    fn waiting_account(&self) -> Option<String> {
+        let waiting = |a: &&Account| {
+            !matches!(self.hub.status(&a.id), None | Some(Status::Online | Status::Connecting | Status::Syncing(_)))
+        };
+        self.accounts.iter().find(waiting).map(|a| a.id.clone())
+    }
+
+    fn reload(&mut self) {
+        match self.hub.store.chats(self.filter.as_deref(), self.search.trim(), self.section, 1000) {
+            Ok(chats) => self.chats = chats,
+            Err(e) => self.fail(tf!("Archivio non leggibile: {e}", "Couldn't read the archive: {e}")),
+        }
+        self.unread = self.hub.store.unread_counts().unwrap_or_default();
+        if let Some(open) = &self.open
+            && let Some(fresh) = self.hub.store.chat(&open.account, &open.id)
+        {
+            self.open = Some(fresh);
+        }
+        self.reload_messages();
+        self.save_ready();
+        self.written_elsewhere();
+    }
+
+    /// Testi arrivati senza passare dalla tastiera: il dettato e le bozze preparate da un'AI.
+    fn written_elsewhere(&mut self) {
+        for (account, chat, text) in self.hub.scribe.take_dictated() {
+            if self.open.as_ref().is_some_and(|o| o.account == account && o.id == chat) {
+                if !self.input.is_empty() && !self.input.ends_with(char::is_whitespace) {
+                    self.input.push(' ');
+                }
+                self.input.push_str(&text);
+                self.focus_input = true;
+            } else if let Some(row) = self.hub.store.chat(&account, &chat) {
+                let _ = self.hub.store.set_draft(&account, &chat, format!("{} {text}", row.draft).trim());
+            }
+        }
+        let Some(place) = self.hub.store.setting(crate::mcp::DRAFT).filter(|p| !p.is_empty()) else { return };
+        let _ = self.hub.store.set_setting(crate::mcp::DRAFT, "");
+        let Some(row) = place.split_once('\u{1f}').and_then(|(account, chat)| self.hub.store.chat(account, chat)) else { return };
+        // Ciò che si sta scrivendo adesso vale più della bozza.
+        if self.open.as_ref().is_some_and(|o| o.account == row.account && o.id == row.id) && self.input.trim().is_empty() {
+            self.input = row.draft;
+        }
+        self.toast = Some(Toast { text: tf!("Un'AI ha preparato una bozza per {}", "An AI prepared a draft for {}", row.title), failed: false, since: Instant::now() });
+    }
+
+    /// Whisper è pronto? Se no si va dove si può scaricare il modello.
+    fn can_transcribe(&mut self) -> bool {
+        let ready = crate::scribe::installed() && crate::scribe::ready(&self.hub.dir);
+        if !ready {
+            self.view = View::General;
+            self.fail(t!("Prima serve il modello di Whisper: si scarica da qui, sotto Trascrizione", "Whisper's model is needed first: download it here, under Transcription").into());
+        }
+        ready
+    }
+
+    /// Copia nella cartella Download il file di un messaggio; se manca, prima lo scarica.
+    fn save(&mut self, account: &str, chat: &str, title: &str, msg: &Msg) {
+        if msg.file.is_empty() {
+            self.saving.push((account.into(), chat.into(), msg.id.clone(), title.into()));
+            self.act(account, Action::Download { chat: chat.into(), id: msg.id.clone(), auto: false });
+            self.toast = Some(Toast { text: t!("Scarico il file, poi lo salvo in Download", "Downloading the file, then saving it to Downloads").into(), failed: false, since: Instant::now() });
+        } else {
+            self.save_file(PathBuf::from(&msg.file), msg.kind, saved_name(title, msg));
+        }
+    }
+
+    fn save_ready(&mut self) {
+        for (account, chat, id, title) in std::mem::take(&mut self.saving) {
+            match self.hub.store.message(&account, &chat, &id) {
+                Some(msg) if !msg.file.is_empty() => self.save_file(PathBuf::from(&msg.file), msg.kind, saved_name(&title, &msg)),
+                Some(_) => self.saving.push((account, chat, id, title)),
+                None => {}
+            }
+        }
+    }
+
+    fn save_file(&mut self, source: PathBuf, kind: Kind, name: String) {
+        let hub = self.hub.clone();
+        std::thread::spawn(move || {
+            let folder = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Downloads");
+            hub.notify(match save_in(&folder, &source, kind, &name) {
+                Ok(saved) => Notice::Done(tf!("Salvato in Download: {saved}", "Saved to Downloads: {saved}")),
+                Err(e) => Notice::Failed(tf!("Non salvato: {e:#}", "Not saved: {e:#}")),
+            });
+        });
+    }
+
+    /// Finito un vocale, parte quello subito dopo, se è della stessa persona.
+    fn play_next(&mut self, ctx: &egui::Context) {
+        let Some(old) = self.player.take() else { return };
+        let here = self.open.as_ref().is_some_and(|c| (&c.account, &c.id) == (&old.from.0, &old.from.1));
+        let Some(index) = self.messages.iter().position(|m| here && m.id == old.id) else { return };
+        let next = self.messages.get(index + 1).filter(|m| {
+            m.kind == Kind::Voice && !m.file.is_empty() && m.once == 0 && !m.deleted && m.sender == self.messages[index].sender
+        });
+        if let Some(msg) = next.cloned().filter(|_| self.messages[index].kind == Kind::Voice && old.progress() >= 1.0) {
+            self.play(ctx, old.from.clone(), old.title.clone(), &msg, 0.0);
+        }
+    }
+
+    fn play(&mut self, ctx: &egui::Context, from: (String, String), title: String, msg: &Msg, at: f32) {
+        let ctx = ctx.clone();
+        self.player = Some(Player::start(msg.id.clone(), from, title, PathBuf::from(&msg.file), at, self.speed, move || ctx.request_repaint()));
+    }
+
+    fn reload_messages(&mut self) {
+        self.messages = match &self.open {
+            Some(chat) => self.hub.store.messages(&chat.account, &chat.id, self.shown).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        self.transcripts = self.open.as_ref().map(|c| self.hub.store.transcripts(&c.account, &c.id)).unwrap_or_default();
+        self.readers.clear();
+        let Some(chat) = self.open.as_ref().filter(|c| c.is_group()) else { return };
+        for reader in self.hub.store.readers(&chat.account, &chat.id).unwrap_or_default() {
+            // Chi ha scritto dopo ha di sicuro letto: la sua faccina sarebbe di troppo.
+            if !self.messages.iter().any(|m| m.sender == reader.id && m.ts >= reader.sent) {
+                self.readers.entry(reader.msg.clone()).or_default().push(reader);
+            }
+        }
+    }
+
+    fn save_draft(&mut self) {
+        if let Some(chat) = &self.open
+            && self.editing.is_none()
+            && chat.draft != self.input
+        {
+            let _ = self.hub.store.set_draft(&chat.account, &chat.id, &self.input);
+        }
+    }
+
+    fn open_chat(&mut self, chat: ChatRow) {
+        self.save_draft();
+        if let Some(sender) = self.links.get(&chat.account).and_then(|l| l.commands.as_ref()) {
+            let _ = sender.send(Command::OpenChat(chat.id.clone()));
+        }
+        if chat.network == Network::WhatsApp {
+            self.act(&chat.account, Action::Open { chat: chat.id.clone() });
+        }
+        if self.requested.insert(format!("foto {} {}", chat.account, chat.id)) {
+            self.act(&chat.account, Action::Picture { chat: chat.id.clone() });
+        }
+        self.input = self.hub.store.chat(&chat.account, &chat.id).map(|c| c.draft).unwrap_or_default();
+        self.open = Some(chat);
+        self.view = View::Chat;
+        self.panel = None;
+        self.shown = PAGE;
+        self.read_to = 0;
+        self.reply = None;
+        self.editing = None;
+        self.attachments.clear();
+        self.once_mode = false;
+        self.recorder = None;
+        self.focus_input = true;
+        self.reload_messages();
+    }
+
+    fn show_panel(&mut self, panel: Panel) {
+        self.form = Form::default();
+        if panel == Panel::Poll {
+            self.form.options = vec![String::new(); 2];
+        }
+        if panel == Panel::Info
+            && let Some(chat) = self.open.clone()
+        {
+            self.act(&chat.account, Action::Info { chat: chat.id });
+        }
+        if panel.is_picker() {
+            self.picker = panel.clone();
+        }
+        self.panel = Some(panel);
+    }
+
+    /// Account su cui agiscono "nuova chat" e "nuovo gruppo".
+    fn writing_account(&self) -> Option<Account> {
+        let wanted = self.filter.as_deref().or(self.open.as_ref().map(|c| c.account.as_str()));
+        let whatsapp = || self.accounts.iter().filter(|a| a.network == Network::WhatsApp);
+        whatsapp().find(|a| Some(a.id.as_str()) == wanted).or_else(|| whatsapp().next()).cloned()
+    }
+
+    fn notices(&mut self) {
+        for notice in self.hub.take_notices() {
+            match notice {
+                Notice::Done(text) => self.toast = Some(Toast { text, failed: false, since: Instant::now() }),
+                Notice::Failed(text) => self.fail(text),
+                Notice::Open { account, chat } => {
+                    if let Some(row) = self.hub.store.chat(&account, &chat) {
+                        self.open_chat(row);
+                    }
+                }
+                Notice::ShowOnce { path, kind } => {
+                    if kind == Kind::Image || crate::film::is_film(&path.to_string_lossy()) {
+                        self.once = Some((path, kind));
+                    } else {
+                        // I vocali si aprono con il lettore del Mac; il file sparisce dopo dieci minuti.
+                        open_file(&path);
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_secs(600));
+                            let _ = std::fs::remove_file(path);
+                        });
+                    }
+                }
+                Notice::Call { from } => self.toast = Some(Toast {
+                    text: tf!("{from} ti sta chiamando. Rispondi dal telefono.", "{from} is calling you. Answer on your phone."),
+                    failed: false,
+                    since: Instant::now(),
+                }),
+            }
+        }
+    }
+
+    fn keyboard(&mut self, ui: &mut Ui) {
+        let key = |ui: &mut Ui, modifiers, key| ui.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(modifiers, key)));
+        if let Some(film) = &mut self.film {
+            if key(ui, Modifiers::NONE, Key::Space) {
+                film.toggle();
+            }
+            for (arrow, step) in [(Key::ArrowLeft, -5.0), (Key::ArrowRight, 5.0)] {
+                if key(ui, Modifiers::NONE, arrow) {
+                    film.seek(film.at() + step);
+                }
+            }
+            // I tasti sono per il video, non per il campo che sta sotto.
+            ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_))));
+        }
+        if key(ui, Modifiers::COMMAND, Key::F) {
+            self.searching = true;
+            ui.memory_mut(|m| m.request_focus(list::search_id()));
+        }
+        if key(ui, Modifiers::COMMAND, Key::N) {
+            self.show_panel(Panel::NewChat);
+        }
+        if key(ui, Modifiers::COMMAND, Key::I) && self.open.is_some() {
+            self.show_panel(Panel::Info);
+        }
+        let step = if key(ui, Modifiers::COMMAND, Key::ArrowDown) {
+            1
+        } else if key(ui, Modifiers::COMMAND, Key::ArrowUp) {
+            -1
+        } else {
+            0
+        };
+        if step != 0 && !self.chats.is_empty() {
+            let at = self.open.as_ref().and_then(|o| self.chats.iter().position(|c| c.id == o.id && c.account == o.account));
+            let next = at.map_or(0, |at| (at as i64 + step).clamp(0, self.chats.len() as i64 - 1) as usize);
+            self.open_chat(self.chats[next].clone());
+        }
+        if key(ui, Modifiers::NONE, Key::Escape) {
+            if self.once.is_some() || self.photo.is_some() {
+                self.close_viewer();
+            } else if self.editing.take().is_some() {
+                self.input.clear();
+            } else if self.reply.take().is_none() && self.panel.take().is_none() {
+                self.recorder = None;
+            }
+        }
+    }
+
+    /// La chiusura cancella il file da vedere una volta.
+    fn close_viewer(&mut self) {
+        self.photo = None;
+        self.film = None;
+        if let Some((path, _)) = self.once.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn copy_image(&mut self, ctx: &egui::Context, path: &str) {
+        match pictures::decode(path, 4096) {
+            Some(image) => {
+                ctx.copy_image(image);
+                self.toast = Some(Toast { text: t!("Immagine copiata", "Image copied").into(), failed: false, since: Instant::now() });
+            }
+            None => self.fail(t!("Immagine non leggibile", "Couldn't read the image").into()),
+        }
+    }
+
+    fn viewer(&mut self, ui: &mut Ui) {
+        let path = match (&self.once, &self.photo) {
+            (Some((path, _)), _) => path.to_string_lossy().into_owned(),
+            (None, Some(path)) => path.clone(),
+            _ => return,
+        };
+        if crate::film::is_film(&path) {
+            self.cinema(ui, &path);
+            return;
+        }
+        let screen = ui.ctx().content_rect();
+        let response = egui::Area::new(egui::Id::unique("viewer")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ui.ctx(), |ui| {
+            let response = ui.allocate_rect(screen, egui::Sense::click());
+            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(225));
+            if let Ok(Some(texture)) = self.pictures.get(ui.ctx(), &path, 1600) {
+                let room = screen.shrink(48.0).size();
+                let size = texture.resolution_vec2();
+                let scale = (room.x / size.x).min(room.y / size.y).min(1.0);
+                let rect = egui::Rect::from_center_size(screen.center(), size * scale);
+                egui::Image::new(&texture).paint_at(ui, rect);
+            }
+            let hint = if self.once.is_some() { t!("Clic per chiudere: poi non si potrà più riaprire", "Click to close: you won't be able to open it again") } else { t!("Clic per chiudere", "Click to close") };
+            let at = screen.center_bottom() - egui::vec2(0.0, 20.0);
+            ui.painter().text(at, Align2::CENTER_CENTER, hint, egui::FontId::proportional(13.0), Color32::WHITE);
+            let mut asked = (false, false);
+            if self.once.is_none() {
+                let corner = egui::Rect::from_min_size(screen.right_top() + egui::vec2(-128.0, 12.0), egui::vec2(116.0, 32.0));
+                let mut tools = ui.new_child(egui::UiBuilder::new().max_rect(corner).layout(egui::Layout::right_to_left(egui::Align::Center)));
+                let shade = Some(Color32::from_white_alpha(40));
+                if theme::icon_button_on(&mut tools, icon::X, t!("Chiudi (Esc)", "Close (Esc)"), Color32::WHITE, shade).clicked() {
+                    self.photo = None;
+                }
+                asked.0 = theme::icon_button_on(&mut tools, icon::DOWNLOAD_SIMPLE, t!("Salva in Download", "Save to Downloads"), Color32::WHITE, shade).clicked();
+                asked.1 = theme::icon_button_on(&mut tools, icon::COPY, t!("Copia l'immagine", "Copy image"), Color32::WHITE, shade).clicked();
+            }
+            (response, asked)
+        });
+        let (area, (save, copy)) = response.inner;
+        if save {
+            let known = self.messages.iter().chain(self.shelves.values().flat_map(|s| &s.2)).find(|m| m.file == path);
+            let title = self.open.as_ref().map_or(t!("Foto", "Photo"), |c| &c.title);
+            let name = known.map_or_else(|| tf!("Foto {}", "Photo {}", local(Timestamp::now().as_second(), "%Y-%m-%d %H.%M")), |m| saved_name(title, m));
+            self.save_file(PathBuf::from(&path), Kind::Image, name);
+        }
+        if copy {
+            self.copy_image(ui.ctx(), &path);
+        }
+        if area.clicked() {
+            self.close_viewer();
+        }
+    }
+
+    /// Il video a tutta finestra, con i suoi comandi.
+    fn cinema(&mut self, ui: &mut Ui, path: &str) {
+        if self.film.as_ref().is_none_or(|f| f.path != path) {
+            // Un vocale in ascolto lascia il posto al video.
+            if let Some(player) = self.player.as_ref().filter(|p| !p.paused()) {
+                player.toggle();
+            }
+            self.film = Film::open(path).inspect_err(|e| eprintln!("video: {e:#}")).ok();
+        }
+        let frame = self.film.as_mut().map(|f| f.frame(ui.ctx()));
+        let (Some(film), Some(Ok(texture))) = (&mut self.film, frame) else {
+            if self.once.is_some() {
+                self.fail(t!("Questo video non si può leggere", "This video can't be read").into());
+            } else {
+                self.fail(t!("Piuma non sa leggere questo video: lo apro con il lettore del Mac", "Piuma can't read this video: opening it with the Mac's player").into());
+                open_file(std::path::Path::new(path));
+            }
+            self.close_viewer();
+            return;
+        };
+        if film.playing || texture.is_none() {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
+        let screen = ui.ctx().content_rect();
+        let once = self.once.is_some();
+        let (mut close, mut save, mut other) = (false, false, false);
+        egui::Area::new(egui::Id::unique("cinema")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ui.ctx(), |ui| {
+            let back = ui.allocate_rect(screen, egui::Sense::click());
+            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(248));
+            let room = egui::Rect::from_min_max(screen.min + egui::vec2(24.0, 52.0), screen.max - egui::vec2(24.0, 72.0));
+            match &texture {
+                Some(texture) => {
+                    let size = texture.resolution_vec2();
+                    let scale = (room.width() / size.x).min(room.height() / size.y);
+                    egui::Image::new(texture).paint_at(ui, egui::Rect::from_center_size(room.center(), size * scale));
+                }
+                None => drop(ui.put(egui::Rect::from_center_size(room.center(), egui::vec2(28.0, 28.0)), egui::Spinner::new().color(Color32::WHITE))),
+            }
+            if back.clicked() {
+                film.toggle();
+            }
+            let shade = Some(Color32::from_white_alpha(40));
+            let corner = egui::Rect::from_min_size(screen.right_top() + egui::vec2(-128.0, 12.0), egui::vec2(116.0, 32.0));
+            let mut tools = ui.new_child(egui::UiBuilder::new().max_rect(corner).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            close = theme::icon_button_on(&mut tools, icon::X, t!("Chiudi (Esc)", "Close (Esc)"), Color32::WHITE, shade).clicked();
+            if !once {
+                save = theme::icon_button_on(&mut tools, icon::DOWNLOAD_SIMPLE, t!("Salva in Download", "Save to Downloads"), Color32::WHITE, shade).clicked();
+                other = theme::icon_button_on(&mut tools, icon::ARROW_SQUARE_OUT, t!("Apri con il lettore del Mac", "Open with the Mac's player"), Color32::WHITE, shade).clicked();
+            }
+            let bar = egui::Rect::from_min_max(egui::pos2(screen.left() + 24.0, screen.bottom() - 56.0), egui::pos2(screen.right() - 24.0, screen.bottom() - 16.0));
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            let (glyph, name) = if film.playing { (icon::PAUSE, t!("Pausa (Spazio)", "Pause (Space)")) } else { (icon::PLAY, t!("Riproduci (Spazio)", "Play (Space)")) };
+            if theme::icon_button_on(&mut row, glyph, name, Color32::WHITE, shade).clicked() {
+                film.toggle();
+            }
+            let (glyph, name) = if film.muted { (icon::SPEAKER_SLASH, t!("Riattiva l'audio", "Unmute")) } else { (icon::SPEAKER_HIGH, t!("Togli l'audio", "Mute")) };
+            if theme::icon_button_on(&mut row, glyph, name, Color32::WHITE, shade).clicked() {
+                film.mute();
+            }
+            let (at, length) = (film.at(), film.length());
+            let time = |s: f64| format!("{}:{:02}", s as u64 / 60, s as u64 % 60);
+            let label = |ui: &mut Ui, text: String| ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(Color32::WHITE)).selectable(false));
+            label(&mut row, time(at));
+            let (track, seek) = row.allocate_exact_size(egui::vec2((row.available_width() - 56.0).max(40.0), 24.0), egui::Sense::click_and_drag());
+            let done = if length > 0.0 { (at / length).clamp(0.0, 1.0) as f32 } else { 0.0 };
+            let line = egui::Rect::from_center_size(track.center(), egui::vec2(track.width(), 4.0));
+            let head = egui::pos2(line.left() + line.width() * done, line.center().y);
+            row.painter().rect_filled(line, 2.0, Color32::from_white_alpha(70));
+            row.painter().rect_filled(egui::Rect::from_min_max(line.min, egui::pos2(head.x, line.bottom())), 2.0, Color32::WHITE);
+            row.painter().circle_filled(head, if seek.hovered() || seek.dragged() { 8.0 } else { 6.0 }, Color32::WHITE);
+            seek.widget_info(|| egui::WidgetInfo::slider(true, at, t!("Posizione nel video", "Position in the video")));
+            if (seek.clicked() || seek.dragged())
+                && let Some(pointer) = seek.interact_pointer_pos()
+            {
+                film.seek(f64::from(((pointer.x - line.left()) / line.width()).clamp(0.0, 1.0)) * length);
+                ui.ctx().request_repaint_after(Duration::from_millis(30));
+            }
+            label(&mut row, time(length));
+        });
+        if save {
+            let known = self.messages.iter().chain(self.shelves.values().flat_map(|s| &s.2)).find(|m| m.file == path);
+            let title = self.open.as_ref().map_or(t!("Video", "Video"), |c| &c.title);
+            let name = known.map_or_else(|| tf!("Video {}", "Video {}", local(Timestamp::now().as_second(), "%Y-%m-%d %H.%M")), |m| saved_name(title, m));
+            self.save_file(PathBuf::from(path), Kind::Video, name);
+        }
+        if other {
+            open_file(std::path::Path::new(path));
+        }
+        if close || other {
+            self.close_viewer();
+        }
+    }
+
+    /// Apre un indirizzo con il browser del Mac.
+    fn browse(&mut self, url: &str) {
+        let lower = url.to_ascii_lowercase();
+        let url = if lower.starts_with("https://") || lower.starts_with("http://") { url.to_string() } else { format!("https://{url}") };
+        if self.demo {
+            self.toast = Some(Toast { text: tf!("Apro {url}", "Opening {url}"), failed: false, since: Instant::now() });
+        } else if !std::process::Command::new("/usr/bin/open").arg(&url).status().is_ok_and(|s| s.success()) {
+            self.fail(t!("Il Mac non è riuscito ad aprire il link", "The Mac couldn't open the link").into());
+        }
+    }
+
+    fn toast(&mut self, ui: &mut Ui) {
+        let Some(toast) = &self.toast else { return };
+        let life = Duration::from_secs(if toast.failed { 8 } else { 4 });
+        let Some(left) = life.checked_sub(toast.since.elapsed()) else {
+            self.toast = None;
+            return;
+        };
+        ui.ctx().request_repaint_after(left);
+        let t = Theme::of(ui);
+        let fill = if toast.failed { Color32::from_rgb(0x8E, 0x1B, 0x12) } else if t.dark { Color32::from_rgb(0x42, 0x4E, 0x5B) } else { t.ink };
+        let text = toast.text.clone();
+        let area = egui::Area::new(egui::Id::unique("toast")).order(egui::Order::Foreground).anchor(Align2::CENTER_TOP, [0.0, 14.0]);
+        let clicked = area
+            .show(ui.ctx(), |ui| {
+                Frame::new().fill(fill).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::symmetric(14, 9)).show(ui, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.label(egui::RichText::new(text).color(Color32::WHITE));
+                });
+            })
+            .response
+            .interact(egui::Sense::click())
+            .clicked();
+        if clicked {
+            self.toast = None;
+        }
+    }
+
+    fn capture(&mut self, ctx: &egui::Context) {
+        let Some(shot) = &mut self.shot else { return };
+        ctx.request_repaint();
+        shot.frames += 1;
+        if shot.frames != 30 {
+            return;
+        }
+        let (path, close) = (shot.path.clone(), ctx.clone());
+        ctx.request_screenshot(move |image| {
+            let [w, h] = image.resolution();
+            let bytes: Vec<u8> = image.pixels().iter().flat_map(|p| p.to_array()).collect();
+            if let Err(e) = image::save_buffer(&path, &bytes, w as u32, h as u32, image::ColorType::Rgba8) {
+                eprintln!("cattura non salvata: {e}");
+            }
+            close.send_viewport_cmd(egui::ViewportCommand::Close);
+        });
+    }
+}
+
+impl App {
+    fn draw(&mut self, ui: &mut Ui) {
+        let focused = ui.input(|i| i.focused);
+        // Il pulsante rosso nasconde la finestra: i messaggi continuano ad arrivare. Per uscire c'è Cmd Q.
+        if !self.demo && ui.input(|i| i.viewport().close_requested()) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.save_draft();
+            if self.hub.calls.current().is_some() {
+                // Nascondere Piuma nasconderebbe anche la chiamata.
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            } else {
+                crate::notify::hide();
+            }
+        }
+        self.pictures.collect(ui.ctx());
+        if let Some((account, chat, file)) = self.giphy.collect() {
+            match file {
+                Ok(path) if self.open.as_ref().is_some_and(|o| o.account == account && o.id == chat) => {
+                    self.attachments.push((path, false));
+                    self.focus_input = true;
+                }
+                Ok(_) => {}
+                Err(e) => self.fail(format!("{e:#}")),
+            }
+        }
+        self.notices();
+        let revision = self.hub.revision();
+        if revision != self.seen {
+            self.seen = revision;
+            self.reload();
+            if self.view == View::Chat && self.open.is_none() {
+                self.view = self.waiting_account().map_or(View::Chat, View::Account);
+            }
+        }
+        if let Some(id) = &self.awaited
+            && let Some(msg) = self.messages.iter().find(|m| m.id == *id)
+        {
+            if !msg.file.is_empty() && crate::film::is_film(&msg.file) {
+                self.photo = Some(msg.file.clone());
+                self.awaited = None;
+            }
+        } else {
+            self.awaited = None;
+        }
+        if self.player.as_ref().is_some_and(Player::finished) {
+            self.play_next(ui.ctx());
+        }
+        // Le GIF non più a schermo si fermano e liberano la memoria.
+        self.clips.retain(|_, clip| std::mem::take(&mut clip.used));
+        self.keyboard(ui);
+        self.presence(ui.ctx(), focused);
+        // Leggere vuol dire averla davanti: con la finestra in secondo piano resta da leggere.
+        if focused
+            && self.view == View::Chat
+            && let Some(chat) = self.open.clone()
+            && chat.unread != 0
+        {
+            if self.hub.store.sends_receipts(chat.network) {
+                self.act(&chat.account, Action::Read { chat: chat.id.clone() });
+            } else {
+                let _ = self.hub.store.set_unread(&chat.account, &chat.id, 0);
+            }
+            if let Some(open) = &mut self.open {
+                open.unread = 0;
+            }
+            for row in self.chats.iter_mut().filter(|c| c.id == chat.id && c.account == chat.account) {
+                row.unread = 0;
+            }
+        }
+
+        let t = Theme::of(ui);
+        egui::Panel::left("barra").exact_size(60.0).resizable(false).frame(Frame::new().fill(t.side)).show(ui, |ui| self.rail(ui));
+        egui::Panel::left("elenco")
+            .default_size(300.0)
+            .size_range(232.0..=420.0)
+            .show_separator_line(false)
+            .frame(Frame::new().fill(t.side))
+            .show(ui, |ui| self.sidebar(ui));
+        if self.panel.is_some() {
+            egui::Panel::right("pannello")
+                .default_size(300.0)
+                .size_range(260.0..=380.0)
+                .show_separator_line(false)
+                .frame(Frame::new().fill(t.side))
+                .show(ui, |ui| self.side_panel(ui));
+        }
+        egui::CentralPanel::default().frame(Frame::new().fill(t.side).inner_margin(6)).show(ui, |ui| {
+            // La conversazione sta in un riquadro staccato dai bordi.
+            ui.painter().rect(ui.max_rect(), 12.0, t.page, egui::Stroke::new(1.0, t.line), egui::StrokeKind::Inside);
+            match self.view.clone() {
+                View::Chat => self.conversation(ui),
+                View::Statuses(account) => self.statuses(ui, &account),
+                View::General => self.general(ui),
+                View::Account(account) => self.account(ui, &account),
+                View::TelegramKeys => self.telegram_keys(ui),
+            }
+        });
+        self.viewer(ui);
+        self.call_card(ui);
+        self.toast(ui);
+        self.capture(&ui.ctx().clone());
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_draft();
+        self.close_viewer();
+    }
+}
+
+/// Apre con l'app predefinita del Mac. Il percorso è sempre assoluto, quindi non può sembrare un'opzione.
+/// Un nome leggibile: quello del documento, oppure chat e momento.
+fn saved_name(title: &str, msg: &Msg) -> String {
+    let own = msg.text.lines().next().unwrap_or_default();
+    let stem = if msg.kind == Kind::Document && !own.is_empty() {
+        PathBuf::from(clean(own)).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    } else {
+        format!("{} {}", clean(title), local(msg.ts, "%Y-%m-%d %H.%M"))
+    };
+    if stem.trim().is_empty() { msg.kind.label().into() } else { stem }
+}
+
+/// Il nome arriva da altri: niente cartelle, file nascosti o caratteri di controllo.
+fn clean(name: &str) -> String {
+    let name: String = name.chars().map(|c| if c.is_control() || "/\\:".contains(c) { ' ' } else { c }).take(100).collect();
+    name.trim_start_matches(|c: char| c == '.' || c.is_whitespace()).trim_end().into()
+}
+
+/// Salva senza mai sovrascrivere; restituisce il nome usato.
+fn save_in(folder: &std::path::Path, source: &std::path::Path, kind: Kind, stem: &str) -> anyhow::Result<String> {
+    let extension = source.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "bin".into());
+    let voice = matches!(kind, Kind::Voice | Kind::Audio) && matches!(extension.as_str(), "ogg" | "opus" | "oga");
+    let extension = if voice { "m4a".into() } else { extension };
+    let name = (1..).map(|n| if n == 1 { format!("{stem}.{extension}") } else { format!("{stem} {n}.{extension}") });
+    let name = name.into_iter().find(|n| !folder.join(n).exists()).unwrap_or_default();
+    let target = folder.join(&name);
+    if voice {
+        audio::voice_to_m4a(source, &target)?;
+    } else {
+        std::fs::copy(source, &target)?;
+    }
+    quarantine(&target);
+    Ok(name)
+}
+
+/// I file arrivano da altri: macOS li deve controllare prima di aprirli.
+fn quarantine(path: &std::path::Path) {
+    let _ = std::process::Command::new("/usr/bin/xattr").args(["-w", "com.apple.quarantine", "0081;00000000;Piuma;"]).arg(path).status();
+}
+
+fn open_file(path: &std::path::Path) {
+    if path.is_absolute() {
+        quarantine(path);
+        let _ = std::process::Command::new("/usr/bin/open").arg(path).status();
+    }
+}
+
+fn local(ts: i64, format: &str) -> String {
+    if ts <= 0 {
+        return String::new();
+    }
+    Timestamp::from_second(ts).map(|t| t.to_zoned(TimeZone::system()).strftime(format).to_string()).unwrap_or_default()
+}
+
+/// "Oggi", "Ieri", "Lunedì" o la data.
+fn day(ts: i64) -> String {
+    let Ok(then) = Timestamp::from_second(ts) else { return String::new() };
+    let (then, today) = (then.to_zoned(TimeZone::system()).date(), Timestamp::now().to_zoned(TimeZone::system()).date());
+    let days = (today - then).get_days();
+    const WEEK: [(&str, &str); 7] = [
+        ("Lunedì", "Monday"), ("Martedì", "Tuesday"), ("Mercoledì", "Wednesday"), ("Giovedì", "Thursday"),
+        ("Venerdì", "Friday"), ("Sabato", "Saturday"), ("Domenica", "Sunday"),
+    ];
+    const MONTHS: [(&str, &str); 12] = [
+        ("gennaio", "January"), ("febbraio", "February"), ("marzo", "March"), ("aprile", "April"), ("maggio", "May"),
+        ("giugno", "June"), ("luglio", "July"), ("agosto", "August"), ("settembre", "September"), ("ottobre", "October"),
+        ("novembre", "November"), ("dicembre", "December"),
+    ];
+    match days {
+        0 => t!("Oggi", "Today").into(),
+        1 => t!("Ieri", "Yesterday").into(),
+        2..=6 => {
+            let (it, en) = WEEK[then.weekday().to_monday_zero_offset() as usize];
+            t!(it, en).into()
+        }
+        _ => {
+            let (it, en) = MONTHS[then.month() as usize - 1];
+            format!("{} {} {}", then.day(), t!(it, en), then.year())
+        }
+    }
+}
+
+/// Il giorno dentro una frase: in inglese i giorni della settimana restano maiuscoli.
+fn day_inside(ts: i64) -> String {
+    match day(ts) {
+        name if !crate::lang::english() || matches!(name.as_str(), "Today" | "Yesterday") => name.to_lowercase(),
+        name => name,
+    }
+}
+
+/// Ora per oggi, giorno per questa settimana, data altrimenti.
+fn short_time(ts: i64) -> String {
+    match day(ts).as_str() {
+        "" => String::new(),
+        "Oggi" | "Today" => local(ts, "%H:%M"),
+        name if !name.contains(' ') => day_inside(ts),
+        _ => local(ts, "%d/%m/%y"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+    use eframe::egui::{Event, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+
+    struct Bench {
+        ctx: egui::Context,
+        app: App,
+        time: f64,
+        _runtime: tokio::runtime::Runtime,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let store = Store::in_memory().unwrap();
+            demo::fill(&store).unwrap();
+            let ctx = egui::Context::default();
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let hub = Hub::new(store, std::env::temp_dir(), ctx.clone());
+            demo::animate(&hub);
+            let mut app = App::new(&ctx, hub, runtime.handle().clone(), true);
+            app.stage("vario", None);
+            let mut bench = Self { ctx, app, time: 0.0, _runtime: runtime };
+            bench.frames(4);
+            bench
+        }
+
+        fn send(&mut self, mut events: Vec<Event>, modifiers: Modifiers) -> Duration {
+            self.time += 0.05;
+            if !events.is_empty() {
+                events.insert(0, Event::ModifiersChanged(modifiers));
+            }
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080.0, 720.0))),
+                time: Some(self.time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut output = self.ctx.clone().run_ui(input, |ui| self.app.draw(ui));
+            output.textures_delta.clear();
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        }
+
+        fn frames(&mut self, count: usize) -> Duration {
+            (0..count).map(|_| self.send(Vec::new(), Modifiers::NONE)).last().unwrap()
+        }
+
+        fn key(&mut self, key: Key, modifiers: Modifiers) {
+            for pressed in [true, false] {
+                self.send(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }], modifiers);
+            }
+            self.frames(2);
+        }
+
+        fn text(&mut self, text: &str) {
+            self.send(vec![Event::Text(text.into())], Modifiers::NONE);
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            self.send(vec![Event::PointerMoved(pos)], Modifiers::NONE);
+            for pressed in [true, false] {
+                let event = Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                self.send(vec![event], Modifiers::NONE);
+            }
+            self.frames(3);
+        }
+
+        fn last(&self) -> &Msg {
+            self.app.messages.last().unwrap()
+        }
+    }
+
+    #[test]
+    fn doppio_clic_sulla_riga_risponde() {
+        let mut bench = Bench::new();
+        bench.app.stage("sopra", None);
+        bench.frames(40);
+        // Lo spazio vuoto a destra di un messaggio ricevuto.
+        let empty = pos2(980.0, 212.0);
+        bench.click(empty);
+        assert!(bench.app.reply.is_none(), "un clic solo non basta");
+        bench.frames(20);
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                bench.send(vec![Event::PointerButton { pos: empty, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }], Modifiers::NONE);
+            }
+        }
+        bench.frames(2);
+        assert!(bench.app.reply.is_some());
+    }
+
+    #[test]
+    fn il_pulsante_riporta_all_ultimo_messaggio() {
+        let mut bench = Bench::new();
+        bench.app.stage("sopra", None);
+        bench.frames(40);
+        let end = bench.app.read_to;
+        // Un messaggio arrivato mentre si legge più su non conta come visto.
+        bench.app.read_to = 1;
+        bench.frames(3);
+        assert_eq!(bench.app.read_to, 1, "si è ancora in alto");
+        let button = pos2(1080.0 - 6.0 - 40.0, 624.0);
+        bench.click(button);
+        bench.frames(60);
+        assert_eq!(bench.app.read_to, bench.last().ts, "il clic porta in fondo");
+        assert!(end <= bench.last().ts);
+    }
+
+    #[test]
+    fn le_impostazioni_hanno_una_scheda_per_account() {
+        let mut bench = Bench::new();
+        bench.click(pos2(30.0, 692.0));
+        assert_eq!(bench.app.view, View::General);
+        bench.app.form.name = "a metà".into();
+        // La seconda scheda è il primo account.
+        bench.click(pos2(530.0, 86.0));
+        assert_eq!(bench.app.view, View::Account(bench.app.accounts[0].id.clone()));
+        assert!(bench.app.form.name.is_empty());
+        bench.click(pos2(434.0, 86.0));
+        assert_eq!(bench.app.view, View::General);
+    }
+
+    #[test]
+    fn la_chiocciola_propone_tutti_e_le_persone() {
+        let mut b = Bench::new();
+        let group = b.app.chats.iter().find(|c| c.is_group()).cloned().unwrap();
+        b.app.open_chat(group);
+        b.frames(4);
+        b.text("Ciao @");
+        b.frames(2);
+        // La prima proposta è tutto il gruppo.
+        b.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(b.app.input, "Ciao @all ");
+        b.text("@mar");
+        b.frames(2);
+        b.key(Key::Enter, Modifiers::NONE);
+        assert!(b.app.input.starts_with("Ciao @all @Marco Bianchi"), "{}", b.app.input);
+    }
+
+    #[test]
+    fn emoji_sticker_e_gif_stanno_in_un_menu() {
+        let mut b = Bench::new();
+        let chat = |b: &Bench, network| b.app.chats.iter().find(|c| c.network == network).cloned().unwrap();
+        let whatsapp = chat(&b, Network::WhatsApp);
+        b.app.open_chat(whatsapp);
+        b.app.show_panel(Panel::Stickers);
+        b.frames(3);
+        assert_eq!(b.app.panel, Some(Panel::Stickers));
+        // Su Telegram gli sticker non ci sono: si torna alle emoji.
+        let telegram = chat(&b, Network::Telegram);
+        b.app.open_chat(telegram);
+        b.app.show_panel(Panel::Stickers);
+        b.frames(3);
+        assert_eq!(b.app.panel, Some(Panel::Emoji));
+    }
+
+    #[test]
+    fn una_chiamata_in_arrivo_non_blocca_la_finestra() {
+        let mut b = Bench::new();
+        b.app.stage("chiamata", None);
+        b.frames(4);
+        assert!(b.app.hub.calls.current().is_some());
+        b.text("ciao");
+        b.frames(2);
+        assert_eq!(b.app.input, "ciao", "si continua a scrivere mentre squilla");
+    }
+
+    #[test]
+    fn un_link_si_apre_dal_testo_e_dalla_sua_anteprima() {
+        let mut b = Bench::new();
+        let chat = b.app.open.clone().unwrap();
+        let msg = Msg { id: "link".into(), ts: Timestamp::now().as_second() + 5, text: "www.esempio.it/pagina".into(), sender: "Anna Rossi".into(), ..Default::default() };
+        b.app.hub.store.put_message(&chat.account, &chat.id, &msg, false).unwrap();
+        b.app.hub.changed();
+        b.frames(6);
+        // L'ultima bolla sta sopra al campo: si prova a salire finché si trova il link.
+        for y in 0..60 {
+            b.click(pos2(430.0, 660.0 - 4.0 * y as f32));
+            if b.app.toast.is_some() {
+                break;
+            }
+        }
+        assert_eq!(b.app.toast.as_ref().map(|t| t.text.as_str()), Some("Apro https://www.esempio.it/pagina"));
+    }
+
+    #[test]
+    fn la_finestrella_della_chiamata_si_sposta() {
+        let mut b = Bench::new();
+        for scene in ["chiamata", "video-piccolo"] {
+            if let Some(call) = b.app.hub.calls.current() {
+                b.app.hub.calls.hang(&call);
+            }
+            b.app.stage(scene, None);
+            b.frames(4);
+            let place = |b: &Bench| b.ctx.memory(|m| m.area_rect(egui::Id::unique("chiamata"))).unwrap();
+            let before = place(&b);
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            // Si prende dal nome, dove viene naturale.
+            let grip = pos2(before.left() + 110.0, before.bottom() - 36.0);
+            b.send(vec![Event::PointerMoved(grip)], Modifiers::NONE);
+            b.send(vec![button(grip, true)], Modifiers::NONE);
+            for step in 1..=4 {
+                b.send(vec![Event::PointerMoved(grip + vec2(-30.0, 40.0) * step as f32)], Modifiers::NONE);
+            }
+            b.send(vec![button(grip + vec2(-120.0, 160.0), false)], Modifiers::NONE);
+            b.frames(3);
+            let moved = place(&b).min - before.min;
+            assert!((moved - vec2(-120.0, 160.0)).length() < 3.0, "{scene}: {moved:?}");
+            // Lanciata fuori dal bordo, resta tutta visibile.
+            let grip = grip + moved;
+            b.send(vec![Event::PointerMoved(grip)], Modifiers::NONE);
+            b.send(vec![button(grip, true)], Modifiers::NONE);
+            b.send(vec![Event::PointerMoved(grip + vec2(-40.0, 0.0))], Modifiers::NONE);
+            b.send(vec![Event::PointerMoved(pos2(-900.0, 60.0))], Modifiers::NONE);
+            b.send(vec![button(pos2(-900.0, 60.0), false)], Modifiers::NONE);
+            b.frames(3);
+            assert!(place(&b).left() >= 0.0 && place(&b).top() >= 0.0, "{scene}: {:?}", place(&b));
+            b.ctx.memory_mut(|m| m.reset_areas());
+        }
+    }
+
+    #[test]
+    fn segnata_da_leggere_resta_da_leggere() {
+        let mut b = Bench::new();
+        let chat = b.app.open.clone().unwrap();
+        b.app.act(&chat.account, Action::MarkUnread { chat: chat.id.clone() });
+        b.frames(6);
+        assert_eq!(b.app.hub.store.chat(&chat.account, &chat.id).unwrap().unread, -1);
+        assert!(b.app.open.is_none(), "restando aperta tornerebbe letta");
+    }
+
+    #[test]
+    fn le_chat_fissate_si_riordinano_trascinandole() {
+        let mut b = Bench::new();
+        let others: Vec<_> = b.app.chats.iter().filter(|c| !c.pinned).take(3).cloned().collect();
+        for chat in &others {
+            b.app.hub.store.set_pinned(&chat.account, &chat.id, true).unwrap();
+        }
+        b.app.reload();
+        b.frames(3);
+        let titles = |b: &Bench| b.app.chats.iter().take(4).map(|c| c.title.clone()).collect::<Vec<_>>();
+        let before = titles(&b);
+        // Dalla prima casella alla terza.
+        let (from, to) = (pos2(110.0, 100.0), pos2(300.0, 100.0));
+        b.send(vec![Event::PointerMoved(from)], Modifiers::NONE);
+        b.send(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }], Modifiers::NONE);
+        for step in 1..=5 {
+            b.send(vec![Event::PointerMoved(from + (to - from) * (step as f32 / 5.0))], Modifiers::NONE);
+        }
+        b.send(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }], Modifiers::NONE);
+        b.frames(3);
+        assert_eq!(titles(&b), [&before[1], &before[2], &before[0], &before[3]].map(String::clone));
+        // Un messaggio nuovo non le rimescola.
+        b.app.reload();
+        assert_eq!(titles(&b)[2], before[0]);
+    }
+
+    #[test]
+    fn salvare_non_sovrascrive_e_non_esce_dalla_cartella() {
+        let folder = std::env::temp_dir().join(format!("piuma-salvati-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = folder.join("origine.pdf");
+        std::fs::write(&source, b"prova").unwrap();
+        let msg = Msg { kind: Kind::Document, text: "../../.zshrc.pdf".into(), ..Default::default() };
+        let name = saved_name("Anna", &msg);
+        assert!(!name.contains('/') && !name.starts_with('.'), "{name}");
+        assert_eq!(save_in(&folder, &source, Kind::Document, "Preventivo").unwrap(), "Preventivo.pdf");
+        assert_eq!(save_in(&folder, &source, Kind::Document, "Preventivo").unwrap(), "Preventivo 2.pdf");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn si_scrive_si_invia_e_si_corregge_dalla_tastiera() {
+        let mut b = Bench::new();
+        b.text("Arrivo");
+        b.key(Key::Enter, Modifiers::NONE);
+        assert_eq!((b.last().text.as_str(), b.last().from_me), ("Arrivo", true));
+        assert_eq!(b.app.input, "", "Invio non deve lasciare una riga vuota");
+
+        b.key(Key::ArrowUp, Modifiers::NONE);
+        assert_eq!(b.app.input, "Arrivo");
+        b.text(" subito");
+        b.key(Key::Enter, Modifiers::NONE);
+        assert_eq!((b.last().text.as_str(), b.last().edited), ("Arrivo subito", true));
+
+        let sent = b.app.messages.len();
+        b.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(b.app.messages.len(), sent, "un campo vuoto non invia nulla");
+    }
+
+    #[test]
+    fn la_bozza_resta_nella_sua_chat() {
+        let mut b = Bench::new();
+        let first = b.app.open.clone().unwrap();
+        b.text("a metà");
+        b.key(Key::ArrowDown, Modifiers::COMMAND);
+        let second = b.app.open.clone().unwrap();
+        assert_ne!((&first.account, &first.id), (&second.account, &second.id));
+        assert_ne!(b.app.input, "a metà");
+        b.key(Key::ArrowUp, Modifiers::COMMAND);
+        assert_eq!(b.app.open.as_ref().unwrap().id, first.id);
+        assert_eq!(b.app.input, "a metà");
+    }
+
+    #[test]
+    fn un_clic_su_un_account_mostra_solo_le_sue_chat() {
+        let mut b = Bench::new();
+        assert!(b.app.chats.iter().any(|c| c.account != b.app.chats[0].account));
+        // Secondo account nella barra.
+        b.click(pos2(30.0, 266.0));
+        let wanted = b.app.accounts[1].id.clone();
+        assert_eq!(b.app.filter.as_deref(), Some(wanted.as_str()));
+        assert!(!b.app.chats.is_empty() && b.app.chats.iter().all(|c| c.account == wanted));
+        b.click(pos2(180.0, 160.0));
+        assert_eq!(b.app.open.as_ref().unwrap().account, wanted);
+    }
+
+    #[test]
+    fn ogni_schermata_si_disegna_e_a_riposo_non_si_ridisegna() {
+        let mut b = Bench::new();
+        for scene in ["", "info", "gruppo", "risposta", "nuovo", "sondaggio", "stati", "account", "vuoto", "telegram", "community", "tggruppo", "media", "gif", "audio", "allegato"] {
+            b.app.stage(scene, None);
+            b.time += 5.0;
+            let mut delay = b.frames(6);
+            // Le immagini si caricano in un altro thread.
+            for _ in 0..40 {
+                if delay >= Duration::from_millis(200) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                b.time += 1.0;
+                delay = b.frames(1);
+            }
+            assert!(delay >= Duration::from_millis(200), "{scene}: {delay:?} {:?}", b.ctx.repaint_causes());
+        }
+        for panel in [Panel::Search, Panel::Starred, Panel::Emoji, Panel::Stickers, Panel::Gifs, Panel::Forward("vario-7".into()), Panel::Shelf(Shelf::Documents), Panel::Shelf(Shelf::Links), Panel::AddMembers, Panel::NewGroup, Panel::Contact, Panel::Gifs] {
+            b.app.stage("vario", None);
+            b.app.show_panel(panel);
+            b.frames(3);
+        }
+    }
+}

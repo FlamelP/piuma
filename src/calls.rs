@@ -1,0 +1,734 @@
+//! Chiamate e videochiamate di WhatsApp, a due e di gruppo: una alla volta, con microfono, altoparlante e fotocamera del Mac.
+//! L'eco si toglie con lo stesso componente di macOS usato da FaceTime.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use coreaudio::audio_unit::audio_format::LinearPcmFlags;
+use coreaudio::audio_unit::render_callback::{Args, data::Interleaved};
+use coreaudio::audio_unit::{AudioUnit, Element, IOType, SampleFormat, Scope, StreamFormat};
+use eframe::egui::ColorImage;
+use whatsapp_rust::Client;
+use whatsapp_rust::types::call::{CallAction, IncomingCall, VideoState};
+use whatsapp_rust::voip::{CallEvent, CallHandle, CallLinkMedia, KeyframeUrgency, VideoFrame, VideoUpgradeToken};
+
+use crate::audio::{self, resample};
+use crate::camera::{self, Camera};
+use crate::hub::{Hub, Notice};
+use crate::notify;
+
+const RATE: u32 = 16_000;
+/// WhatsApp vuole blocchi da 60 millesimi di secondo esatti.
+const FRAME: usize = 960;
+/// Oltre questo ritardo è meglio saltare un pezzo che sentirsi in differita.
+const LATE: usize = RATE as usize * 2 / 5;
+const UNANSWERED: Duration = Duration::from_secs(60);
+/// Le immagini della propria fotocamera e, nelle chiamate a due, quelle dell'altra persona.
+pub const ME: &str = "io";
+pub const OTHER: &str = "altro";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stage {
+    /// Ci stanno chiamando.
+    Incoming,
+    /// Si è risposto o l'altro ha risposto: l'audio sta per partire.
+    Connecting,
+    Calling,
+    Ringing,
+    Talking,
+}
+
+/// Quello che la finestra deve sapere della chiamata.
+#[derive(Clone, Debug)]
+pub struct Call {
+    pub account: String,
+    pub chat: String,
+    pub name: String,
+    pub stage: Stage,
+    /// Nella chiamata passa anche il video.
+    pub video: bool,
+    pub camera: bool,
+    /// L'altra persona chiede di passare al video.
+    pub asked: bool,
+    /// Si entra con un link: gli altri arrivano quando lo ricevono.
+    pub link: bool,
+    /// Quante persone ci sono, nelle chiamate di gruppo.
+    pub people: usize,
+    pub muted: bool,
+    pub since: Option<Instant>,
+    number: u64,
+    id: String,
+}
+
+#[derive(Default)]
+struct Line {
+    call: Option<Call>,
+    offer: Option<Box<IncomingCall>>,
+    handle: Option<CallHandle>,
+    camera: Option<Camera>,
+    request: Option<VideoUpgradeToken>,
+}
+
+#[derive(Default)]
+pub struct Calls {
+    line: Mutex<Line>,
+    count: AtomicU64,
+    /// Ultima immagine di ciascuno, da mostrare; niente vuol dire che ha spento il video.
+    pictures: Mutex<HashMap<String, Option<ColorImage>>>,
+}
+
+impl Calls {
+    fn line(&self) -> MutexGuard<'_, Line> {
+        self.line.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn pictures(&self) -> MutexGuard<'_, HashMap<String, Option<ColorImage>>> {
+        self.pictures.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Le immagini arrivate dall'ultima volta.
+    pub fn take_pictures(&self) -> HashMap<String, Option<ColorImage>> {
+        std::mem::take(&mut self.pictures())
+    }
+
+    pub fn show(&self, number: u64, who: &str, image: Option<ColorImage>) {
+        // Un'immagine arrivata in ritardo non deve finire nella chiamata dopo.
+        if self.current().is_some_and(|c| c.number == number && (who != ME || c.camera || image.is_none())) {
+            self.pictures().insert(who.into(), image);
+        }
+    }
+
+    pub fn current(&self) -> Option<Call> {
+        self.line().call.clone()
+    }
+
+    /// Occupa la linea, se è libera.
+    pub fn open(&self, account: &str, chat: &str, name: &str, stage: Stage, id: &str, video: bool) -> Option<u64> {
+        let mut line = self.line();
+        if line.call.is_some() {
+            return None;
+        }
+        let number = self.count.fetch_add(1, Ordering::Relaxed) + 1;
+        self.pictures().clear();
+        let (account, chat, name, id) = (account.into(), chat.into(), name.into(), id.into());
+        *line = Line { call: Some(Call { account, chat, name, stage, video, camera: false, asked: false, link: false, people: 0, muted: false, since: None, number, id }), ..Line::default() };
+        Some(number)
+    }
+
+    /// Per la dimostrazione: una videochiamata già avviata.
+    pub fn pose(&self, number: u64, people: usize) {
+        self.change(number, |c| (c.camera, c.people, c.since) = (true, people, Some(Instant::now())));
+    }
+
+    #[cfg(test)]
+    pub fn hang(&self, call: &Call) {
+        self.close(call.number);
+    }
+
+    /// Cambia la chiamata solo se è ancora quella.
+    fn change(&self, number: u64, change: impl FnOnce(&mut Call)) -> bool {
+        match &mut self.line().call {
+            Some(call) if call.number == number => {
+                change(call);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn close(&self, number: u64) -> bool {
+        let mut line = self.line();
+        let ours = line.call.as_ref().is_some_and(|c| c.number == number);
+        if ours {
+            *line = Line::default();
+        }
+        ours
+    }
+
+    /// Finita da fuori: ha risposto un altro dispositivo, o chi chiamava ha riagganciato.
+    fn close_id(&self, account: &str, id: &str) -> Option<Call> {
+        let mut line = self.line();
+        line.call.as_ref().filter(|c| c.account == account && c.id == id)?;
+        std::mem::take(&mut *line).call
+    }
+}
+
+/// Segnali di chiamata in arrivo da WhatsApp.
+pub fn signal(hub: &Arc<Hub>, account: &str, chat: &str, incoming: &IncomingCall) {
+    match &incoming.action {
+        CallAction::Offer { call_id, is_video, group_jid, .. } if !incoming.offline && !incoming.call_ended => {
+            // In un gruppo la chiamata è del gruppo, non di chi l'ha iniziata.
+            let group = group_jid.as_ref().map(|g| g.to_non_ad().to_string());
+            let chat = group.as_deref().unwrap_or(chat);
+            let name = title(hub, account, chat);
+            // Con la linea occupata si avvisa e basta.
+            let Some(number) = hub.calls.open(account, chat, &name, Stage::Incoming, call_id, *is_video) else {
+                return hub.notify(Notice::Call { from: name });
+            };
+            hub.calls.line().offer = Some(Box::new(incoming.clone()));
+            hub.changed();
+            notify::call(hub, &name, true);
+            ring(hub.clone(), number);
+        }
+        CallAction::PreAccept { call_id, .. } => {
+            let number = hub.calls.current().filter(|c| c.id == *call_id && c.stage == Stage::Calling).map(|c| c.number);
+            if number.is_some_and(|n| hub.calls.change(n, |c| c.stage = Stage::Ringing)) {
+                hub.changed();
+            }
+        }
+        // Per le chiamate già aperte ci pensa `follow`, che sa anche perché sono finite.
+        CallAction::Terminate { call_id, .. } if hub.calls.current().is_some_and(|c| c.stage == Stage::Incoming) => {
+            ended_elsewhere(hub, account, call_id);
+        }
+        _ => {}
+    }
+}
+
+pub fn ended_elsewhere(hub: &Hub, account: &str, id: &str) {
+    if hub.calls.close_id(account, id).is_some() {
+        notify::call_over();
+        hub.changed();
+    }
+}
+
+fn title(hub: &Hub, account: &str, chat: &str) -> String {
+    hub.store.chat(account, chat).map_or_else(|| hub.store.name(account, chat), |c| c.title)
+}
+
+/// Suona finché non si risponde.
+fn ring(hub: Arc<Hub>, number: u64) {
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let waiting = || hub.calls.current().is_some_and(|c| c.number == number && c.stage == Stage::Incoming);
+        while waiting() && start.elapsed() < UNANSWERED {
+            if hub.store.setting("notify_sound").as_deref() != Some("0") {
+                let _ = std::process::Command::new("/usr/bin/afplay").arg("/System/Library/Sounds/Submarine.aiff").status();
+            }
+            std::thread::sleep(Duration::from_millis(1200));
+        }
+        if waiting() && hub.calls.close(number) {
+            notify::call_over();
+            hub.changed();
+        }
+    });
+}
+
+/// Accende la fotocamera e ne mostra l'immagine anche qui.
+async fn film(hub: &Arc<Hub>, number: u64, frames: async_channel::Sender<Vec<u8>>) -> Result<Camera> {
+    let shared = hub.clone();
+    let camera = Camera::open(frames, move |image| {
+        shared.calls.show(number, ME, Some(image));
+        shared.ctx.request_repaint();
+    })
+    .await?;
+    hub.calls.change(number, |c| c.camera = true);
+    Ok(camera)
+}
+
+/// Dove arriva il video degli altri: ogni persona ha il suo lettore.
+fn screen(hub: &Arc<Hub>, account: &str, number: u64) -> async_channel::Sender<VideoFrame> {
+    let (sink, frames) = async_channel::bounded::<VideoFrame>(64);
+    let (hub, account) = (hub.clone(), account.to_string());
+    std::thread::spawn(move || {
+        let mut decoders: HashMap<String, camera::Decoder> = HashMap::new();
+        let mut asked: Option<Instant> = None;
+        while let Ok(frame) = frames.recv_blocking() {
+            let who = frame.sender.as_ref().map_or_else(|| OTHER.to_string(), |s| person(&hub, &account, s));
+            let decoder = decoders.entry(who.clone()).or_insert_with(camera::Decoder::new);
+            match objc2::rc::autoreleasepool(|_| decoder.decode(&frame.data)) {
+                Ok(Some(image)) => {
+                    hub.calls.show(number, &who, Some(camera::upright(image, frame.orientation)));
+                    hub.ctx.request_repaint();
+                }
+                Ok(None) => {}
+                // Manca l'inizio: lo si richiede, ma non a ogni fotogramma.
+                Err(_) if asked.is_none_or(|at| at.elapsed() > Duration::from_secs(1)) => {
+                    asked = Some(Instant::now());
+                    if let Some(handle) = hub.calls.line().handle.clone() {
+                        handle.request_peer_keyframe(KeyframeUrgency::Immediate);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    });
+    sink
+}
+
+fn person(hub: &Hub, account: &str, who: &whatsapp_rust::Jid) -> String {
+    hub.store.canonical(account, &who.to_non_ad().to_string())
+}
+
+/// Aggiunge audio e, se serve, video, e fa partire la chiamata. I tre modi di chiamare hanno tipi diversi ma le stesse funzioni.
+macro_rules! launch {
+    ($call:expr, $sound:expr, $video:expr) => {{
+        let call = $call.audio($sound.microphone.clone(), $sound.speaker.clone());
+        match $video {
+            Some((source, sink)) => call.video(source, sink).start().await,
+            None => call.start().await,
+        }
+    }};
+}
+
+/// Il rifiuto più comune, detto in modo che si capisca che cosa fare.
+fn explain(error: &str) -> String {
+    if error.contains("error 427") {
+        return t!("WhatsApp non ha ancora attivato le chiamate di gruppo dai computer per questo account. Prova \"Chiama con un link\", oppure parti dal telefono", "WhatsApp hasn't turned on group calls from computers for this account yet. Try \"Call with a link\", or start from your phone").into();
+    }
+    error.into()
+}
+
+pub async fn dial(hub: &Arc<Hub>, client: &Client, account: &str, chat: &str, video: bool, link: bool) -> Result<()> {
+    let to = chat.parse().map_err(|_| anyhow!(t!("indirizzo non valido", "invalid address")))?;
+    let name = title(hub, account, chat);
+    let number = hub.calls.open(account, chat, &name, Stage::Calling, "", video).context(t!("C'è già una chiamata in corso", "There's already a call in progress"))?;
+    hub.calls.change(number, |c| c.link = link);
+    hub.changed();
+    let started = async {
+        let (frames, source) = async_channel::bounded(8);
+        let camera = if video { Some(film(hub, number, frames).await?) } else { None };
+        let sound = Sound::open().await?;
+        let ends = video.then(|| (source, screen(hub, account, number)));
+        let voip = client.voip();
+        let handle = if link {
+            let media = if video { CallLinkMedia::Video } else { CallLinkMedia::Audio };
+            let made = voip.create_call_link(media).await.map_err(|e| anyhow!(tf!("Link non creato: {}", "Link not created: {}", explain(&e.to_string()))))?;
+            // Chi sceglie "Chiama con un link" chiede anche di mandarlo.
+            hub.act(account, crate::actions::Action::Text { chat: chat.into(), text: made.url(), quote: None, mentions: Vec::new(), card: None });
+            launch!(voip.call_link(&made.token, media), sound, ends)
+        } else if chat.ends_with("@g.us") {
+            launch!(voip.group_call_by_id(&to), sound, ends)
+        } else {
+            launch!(voip.call(&to), sound, ends)
+        };
+        anyhow::Ok((handle.map_err(|e| anyhow!(tf!("Chiamata non partita: {}", "Call not started: {}", explain(&e.to_string()))))?, sound, camera))
+    }
+    .await;
+    connect(hub, account, number, started).await
+}
+
+pub async fn answer(hub: &Arc<Hub>, client: &Client, with_camera: bool) -> Result<()> {
+    let (number, offer, account, video) = {
+        let mut line = hub.calls.line();
+        let offer = line.offer.take().context(t!("La chiamata è già finita", "The call is already over"))?;
+        let call = line.call.as_mut().context(t!("La chiamata è già finita", "The call is already over"))?;
+        call.stage = Stage::Connecting;
+        (call.number, offer, call.account.clone(), call.video)
+    };
+    notify::call_over();
+    hub.changed();
+    let started = async {
+        let (frames, source) = async_channel::bounded(8);
+        let camera = if video && with_camera {
+            // Senza fotocamera si risponde lo stesso, a voce.
+            film(hub, number, frames).await.inspect_err(|e| hub.notify(Notice::Failed(format!("{e:#}")))).ok()
+        } else {
+            None
+        };
+        let sound = Sound::open().await?;
+        let ends = video.then(|| (source, screen(hub, &account, number)));
+        let voip = client.voip();
+        let handle = launch!(voip.accept(&offer), sound, ends);
+        anyhow::Ok((handle.map_err(|e| anyhow!(tf!("Non riesco a rispondere: {e}", "Couldn't answer: {e}")))?, sound, camera))
+    }
+    .await;
+    connect(hub, &account, number, started).await
+}
+
+async fn connect(hub: &Arc<Hub>, account: &str, number: u64, started: Result<(CallHandle, Sound, Option<Camera>)>) -> Result<()> {
+    let (handle, sound, camera) = match started {
+        Ok(started) => started,
+        Err(e) => {
+            hub.calls.close(number);
+            hub.changed();
+            return Err(e);
+        }
+    };
+    let dark = camera.is_none();
+    let state = {
+        let mut line = hub.calls.line();
+        match &mut line.call {
+            Some(call) if call.number == number => {
+                call.id = handle.call_id().into();
+                let state = (call.muted, call.video);
+                (line.handle, line.camera) = (Some(handle.clone()), camera);
+                Some(state)
+            }
+            _ => None,
+        }
+    };
+    if let Some((_, true)) = state
+        && dark
+    {
+        // Gli altri sanno che da qui non arriverà un'immagine.
+        let _ = handle.stop_video().await;
+    }
+    match state.map(|s| s.0) {
+        // Si è riagganciato mentre stava partendo.
+        None => {
+            handle.terminate().await;
+            return Ok(());
+        }
+        Some(true) => drop(handle.set_muted(true).await),
+        Some(false) => {}
+    }
+    follow(hub, account, number, handle, sound).await
+}
+
+/// Segue la chiamata fino alla fine. `sound` tiene aperto il microfono: finisce con la funzione.
+async fn follow(hub: &Arc<Hub>, account: &str, number: u64, handle: CallHandle, sound: Sound) -> Result<()> {
+    let mut events = handle.take_events();
+    let mut opus: HashMap<String, audio::Decoder> = HashMap::new();
+    let mut trouble = None;
+    let deadline = tokio::time::sleep(UNANSWERED);
+    tokio::pin!(deadline);
+    loop {
+        let event = tokio::select! {
+            () = handle.wait_ended() => break,
+            () = &mut deadline, if hub.calls.current().is_some_and(|c| c.number == number && c.since.is_none() && !c.link) => {
+                handle.terminate().await;
+                trouble = Some(t!("Nessuna risposta", "No answer"));
+                break;
+            }
+            event = async {
+                match &mut events {
+                    Some(events) => events.recv().await.ok(),
+                    None => std::future::pending().await,
+                }
+            } => event,
+        };
+        match event {
+            None => events = None,
+            Some(CallEvent::MediaConnected) => {
+                hub.calls.change(number, |c| (c.stage, c.since) = (Stage::Talking, Some(Instant::now())));
+                hub.changed();
+            }
+            // Alcuni telefoni parlano in Opus, che la libreria non decodifica: un lettore per ciascuno.
+            Some(CallEvent::ForeignAudio(packet)) => hear(&mut opus, &sound, OTHER.into(), &packet),
+            Some(CallEvent::ForeignGroupAudio(frame)) => {
+                let who = frame.device.as_ref().or(frame.sender.as_ref()).map(ToString::to_string).unwrap_or_default();
+                hear(&mut opus, &sound, who, &frame.data);
+            }
+            Some(CallEvent::VideoKeyframeNeeded) => {
+                if let Some(camera) = &hub.calls.line().camera {
+                    camera.refresh();
+                }
+            }
+            Some(CallEvent::PeerVideoStateChanged { source, state, upgrade_token, .. }) => match state {
+                VideoState::UpgradeRequest | VideoState::UpgradeRequestV2 => {
+                    let mut line = hub.calls.line();
+                    if let Some(call) = line.call.as_mut().filter(|c| c.number == number) {
+                        call.asked = true;
+                        line.request = upgrade_token;
+                    }
+                    drop(line);
+                    hub.changed();
+                }
+                VideoState::UpgradeCancel | VideoState::UpgradeCancelByTimeout => {
+                    let mut line = hub.calls.line();
+                    line.request = None;
+                    if let Some(call) = &mut line.call {
+                        call.asked = false;
+                    }
+                    drop(line);
+                    hub.changed();
+                }
+                VideoState::UpgradeReject | VideoState::UpgradeRejectByTimeout => {
+                    dark_again(hub, number);
+                    hub.calls.change(number, |c| c.video = false);
+                    hub.notify(Notice::Done(t!("Non ha accettato il video: la chiamata continua a voce", "They didn't accept video: the call continues with voice").into()));
+                }
+                VideoState::Disabled | VideoState::Stopped | VideoState::Paused => {
+                    let who = if hub.calls.current().is_some_and(|c| c.chat.ends_with("@g.us")) { person(hub, account, &source) } else { OTHER.into() };
+                    hub.calls.show(number, &who, None);
+                    hub.changed();
+                }
+                _ => {}
+            },
+            Some(CallEvent::GroupUpdated(update)) => {
+                let people = update.participants.iter().filter(|p| p.is_connected()).count();
+                hub.calls.change(number, |c| c.people = people);
+                hub.changed();
+            }
+            Some(CallEvent::RelayAllocateFailed(_) | CallEvent::RelayAllocateTimedOut | CallEvent::MediaSetupFailed(_) | CallEvent::RelayReconnectTimedOut) => {
+                handle.terminate().await;
+                trouble = Some(t!("La chiamata è caduta: il collegamento non riesce", "The call dropped: couldn't connect"));
+                break;
+            }
+            Some(_) => {}
+        }
+    }
+    let ours = hub.calls.close(number);
+    hub.changed();
+    match trouble {
+        Some(text) if ours => bail!(text),
+        _ => Ok(()),
+    }
+}
+
+fn hear(readers: &mut HashMap<String, audio::Decoder>, sound: &Sound, who: String, packet: &[u8]) {
+    if !readers.contains_key(&who) {
+        let Ok(new) = audio::Decoder::new() else { return };
+        readers.insert(who.clone(), new);
+    }
+    let mut heard = Vec::new();
+    if readers.get_mut(&who).is_some_and(|d| d.decode(packet, &mut heard).is_ok()) {
+        let voice = resample(&heard, 48_000, RATE).iter().map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16).collect();
+        let _ = sound.others.try_send((who, voice));
+    }
+}
+
+/// Spegne la fotocamera di qua e toglie la sua immagine.
+fn dark_again(hub: &Hub, number: u64) {
+    if hub.calls.change(number, |c| c.camera = false) {
+        drop(hub.calls.line().camera.take());
+        hub.calls.show(number, ME, None);
+        hub.changed();
+    }
+}
+
+/// Accende o spegne la fotocamera a chiamata aperta. In una chiamata a voce, chiede di passare al video.
+pub async fn look(hub: &Arc<Hub>, on: bool) -> Result<()> {
+    let (handle, call, request) = {
+        let mut line = hub.calls.line();
+        let handle = line.handle.clone().context(t!("La chiamata non è ancora collegata", "The call isn't connected yet"))?;
+        let request = if on { line.request.take() } else { None };
+        (handle, line.call.clone().context(t!("La chiamata è già finita", "The call is already over"))?, request)
+    };
+    if !on {
+        dark_again(hub, call.number);
+        return handle.stop_video().await.map_err(|e| anyhow!(tf!("Fotocamera spenta, ma gli altri non lo sanno: {e}", "Camera off, but the others don't know: {e}")));
+    }
+    let (frames, source) = async_channel::bounded(8);
+    let camera = film(hub, call.number, frames).await?;
+    let sink = screen(hub, &call.account, call.number);
+    let done = match request {
+        Some(request) => handle.accept_video(request, source, sink).await,
+        None if call.video => handle.resume_video(source, sink).await,
+        None => handle.start_video(source, sink).await,
+    };
+    if let Err(e) = done {
+        drop(camera);
+        dark_again(hub, call.number);
+        bail!(tf!("Video non partito: {e}", "Video not started: {e}"));
+    }
+    let mut line = hub.calls.line();
+    // Se nel frattempo si è riagganciato, la fotocamera si spegne qui.
+    if let Some(open) = line.call.as_mut().filter(|c| c.number == call.number) {
+        (open.video, open.asked) = (true, false);
+        line.camera = Some(camera);
+    }
+    drop(line);
+    hub.changed();
+    Ok(())
+}
+
+/// Riaggancia o rifiuta.
+pub async fn hang_up(hub: &Arc<Hub>, client: &Client) -> Result<()> {
+    let line = std::mem::take(&mut *hub.calls.line());
+    notify::call_over();
+    hub.changed();
+    if let Some(handle) = line.handle {
+        handle.terminate().await;
+    } else if let Some(offer) = line.offer {
+        client.voip().reject(&offer).await.map_err(|e| anyhow!(tf!("Rifiuto non inviato: {e}", "Decline not sent: {e}")))?;
+    }
+    Ok(())
+}
+
+pub async fn mute(hub: &Arc<Hub>, on: bool) -> Result<()> {
+    let handle = {
+        let mut line = hub.calls.line();
+        if let Some(call) = &mut line.call {
+            call.muted = on;
+        }
+        line.handle.clone()
+    };
+    hub.changed();
+    if let Some(handle) = handle
+        && let Err(e) = handle.set_muted(on).await
+        && !on
+    {
+        // Se il microfono è rimasto chiuso, la finestra lo deve dire.
+        if let Some(call) = &mut hub.calls.line().call {
+            call.muted = true;
+        }
+        hub.changed();
+        bail!(tf!("Il microfono è ancora spento: {e}", "The microphone is still off: {e}"));
+    }
+    Ok(())
+}
+
+/// Microfono e altoparlante, aperti finché esiste.
+struct Sound {
+    microphone: async_channel::Receiver<Vec<i16>>,
+    speaker: async_channel::Sender<Vec<i16>>,
+    /// Le voci che la libreria non mescola da sola, con il nome di chi parla.
+    others: async_channel::Sender<(String, Vec<i16>)>,
+    _open: mpsc::Sender<()>,
+}
+
+impl Sound {
+    async fn open() -> Result<Self> {
+        let (voice, microphone) = async_channel::bounded(16);
+        let (speaker, heard) = async_channel::bounded(64);
+        let (others, apart) = async_channel::bounded(64);
+        let (open, closed) = mpsc::channel::<()>();
+        let (ready, opened) = tokio::sync::oneshot::channel();
+        // Il componente audio resta sul filo che lo ha creato.
+        std::thread::spawn(move || {
+            let unit = prepare(voice, heard, apart).and_then(|mut unit| {
+                unit.start().map_err(|e| anyhow!(tf!("Microfono o altoparlante non disponibili: {e}", "Microphone or speaker not available: {e}")))?;
+                Ok(unit)
+            });
+            match unit {
+                Ok(mut unit) => {
+                    if ready.send(Ok(())).is_ok() {
+                        let _ = closed.recv();
+                    }
+                    let _ = unit.stop();
+                }
+                Err(e) => drop(ready.send(Err(e))),
+            }
+        });
+        opened.await.context(t!("audio non avviato", "audio not started"))??;
+        Ok(Self { microphone, speaker, others, _open: open })
+    }
+}
+
+fn prepare(voice: async_channel::Sender<Vec<i16>>, heard: async_channel::Receiver<Vec<i16>>, apart: async_channel::Receiver<(String, Vec<i16>)>) -> Result<AudioUnit> {
+    let explain = |e: coreaudio::Error| anyhow!(tf!("Audio del Mac non disponibile: {e}", "Mac audio not available: {e}"));
+    let mut unit = AudioUnit::new_uninitialized(IOType::VoiceProcessingIO).map_err(explain)?;
+    let format = StreamFormat {
+        sample_rate: RATE.into(),
+        sample_format: SampleFormat::F32,
+        flags: LinearPcmFlags::IS_FLOAT | LinearPcmFlags::IS_PACKED,
+        channels: 1,
+    };
+    unit.set_stream_format(format, Scope::Output, Element::Input).map_err(explain)?;
+    unit.set_stream_format(format, Scope::Input, Element::Output).map_err(explain)?;
+
+    let mut frame = Vec::with_capacity(FRAME);
+    unit.set_input_callback(move |args: Args<Interleaved<f32>>| {
+        for sample in args.data.buffer.iter() {
+            frame.push((sample.clamp(-1.0, 1.0) * 32767.0) as i16);
+            if frame.len() == FRAME {
+                let _ = voice.try_send(std::mem::replace(&mut frame, Vec::with_capacity(FRAME)));
+            }
+        }
+        Ok(())
+    })
+    .map_err(explain)?;
+
+    let mut playout = Playout::default();
+    let mut voices: HashMap<String, Playout> = HashMap::new();
+    unit.set_render_callback(move |args: Args<Interleaved<f32>>| {
+        while let Ok(more) = heard.try_recv() {
+            playout.push(&more);
+        }
+        while let Ok((who, more)) = apart.try_recv() {
+            voices.entry(who).or_default().push(&more);
+        }
+        args.data.buffer.fill(0.0);
+        for voice in voices.values_mut().chain([&mut playout]) {
+            voice.add(args.data.buffer);
+        }
+        Ok(())
+    })
+    .map_err(explain)?;
+    unit.initialize().map_err(explain)?;
+    Ok(unit)
+}
+
+/// La voce arriva a scatti: se ne tiene un po' da parte, senza accumulare ritardo.
+#[derive(Default)]
+struct Playout {
+    waiting: VecDeque<i16>,
+    playing: bool,
+}
+
+impl Playout {
+    fn push(&mut self, more: &[i16]) {
+        self.waiting.extend(more);
+        if self.waiting.len() > LATE {
+            let extra = self.waiting.len() - LATE / 2;
+            self.waiting.drain(..extra);
+        }
+    }
+
+    /// Si somma a ciò che c'è già: in un gruppo si parla anche in due.
+    fn add(&mut self, out: &mut [f32]) {
+        self.playing |= self.waiting.len() >= FRAME * 2;
+        for sample in out {
+            let next = if self.playing { self.waiting.pop_front() } else { None };
+            self.playing &= next.is_some();
+            *sample = (*sample + next.map_or(0.0, |s| f32::from(s) / 32768.0)).clamp(-1.0, 1.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn una_chiamata_alla_volta() {
+        let calls = Calls::default();
+        let first = calls.open("a", "1", "Anna", Stage::Incoming, "x", false).unwrap();
+        assert!(calls.open("a", "2", "Bruno", Stage::Calling, "", false).is_none());
+        // La fine di un'altra chiamata, o di un altro account, non chiude questa.
+        assert!(calls.close_id("a", "y").is_none() && calls.close_id("b", "x").is_none());
+        assert!(calls.close_id("a", "x").is_some());
+        let second = calls.open("a", "2", "Bruno", Stage::Calling, "", false).unwrap();
+        assert!(!calls.close(first), "la vecchia non deve chiudere la nuova");
+        assert!(calls.close(second) && calls.current().is_none());
+    }
+
+    #[test]
+    fn le_immagini_in_ritardo_non_restano() {
+        let calls = Calls::default();
+        let image = || Some(ColorImage::filled([2, 2], eframe::egui::Color32::RED));
+        let first = calls.open("a", "1", "Anna", Stage::Talking, "x", true).unwrap();
+        calls.show(first, ME, image());
+        assert!(calls.take_pictures().is_empty(), "a fotocamera spenta non si vede niente");
+        calls.show(first, OTHER, image());
+        assert!(calls.take_pictures().contains_key(OTHER));
+        calls.close(first);
+        calls.show(first, OTHER, image());
+        calls.open("a", "2", "Bruno", Stage::Calling, "", false).unwrap();
+        calls.show(first, OTHER, image());
+        assert!(calls.take_pictures().is_empty());
+    }
+
+    #[test]
+    fn la_voce_non_accumula_ritardo() {
+        let mut playout = Playout::default();
+        let mut out = [0.0; 160];
+        playout.push(&[1000; FRAME]);
+        playout.add(&mut out);
+        assert_eq!(out, [0.0; 160], "aspetta di avere una piccola scorta");
+        playout.push(&[1000; FRAME]);
+        playout.add(&mut out);
+        assert!(out.iter().all(|s| *s > 0.0));
+        let one = out[0];
+        playout.add(&mut out);
+        assert!((out[0] - one * 2.0).abs() < 1e-6, "due voci si sommano");
+        for _ in 0..50 {
+            playout.push(&[1000; FRAME]);
+        }
+        assert!(playout.waiting.len() <= LATE);
+    }
+
+    /// Non avvia il microfono: controlla solo che macOS accetti il formato.
+    #[test]
+    #[ignore = "serve una scheda audio"]
+    fn l_audio_del_mac_accetta_il_formato() {
+        let (voice, _microphone) = async_channel::bounded(1);
+        let (_speaker, heard) = async_channel::bounded(1);
+        let (_others, apart) = async_channel::bounded(1);
+        prepare(voice, heard, apart).unwrap();
+    }
+}
