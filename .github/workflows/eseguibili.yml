@@ -1,10 +1,9 @@
 name: eseguibili
 
 on:
+  workflow_dispatch:
   push:
-    branches: ["**"]
     tags: ["v*"]
-  pull_request:
 
 permissions:
   contents: read

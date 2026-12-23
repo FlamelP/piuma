@@ -50,9 +50,71 @@ fn open(path: &Path) -> Result<(Mp4, File, u64)> {
     }
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
-    let movie = catch_unwind(AssertUnwindSafe(|| Mp4::read(std::io::BufReader::new(&mut file), size)));
+    let index = Index { data: std::io::Cursor::new(index(&mut file, size)?), jumps: 0 };
+    let long = index.data.get_ref().len() as u64;
+    let movie = catch_unwind(AssertUnwindSafe(|| Mp4::read(index, long)));
     let movie = movie.ok().context(t!("video non leggibile", "couldn't read the video"))??;
     Ok((movie, file, size))
+}
+
+/// Solo l'indice del filmato, senza immagini e suoni. I filmati a frammenti restano al lettore del sistema.
+fn index(file: &mut File, size: u64) -> Result<Vec<u8>> {
+    let broken = || t!("video non leggibile", "couldn't read the video");
+    let (mut at, mut out) = (0u64, Vec::new());
+    for _ in 0..1000 {
+        if at.saturating_add(16) > size {
+            break;
+        }
+        let mut head = [0; 16];
+        file.seek(SeekFrom::Start(at))?;
+        file.read_exact(&mut head)?;
+        let long = match u32::from_be_bytes(head[..4].try_into()?) {
+            0 => size - at,
+            1 => u64::from_be_bytes(head[8..].try_into()?),
+            long => long.into(),
+        };
+        if long < 8 || long > size - at {
+            break;
+        }
+        match &head[4..8] {
+            b"moof" => bail!(broken()),
+            b"ftyp" | b"moov" if long <= LARGEST * 4 => {
+                file.seek(SeekFrom::Start(at))?;
+                file.take(long).read_to_end(&mut out)?;
+            }
+            _ => {}
+        }
+        at += long;
+    }
+    // Un numero falso di fotogrammi riempirebbe la memoria.
+    for (n, name) in out.windows(4).enumerate() {
+        if name == b"stsz" && out.get(n + 12..n + 16).is_none_or(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]) > 2_000_000) {
+            bail!(broken());
+        }
+    }
+    Ok(out)
+}
+
+/// Una misura falsa può far tornare indietro la lettura all'infinito: dopo troppi salti si smette.
+struct Index {
+    data: std::io::Cursor<Vec<u8>>,
+    jumps: u32,
+}
+
+impl Read for Index {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        self.data.read(out)
+    }
+}
+
+impl Seek for Index {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.jumps += 1;
+        if self.jumps > 100_000 {
+            return Err(std::io::Error::other("troppi salti"));
+        }
+        self.data.seek(to)
+    }
 }
 
 fn track(movie: &Mp4, kind: TrackKind) -> Option<&Track> {
