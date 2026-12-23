@@ -2,6 +2,11 @@ name: eseguibili
 
 on:
   workflow_dispatch:
+    inputs:
+      linux_run_id:
+        description: Run che ha già prodotto il pacchetto Linux da provare
+        required: false
+        type: string
   push:
     tags: ["v*"]
 
@@ -31,10 +36,15 @@ jobs:
   linux:
     # La versione più vecchia disponibile: l'eseguibile funziona anche sui sistemi più recenti.
     runs-on: ubuntu-22.04
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: actions/cache/restore@v4
+      - if: ${{ !inputs.linux_run_id }}
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - if: ${{ !inputs.linux_run_id }}
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -46,9 +56,11 @@ jobs:
       - run: |
           sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 update
           sudo apt-get install -y libasound2-dev libclang-dev nasm libxkbcommon-x11-0 libwayland-dev fonts-noto-color-emoji fonts-noto-core ffmpeg xvfb libgl1-mesa-dri libegl1
-      - run: cargo test --release
-      - run: cargo build --release
-      - if: always()
+      - if: ${{ !inputs.linux_run_id }}
+        run: cargo test --release
+      - if: ${{ !inputs.linux_run_id }}
+        run: cargo build --release
+      - if: ${{ always() && !inputs.linux_run_id }}
         uses: actions/cache/save@v4
         with:
           path: |
@@ -56,25 +68,34 @@ jobs:
             target
           key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
       - name: Prova della fotocamera virtuale
+        if: ${{ !inputs.linux_run_id }}
         run: |
           sudo apt-get install -y "linux-modules-extra-$(uname -r)"
           sudo modprobe vivid n_devs=1
           sudo chmod a+rw /dev/video*
           timeout 90 cargo test --release fotocamera_vera -- --ignored --nocapture
-      - run: pacchetti/linux.sh
+      - if: ${{ !inputs.linux_run_id }}
+        run: pacchetti/linux.sh
+      - if: inputs.linux_run_id
+        uses: actions/download-artifact@v4
+        with:
+          name: linux
+          path: target/pacchetti
+          run-id: ${{ inputs.linux_run_id }}
+          github-token: ${{ github.token }}
       - name: Prova del pacchetto
         run: |
           sudo apt-get install -y ./target/pacchetti/Piuma-linux-x64.deb
           ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=640x360:rate=15 -t 5 \
             -c:v libx264 -pix_fmt yuv420p -y "${TMPDIR:-/tmp}/piuma-demo-film.mp4"
-          for scena in vario annuncio film; do
+          for scena in vario annuncio film emoji; do
             timeout 90 xvfb-run -a -s "-screen 0 1280x900x24" piuma --demo --scena $scena --tema scuro --lingua en --cattura "$PWD/linux-$scena.png"
+            test -s "linux-$scena.png"
           done
-          test -s linux-vario.png && test -s linux-annuncio.png && test -s linux-film.png
       - uses: actions/upload-artifact@v4
         with: { name: linux, path: "target/pacchetti/Piuma-linux-x64.*", if-no-files-found: error }
       - uses: actions/upload-artifact@v4
-        with: { name: prove-linux, path: "linux-*.png" }
+        with: { name: prove-linux, path: "linux-*.png", if-no-files-found: error }
 
   windows:
     needs: emoji
@@ -91,7 +112,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
             ${{ runner.os }}-
-      - run: choco install nasm --no-progress -y
+      - run: choco install nasm ffmpeg --no-progress -y
+      - run: ffmpeg -version
       - run: cargo test --release
       - run: cargo build --release
       - if: always()
@@ -124,13 +146,15 @@ jobs:
           mkdir prova && cd prova && 7z x ../fuori/Piuma-windows-x64.zip > /dev/null
           gh release download -R pal1000/mesa-dist-win -p '*release-msvc.7z' -O mesa.7z
           7z e mesa.7z -oPiuma x64/opengl32.dll x64/libgallium_wgl.dll > /dev/null
-          timeout 90 ./Piuma/Piuma.exe --demo --scena vario --tema scuro --lingua en --cattura "$(cygpath -w "$PWD/windows-vario.png")"
-          test -s windows-vario.png
+          for scena in vario emoji; do
+            timeout 90 ./Piuma/Piuma.exe --demo --scena "$scena" --tema scuro --lingua en --cattura "$(cygpath -w "$PWD/windows-$scena.png")"
+            test -s "windows-$scena.png"
+          done
       - uses: actions/upload-artifact@v4
         with: { name: prove-windows, path: prova/windows-*.png }
 
   mac:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add aarch64-apple-darwin x86_64-apple-darwin
@@ -139,10 +163,10 @@ jobs:
           path: |
             ~/.cargo/registry
             target
-          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
-            ${{ runner.os }}-
+            ${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}-
+            ${{ runner.os }}-${{ runner.arch }}-
       - run: ./crea-app.sh --solo-app
       - if: always()
         uses: actions/cache/save@v4
@@ -150,7 +174,7 @@ jobs:
           path: |
             ~/.cargo/registry
             target
-          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
       - run: |
           codesign --verify --strict target/nuova/Piuma.app
           mkdir -p target/dmg
