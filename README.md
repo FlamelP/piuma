@@ -2,7 +2,7 @@
 
 # Piuma
 
-A lightweight macOS app that keeps several WhatsApp and Telegram accounts in one window. Written in Rust, with no web view inside.
+A lightweight desktop app for macOS, Windows and Linux that keeps several WhatsApp and Telegram accounts in one window. Written in Rust, with no web view inside.
 
 [Leggi in italiano](README.it.md)
 
@@ -16,33 +16,55 @@ A lightweight macOS app that keeps several WhatsApp and Telegram accounts in one
 - Sign in to both by scanning a QR code
 - Replies, reactions, edits, mentions, polls, stickers, GIFs, voice messages, photos and videos
 - Group details: people, permissions, shared media, communities, who read your message (WhatsApp)
-- WhatsApp voice and video calls (experimental)
+- WhatsApp voice calls, and video calls on macOS (experimental)
 - A wallpaper for all chats, or a different one for each
-- Voice message transcription and dictation, done on your Mac with [Whisper](https://github.com/ggml-org/whisper.cpp)
+- Voice message transcription and dictation, done on your computer with [Whisper](https://github.com/ggml-org/whisper.cpp)
 - Optional MCP server that lets an AI read your WhatsApp chats and prepare drafts. It's off by default and can't send anything
 - Interface in English and Italian, light and dark
 
-With real accounts linked it uses roughly 110 to 270 MB of memory, measured on one Apple silicon Mac.
+With real accounts linked it uses roughly 110 to 270 MB of memory on macOS, measured on one Apple silicon Mac. It hasn't been measured on Windows or Linux.
 
 ## Install
 
-There's no ready-made download yet, so you build it yourself. You need an Apple silicon Mac, a recent [Rust](https://rustup.rs) and the Xcode command line tools. It has only been tested on macOS 26.
+| System | Download |
+| --- | --- |
+| macOS, Apple silicon and Intel | [Piuma-mac.dmg](https://github.com/FlamelP/piuma/releases/latest/download/Piuma-mac.dmg) |
+| Windows 10 and 11, 64-bit | [Piuma-windows-x64.zip](https://github.com/FlamelP/piuma/releases/latest/download/Piuma-windows-x64.zip) |
+| Debian, Ubuntu and derivatives, 64-bit | [Piuma-linux-x64.deb](https://github.com/FlamelP/piuma/releases/latest/download/Piuma-linux-x64.deb) |
+| Other Linux, 64-bit | [Piuma-linux-x64.tar.gz](https://github.com/FlamelP/piuma/releases/latest/download/Piuma-linux-x64.tar.gz) |
+
+**The macOS version is the one used every day.** The Windows and Linux versions are new: they're built and tested automatically, but nobody has used them with real accounts yet. The Intel Mac build hasn't been tried on an Intel Mac.
+
+The files aren't signed with a paid developer certificate, so the system warns you the first time:
+
+- **macOS:** drag Piuma to Applications and open it. When macOS blocks it, go to System Settings, Privacy & Security, and press Open Anyway.
+- **Windows:** extract the whole folder and open `Piuma.exe`. If SmartScreen appears, press More info, then Run anyway.
+- **Linux:** install the package with `sudo apt install ./Piuma-linux-x64.deb`, or extract the archive and run `./piuma`.
+
+If you'd rather not trust a download, compare it with `SHA256SUMS.txt` on the [release page](https://github.com/FlamelP/piuma/releases/latest) or build it yourself.
+
+### Optional extras
+
+- **Transcription** needs [whisper.cpp](https://github.com/ggml-org/whisper.cpp). On macOS run `brew install whisper-cpp`; elsewhere `whisper-cli` must be on your PATH. Then download the model from Piuma's settings (574 MB).
+- **On Windows and Linux**, [ffmpeg](https://ffmpeg.org) on your PATH adds moving GIFs, video previews and playback of music files. Use headphones for calls: only macOS removes the echo. Closing the window quits Piuma: minimise it to keep receiving messages.
+
+### Build it yourself
+
+You need a recent [Rust](https://rustup.rs). On macOS, `./crea-app.sh` builds Piuma and puts it in `/Applications`. On Windows and Linux:
 
 ```sh
 git clone https://github.com/FlamelP/piuma.git
 cd piuma
-./crea-app.sh
+cargo build --release
 ```
 
-The script builds Piuma and puts it in `/Applications`. The app is signed only for your Mac, so macOS may ask for microphone, camera and notification permissions again after an update.
+On Debian and Ubuntu first install `libasound2-dev` and `libwayland-dev`. For colour emoji, put `NotoColorEmoji.ttf` next to the program or install `fonts-noto-color-emoji`.
 
-To look around with invented chats and no account:
+To look around with invented chats and no account, add `--demo`:
 
 ```sh
 cargo run --release -- --demo
 ```
-
-For transcription, also run `brew install whisper-cpp`, then download the model from Piuma's settings (574 MB).
 
 ## Link your accounts
 
@@ -59,7 +81,13 @@ Keep the key to yourself: it's tied to your Telegram account.
 
 ## Your data
 
-Piuma talks directly to WhatsApp and Telegram. There's no Piuma server, no account and no analytics. Chats, session keys and downloaded files stay in `~/Library/Application Support/Piuma`, in a folder only your user can read. They aren't encrypted by Piuma, so use FileVault.
+Piuma talks directly to WhatsApp and Telegram. There's no Piuma server, no account and no analytics. Chats, session keys and downloaded files stay on your computer, in a folder for your user only:
+
+- macOS: `~/Library/Application Support/Piuma`
+- Windows: `%APPDATA%\Piuma`
+- Linux: `~/.local/share/Piuma`
+
+Piuma doesn't encrypt them, so turn on disk encryption (FileVault, BitLocker or LUKS).
 
 Other sites are contacted only for these features:
 
@@ -74,14 +102,16 @@ Other sites are contacted only for these features:
 
 - **WhatsApp** has no public API for personal accounts. Piuma relies on [whatsapp-rust](https://crates.io/crates/whatsapp-rust), and its authors warn that accounts can be suspended.
 - **Telegram** allows third-party apps that follow its [API terms](https://core.telegram.org/api/terms), and watches accounts that use them. Spam or bulk messages can get you banned for good.
+- Piuma shows Telegram's official sponsored messages in channels and bots, because its terms require it. Telegram picks the ads and gets the money; Piuma earns nothing.
 - On Telegram, Piuma always reports read, typing and online status, doesn't keep self-destructing photos and videos, and doesn't give chats to AIs, because the terms require it.
-- **Known gap:** Telegram's terms ask apps that show channels to support its sponsored messages. Piuma doesn't yet.
+- **Known gap:** Telegram also has sponsored results in its global search and ads inside full-screen videos. Piuma has no global search, and doesn't support the video ads yet.
 
 ## Not there yet
 
 - Telegram calls
 - WhatsApp group calls on accounts where WhatsApp hasn't enabled them for computers
-- Notarised builds, Intel Macs, other systems
+- Signed and notarised builds
+- On Windows and Linux: video calls, a built-in video player, replying from a notification
 
 ## Development
 
