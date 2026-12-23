@@ -559,11 +559,12 @@ impl Worker {
                 if msg.once != once::SEALED {
                     bail!(t!("Questo messaggio è già stato aperto", "This message was already opened"));
                 }
-                // Si apre una volta sola: meglio non consumarla dove il video non si potrebbe vedere.
-                if msg.kind == Kind::Video && !crate::system::MAC {
-                    bail!(t!("Su questo sistema il video si può aprire solo dal telefono", "On this system the video can only be opened on your phone"));
-                }
                 let path = self.download(&chat, &id, ONCE_PREFIX, false).await?;
+                // Si apre una volta sola: meglio non consumarla se il video non si potrebbe vedere.
+                if msg.kind == Kind::Video && !crate::film::readable(std::path::Path::new(&path)) {
+                    let _ = std::fs::remove_file(&path);
+                    bail!(t!("Piuma non sa leggere questo video: aprilo dal telefono", "Piuma can't read this video: open it on your phone"));
+                }
                 store.spend(account, &chat, &id)?;
                 self.hub.notify(Notice::ShowOnce { path, kind: msg.kind });
                 let (to, sender) = self.people_of(&chat, &msg)?;

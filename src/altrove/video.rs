@@ -1,4 +1,4 @@
-//! Video e musica su Windows e Linux: li legge `ffmpeg`, se è installato. Senza, restano da aprire con altri programmi.
+//! Anteprime, GIF e musica su Windows e Linux. Gli MP4 li legge Piuma; per gli altri formati serve `ffmpeg`, se è installato.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -114,17 +114,38 @@ fn next_frame(source: &mut impl Read) -> Option<ColorImage> {
     Some(ColorImage::from_rgb([w, h], &data))
 }
 
-/// Un giro completo del filmato; falso se non c'è niente da mostrare.
-fn once_through(path: &Path, slot: &Slot, stop: &AtomicBool, repaint: &impl Fn()) -> Result<bool> {
+/// I fotogrammi di un filmato con il loro momento.
+type Frames = Box<dyn FnMut() -> Option<(Duration, ColorImage)>>;
+
+fn frames(path: &Path) -> Result<Frames> {
+    if let Ok(mut film) = crate::mp4::Pictures::open(path, SIDE) {
+        return Ok(Box::new(move || {
+            let (at, image) = film.next(|_| true).ok()??;
+            let image = crate::frame::upright(crate::h264::shown(&image?), film.turned);
+            Some((Duration::try_from_secs_f64(at).ok()?, image))
+        }));
+    }
     let shape = format!("fps={PACE},scale='min({SIDE},iw)':'min({SIDE},ih)':force_original_aspect_ratio=decrease");
     let child = ffmpeg(path)?.args(["-an", "-vf", &shape, "-f", "image2pipe", "-c:v", "ppm", "pipe:1"]).stdout(Stdio::piped()).spawn()?;
     let mut child = Running(child);
     let mut output = std::io::BufReader::new(child.0.stdout.take().context(t!("video non leggibile", "couldn't read the video"))?);
+    let mut count = 0u32;
+    Ok(Box::new(move || {
+        // Il programma vive quanto chi legge.
+        let _alive = &child;
+        count += 1;
+        next_frame(&mut output).map(|image| (Duration::from_secs((count - 1).into()) / PACE, image))
+    }))
+}
+
+/// Un giro completo del filmato; falso se non c'è niente da mostrare.
+fn once_through(path: &Path, slot: &Slot, stop: &AtomicBool, repaint: &impl Fn()) -> Result<bool> {
+    let mut frames = frames(path)?;
     let start = Instant::now();
     let mut late = Duration::ZERO;
     let mut shown = 0u32;
-    while let Some(frame) = next_frame(&mut output) {
-        let due = Duration::from_secs(shown.into()) / PACE + late;
+    while let Some((at, frame)) = frames() {
+        let due = at + late;
         loop {
             if stop.load(Ordering::Relaxed) {
                 return Ok(false);
@@ -155,6 +176,17 @@ pub fn still(path: &Path) -> Option<ColorImage> {
 
 /// Legge musica e registrazioni: mono, 16 bit.
 pub fn read_sound(path: &Path, rate: u32) -> Result<Vec<i16>> {
+    if let Ok(mut sound) = crate::mp4::Sound::open(path) {
+        let (mut heard, mut out) = (Vec::new(), Vec::new());
+        let mut pace = crate::mp4::Pace::new(sound.rate, rate);
+        while out.len() < crate::audio::LONGEST && sound.next(&mut heard)? {
+            let mut ready = Vec::new();
+            pace.push(&heard, &mut ready);
+            out.extend(ready.iter().map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16));
+            heard.clear();
+        }
+        return Ok(out);
+    }
     let child = ffmpeg(path)?.args(["-vn", "-ac", "1", "-ar", &rate.to_string(), "-f", "s16le", "pipe:1"]).stdout(Stdio::piped()).spawn()?;
     let mut child = Running(child);
     let mut bytes = Vec::new();

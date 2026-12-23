@@ -29,6 +29,11 @@ pub fn is_film(path: &str) -> bool {
     matches!(extension.as_str(), "mp4" | "mov" | "m4v")
 }
 
+/// macOS legge tutti i formati dei telefoni.
+pub fn readable(_path: &Path) -> bool {
+    true
+}
+
 impl Film {
     pub fn open(path: &str) -> Result<Self> {
         let main = MainThreadMarker::new().context(t!("il video si apre solo dalla finestra", "videos open only from the window"))?;

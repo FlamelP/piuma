@@ -16,6 +16,23 @@ mod demo;
 mod eco;
 #[cfg_attr(not(target_os = "macos"), path = "altrove/film.rs")]
 mod film;
+mod frame;
+#[cfg(any(test, not(target_os = "macos")))]
+#[path = "altrove/h264.rs"]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+mod h264;
+#[cfg(any(test, not(target_os = "macos")))]
+#[path = "altrove/mp4.rs"]
+mod mp4;
+// Sul Mac queste due si compilano solo per provarle.
+#[cfg(all(test, target_os = "macos"))]
+#[path = "altrove/film.rs"]
+#[allow(dead_code)]
+mod film_altrove;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "altrove/video.rs"]
+#[allow(dead_code)]
+mod video_altrove;
 mod giphy;
 mod hub;
 mod mcp;

@@ -922,9 +922,7 @@ impl App {
             if self.once.is_some() {
                 self.fail(t!("Questo video non si può leggere", "This video can't be read").into());
             } else {
-                if crate::system::MAC {
-                    self.fail(t!("Piuma non sa leggere questo video: lo apro con il lettore del Mac", "Piuma can't read this video: opening it with the Mac's player").into());
-                }
+                self.fail(t!("Piuma non sa leggere questo video: lo apro con il lettore del Mac", "Piuma can't read this video: opening it with the Mac's player").into());
                 open_file(std::path::Path::new(path));
             }
             self.close_viewer();
