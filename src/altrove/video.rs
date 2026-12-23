@@ -200,8 +200,8 @@ mod tests {
     #[test]
     fn legge_i_fotogrammi_uno_alla_volta() {
         let mut data: &[u8] = b"P6\n2 1\n255\n\x01\x02\x03\x04\x05\x06P6\n1 1\n255\n\x07\x08\x09";
-        assert_eq!(next_frame(&mut data).unwrap().size, [2, 1]);
-        assert_eq!(next_frame(&mut data).unwrap().pixels[0], egui::Color32::from_rgb(7, 8, 9));
+        assert_eq!(next_frame(&mut data).unwrap().resolution(), [2, 1]);
+        assert_eq!(next_frame(&mut data).unwrap().pixels()[0], egui::Color32::from_rgb(7, 8, 9));
         assert!(next_frame(&mut data).is_none());
         assert!(next_frame(&mut &b"P6\n99999 1\n255\n"[..]).is_none());
     }
