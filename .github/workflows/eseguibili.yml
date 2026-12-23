@@ -45,7 +45,7 @@ jobs:
             ${{ runner.os }}-
       - run: |
           sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 update
-          sudo apt-get install -y libasound2-dev libxkbcommon-x11-0 libwayland-dev fonts-noto-color-emoji fonts-noto-core ffmpeg xvfb libgl1-mesa-dri libegl1
+          sudo apt-get install -y libasound2-dev libclang-dev nasm libxkbcommon-x11-0 libwayland-dev fonts-noto-color-emoji fonts-noto-core ffmpeg xvfb libgl1-mesa-dri libegl1
       - run: cargo test --release
       - run: cargo build --release
       - if: always()
@@ -55,14 +55,22 @@ jobs:
             ~/.cargo/registry
             target
           key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+      - name: Prova della fotocamera virtuale
+        run: |
+          sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+          sudo modprobe vivid n_devs=1
+          sudo chmod a+rw /dev/video*
+          timeout 90 cargo test --release fotocamera_vera -- --ignored --nocapture
       - run: pacchetti/linux.sh
       - name: Prova del pacchetto
         run: |
           sudo apt-get install -y ./target/pacchetti/Piuma-linux-x64.deb
-          for scena in vario annuncio; do
+          ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=640x360:rate=15 -t 5 \
+            -c:v libx264 -pix_fmt yuv420p -y "${TMPDIR:-/tmp}/piuma-demo-film.mp4"
+          for scena in vario annuncio film; do
             timeout 90 xvfb-run -a -s "-screen 0 1280x900x24" piuma --demo --scena $scena --tema scuro --lingua en --cattura "$PWD/linux-$scena.png"
           done
-          test -s linux-vario.png
+          test -s linux-vario.png && test -s linux-annuncio.png && test -s linux-film.png
       - uses: actions/upload-artifact@v4
         with: { name: linux, path: "target/pacchetti/Piuma-linux-x64.*", if-no-files-found: error }
       - uses: actions/upload-artifact@v4
@@ -83,6 +91,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
             ${{ runner.os }}-
+      - run: choco install nasm --no-progress -y
       - run: cargo test --release
       - run: cargo build --release
       - if: always()
@@ -164,6 +173,6 @@ jobs:
       - run: |
           cd fuori
           sha256sum Piuma-* > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Piuma ${GITHUB_REF_NAME#v}" --notes-file ../pacchetti/note.md Piuma-* SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Piuma ${GITHUB_REF_NAME#v}" --notes-file ../pacchetti/note.md Piuma-* SHA256SUMS.txt
         env:
           GH_TOKEN: ${{ github.token }}

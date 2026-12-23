@@ -16,7 +16,7 @@ Un'app leggera per macOS, Windows e Linux che tiene più account WhatsApp e Tele
 - Accesso a entrambi con il codice QR
 - Risposte, reazioni, modifiche, menzioni, sondaggi, sticker, GIF, vocali, foto e video
 - Dettagli dei gruppi: persone, permessi, media, community, chi ha letto (WhatsApp)
-- Chiamate WhatsApp, e videochiamate su macOS (sperimentali)
+- Chiamate WhatsApp con cancellazione dell’eco e videochiamate sperimentali
 - Uno sfondo per tutte le chat, o uno diverso per ognuna
 - Trascrizione dei vocali e dettatura, fatte sul tuo computer con [Whisper](https://github.com/ggml-org/whisper.cpp)
 - Server MCP facoltativo: un'AI può leggere le chat WhatsApp e preparare bozze. È spento finché non lo accendi e non può inviare nulla
@@ -46,7 +46,7 @@ Se non ti fidi di un file scaricato, confrontalo con `SHA256SUMS.txt` nella [pag
 ### Aggiunte facoltative
 
 - **Trascrizione:** serve [whisper.cpp](https://github.com/ggml-org/whisper.cpp). Su macOS esegui `brew install whisper-cpp`; altrove `whisper-cli` deve essere nel PATH. Poi scarica il modello dalle impostazioni di Piuma (574 MB).
-- **Su Windows e Linux**, [ffmpeg](https://ffmpeg.org) nel PATH aggiunge GIF in movimento, anteprime dei video e ascolto dei file musicali. Chiudere la finestra chiude Piuma: riducila a icona per continuare a ricevere.
+- **Su Windows e Linux**, Piuma riproduce direttamente i video MP4 in H.264 e le GIF di WhatsApp. Aggiungi [ffmpeg](https://ffmpeg.org) al PATH per ascoltare musica in formati diversi da M4A, inviare file GIF o salvare i vocali in M4A. Chiudere la finestra chiude Piuma. Riducila a icona per continuare a ricevere.
 
 ### Compilarla da te
 
@@ -58,7 +58,7 @@ cd piuma
 cargo build --release
 ```
 
-Su Debian e Ubuntu installa prima `libasound2-dev` e `libwayland-dev`. Per le emoji a colori metti `NotoColorEmoji.ttf` accanto al programma o installa `fonts-noto-color-emoji`.
+Installa NASM per rendere più veloce H.264. Su Debian e Ubuntu installa anche `libasound2-dev`, `libwayland-dev` e `libclang-dev`. Per le emoji a colori metti `NotoColorEmoji.ttf` accanto al programma o installa `fonts-noto-color-emoji`.
 
 Per provarla con chat inventate, senza account, aggiungi `--demo`:
 
@@ -111,7 +111,7 @@ Altri siti vengono contattati solo per queste funzioni:
 - Chiamate Telegram
 - Chiamate di gruppo WhatsApp sugli account per cui WhatsApp non le ha attivate dai computer
 - Versioni firmate e autenticate
-- Su Windows e Linux: videochiamate, lettore video interno, risposta dagli avvisi
+- Su Windows e Linux: risposta dagli avvisi
 
 ## Sviluppo
 

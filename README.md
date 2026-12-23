@@ -16,7 +16,7 @@ A lightweight desktop app for macOS, Windows and Linux that keeps several WhatsA
 - Sign in to both by scanning a QR code
 - Replies, reactions, edits, mentions, polls, stickers, GIFs, voice messages, photos and videos
 - Group details: people, permissions, shared media, communities, who read your message (WhatsApp)
-- WhatsApp voice calls, and video calls on macOS (experimental)
+- WhatsApp voice calls with echo cancellation and experimental video calls
 - A wallpaper for all chats, or a different one for each
 - Voice message transcription and dictation, done on your computer with [Whisper](https://github.com/ggml-org/whisper.cpp)
 - Optional MCP server that lets an AI read your WhatsApp chats and prepare drafts. It's off by default and can't send anything
@@ -46,7 +46,7 @@ If you'd rather not trust a download, compare it with `SHA256SUMS.txt` on the [r
 ### Optional extras
 
 - **Transcription** needs [whisper.cpp](https://github.com/ggml-org/whisper.cpp). On macOS run `brew install whisper-cpp`; elsewhere `whisper-cli` must be on your PATH. Then download the model from Piuma's settings (574 MB).
-- **On Windows and Linux**, [ffmpeg](https://ffmpeg.org) on your PATH adds moving GIFs, video previews and playback of music files. Closing the window quits Piuma: minimise it to keep receiving messages.
+- **On Windows and Linux**, Piuma plays H.264 MP4 videos and WhatsApp GIFs directly. Add [ffmpeg](https://ffmpeg.org) to your PATH to play music in formats other than M4A, send GIF files, or save voice messages as M4A. Closing the window quits Piuma. Minimise it to keep receiving messages.
 
 ### Build it yourself
 
@@ -58,7 +58,7 @@ cd piuma
 cargo build --release
 ```
 
-On Debian and Ubuntu first install `libasound2-dev` and `libwayland-dev`. For colour emoji, put `NotoColorEmoji.ttf` next to the program or install `fonts-noto-color-emoji`.
+Install NASM to speed up H.264. On Debian and Ubuntu also install `libasound2-dev`, `libwayland-dev`, and `libclang-dev`. For colour emoji, put `NotoColorEmoji.ttf` next to the program or install `fonts-noto-color-emoji`.
 
 To look around with invented chats and no account, add `--demo`:
 
@@ -111,7 +111,7 @@ Other sites are contacted only for these features:
 - Telegram calls
 - WhatsApp group calls on accounts where WhatsApp hasn't enabled them for computers
 - Signed and notarised builds
-- On Windows and Linux: video calls, a built-in video player, replying from a notification
+- On Windows and Linux: replying from a notification
 
 ## Development
 
