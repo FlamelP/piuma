@@ -1,6 +1,6 @@
 [package]
 name = "piuma"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 description = "Lightweight native desktop client for multiple WhatsApp and Telegram accounts"
 license = "MIT"
@@ -51,11 +51,16 @@ coreaudio-rs = "0.14"
 notify-rust = "4.19"
 sys-locale = "0.3"
 swash = "0.2"
+sonora = "0.3"
 rusqlite = { version = "0.43", features = ["bundled"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["x11", "wayland"] }
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
+
+# Sul Mac serve solo alle prove.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+sonora = "0.3"
 
 [build-dependencies]
 winresource = "0.1"

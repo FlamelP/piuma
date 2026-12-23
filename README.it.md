@@ -46,7 +46,7 @@ Se non ti fidi di un file scaricato, confrontalo con `SHA256SUMS.txt` nella [pag
 ### Aggiunte facoltative
 
 - **Trascrizione:** serve [whisper.cpp](https://github.com/ggml-org/whisper.cpp). Su macOS esegui `brew install whisper-cpp`; altrove `whisper-cli` deve essere nel PATH. Poi scarica il modello dalle impostazioni di Piuma (574 MB).
-- **Su Windows e Linux**, [ffmpeg](https://ffmpeg.org) nel PATH aggiunge GIF in movimento, anteprime dei video e ascolto dei file musicali. Per le chiamate usa le cuffie: solo macOS toglie l'eco. Chiudere la finestra chiude Piuma: riducila a icona per continuare a ricevere.
+- **Su Windows e Linux**, [ffmpeg](https://ffmpeg.org) nel PATH aggiunge GIF in movimento, anteprime dei video e ascolto dei file musicali. Chiudere la finestra chiude Piuma: riducila a icona per continuare a ricevere.
 
 ### Compilarla da te
 

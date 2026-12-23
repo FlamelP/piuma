@@ -27,7 +27,7 @@ cat > $NUOVA/Contents/Info.plist <<'P'
 <key>CFBundleExecutable</key><string>piuma</string>
 <key>CFBundleIconFile</key><string>piuma</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.4.0</string>
+<key>CFBundleShortVersionString</key><string>0.4.1</string>
 <key>CFBundleVersion</key><string>VERSIONE</string>
 <key>NSMicrophoneUsageDescription</key><string>Serve per i messaggi vocali, il dettato e le chiamate.</string>
 <key>NSCameraUsageDescription</key><string>Serve per le videochiamate.</string>

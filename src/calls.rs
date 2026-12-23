@@ -1,5 +1,5 @@
 //! Chiamate e videochiamate di WhatsApp, a due e di gruppo: una alla volta, con microfono, altoparlante e fotocamera del Mac.
-//! Sul Mac l'eco si toglie con lo stesso componente usato da FaceTime; altrove servono le cuffie.
+//! Sul Mac l'eco si toglie con lo stesso componente usato da FaceTime; altrove con quello di WebRTC (`eco`).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -683,13 +683,20 @@ fn prepare(voice: async_channel::Sender<Vec<i16>>, heard: async_channel::Receive
     let rate = microphone.default_input_config()?.sample_rate();
     let mut narrow = Narrow::new(rate);
     let mut frame = Vec::with_capacity(FRAME);
+    let mut eco = crate::eco::Eco::new();
+    let (played, playing) = async_channel::bounded::<Vec<f32>>(64);
     let (input, _) = audio::listen(&microphone, move |samples| {
+        while let Ok(part) = playing.try_recv() {
+            eco.played(&part);
+        }
         for sample in samples {
             narrow.push(*sample, |sample| {
-                frame.push((sample.clamp(-1.0, 1.0) * 32767.0) as i16);
-                if frame.len() == FRAME {
-                    let _ = voice.try_send(std::mem::replace(&mut frame, Vec::with_capacity(FRAME)));
-                }
+                eco.heard(sample, |sample| {
+                    frame.push((sample.clamp(-1.0, 1.0) * 32767.0) as i16);
+                    if frame.len() == FRAME {
+                        let _ = voice.try_send(std::mem::replace(&mut frame, Vec::with_capacity(FRAME)));
+                    }
+                });
             });
         }
     })?;
@@ -707,6 +714,7 @@ fn prepare(voice: async_channel::Sender<Vec<i16>>, heard: async_channel::Receive
             while let Ok((who, more)) = apart.try_recv() {
                 voices.entry(who).or_default().push(&more);
             }
+            let mut heard_here = Vec::with_capacity((out.len() as f64 * step) as usize + 2);
             for sample in out {
                 while at >= 1.0 {
                     let mut next = [0.0];
@@ -714,11 +722,14 @@ fn prepare(voice: async_channel::Sender<Vec<i16>>, heard: async_channel::Receive
                         voice.add(&mut next);
                     }
                     (before, after) = (after, next[0]);
+                    heard_here.push(after);
                     at -= 1.0;
                 }
                 *sample = before + (after - before) * at as f32;
                 at += step;
             }
+            // Il microfono deve sapere che cosa sta uscendo, per toglierlo.
+            let _ = played.try_send(heard_here);
         },
         |e| eprintln!("audio: {e}"),
     )?;

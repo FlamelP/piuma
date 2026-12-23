@@ -46,7 +46,7 @@ If you'd rather not trust a download, compare it with `SHA256SUMS.txt` on the [r
 ### Optional extras
 
 - **Transcription** needs [whisper.cpp](https://github.com/ggml-org/whisper.cpp). On macOS run `brew install whisper-cpp`; elsewhere `whisper-cli` must be on your PATH. Then download the model from Piuma's settings (574 MB).
-- **On Windows and Linux**, [ffmpeg](https://ffmpeg.org) on your PATH adds moving GIFs, video previews and playback of music files. Use headphones for calls: only macOS removes the echo. Closing the window quits Piuma: minimise it to keep receiving messages.
+- **On Windows and Linux**, [ffmpeg](https://ffmpeg.org) on your PATH adds moving GIFs, video previews and playback of music files. Closing the window quits Piuma: minimise it to keep receiving messages.
 
 ### Build it yourself
 

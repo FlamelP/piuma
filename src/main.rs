@@ -11,6 +11,9 @@ mod calls;
 #[cfg_attr(not(target_os = "macos"), path = "altrove/camera.rs")]
 mod camera;
 mod demo;
+#[cfg(any(test, not(target_os = "macos")))]
+#[path = "altrove/eco.rs"]
+mod eco;
 #[cfg_attr(not(target_os = "macos"), path = "altrove/film.rs")]
 mod film;
 mod giphy;
