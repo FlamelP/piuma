@@ -1,0 +1,98 @@
+name: eseguibili
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  linux:
+    # La versione più vecchia disponibile: l'eseguibile funziona anche sui sistemi più recenti.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libxkbcommon-x11-0 libwayland-dev fonts-noto-color-emoji fonts-noto-core ffmpeg xvfb libgl1-mesa-dri libegl1
+      - run: cargo test --release
+      - run: cargo build --release
+      - run: pacchetti/linux.sh
+      - name: Prova del pacchetto
+        run: |
+          sudo apt-get install -y ./target/pacchetti/Piuma-linux-x64.deb
+          for scena in vario annuncio; do
+            timeout 90 xvfb-run -a -s "-screen 0 1280x900x24" piuma --demo --scena $scena --tema scuro --lingua en --cattura "$PWD/linux-$scena.png"
+          done
+          test -s linux-vario.png
+      - uses: actions/upload-artifact@v4
+        with: { name: linux, path: "target/pacchetti/Piuma-linux-x64.*", if-no-files-found: error }
+      - uses: actions/upload-artifact@v4
+        with: { name: prove-linux, path: "linux-*.png" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: emoji
+          path: |
+            /usr/share/fonts/truetype/noto/NotoColorEmoji.ttf
+            /usr/share/doc/fonts-noto-color-emoji/copyright
+
+  windows:
+    needs: linux
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal; rustup default stable
+      - run: cargo test --release
+      - run: cargo build --release
+      - uses: actions/download-artifact@v4
+        with: { name: emoji, path: emoji }
+      - name: Pacchetto
+        shell: bash
+        run: |
+          mkdir -p fuori/Piuma
+          cp target/release/piuma.exe fuori/Piuma/Piuma.exe
+          cp LICENSE README.md README.it.md fuori/Piuma/
+          cp "$(find emoji -name NotoColorEmoji.ttf)" fuori/Piuma/
+          cp "$(find emoji -name copyright)" fuori/Piuma/LICENSE.NotoColorEmoji
+          cd fuori && 7z a -tzip Piuma-windows-x64.zip Piuma
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: fuori/Piuma-windows-x64.zip, if-no-files-found: error }
+
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: ./crea-app.sh --solo-app
+      - run: |
+          codesign --verify --strict target/nuova/Piuma.app
+          mkdir -p target/dmg
+          mv target/nuova/Piuma.app target/dmg/
+          ln -s /Applications target/dmg/Applications
+          hdiutil create -volname Piuma -srcfolder target/dmg -format UDZO -ov target/Piuma-mac.dmg
+      - uses: actions/upload-artifact@v4
+        with: { name: mac, path: target/Piuma-mac.dmg, if-no-files-found: error }
+
+  pubblica:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows, mac]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: "{linux,windows,mac}", path: fuori, merge-multiple: true }
+      - run: |
+          cd fuori
+          sha256sum Piuma-* > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Piuma ${GITHUB_REF_NAME#v}" --notes-file ../pacchetti/note.md Piuma-* SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}

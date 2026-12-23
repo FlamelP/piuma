@@ -194,11 +194,83 @@ pub fn voice_to_m4a(source: &Path, target: &Path) -> Result<()> {
     let data = wav(&samples, RATE);
     let wav = wav_path;
     std::fs::write(&wav, data)?;
-    let done = std::process::Command::new("/usr/bin/afconvert").args(["-f", "m4af", "-d", "aac"]).arg(&wav).arg(target).status();
+    let done = crate::video::to_m4a(&wav, target);
     let _ = std::fs::remove_file(&wav);
-    if !done?.success() {
-        bail!(t!("vocale non convertito", "voice message not converted"));
+    done.context(t!("vocale non convertito", "voice message not converted"))?;
+    Ok(())
+}
+
+/// Apre l'ingresso audio nel formato che offre: sul Mac è a virgola mobile, altrove può essere a numeri interi. I campioni arrivano già in mono.
+pub fn listen(device: &cpal::Device, mut take: impl FnMut(&[f32]) + Send + 'static) -> Result<(cpal::Stream, u32)> {
+    fn open<T: cpal::SizedSample + Send + 'static>(device: &cpal::Device, config: cpal::StreamConfig, channels: usize, mut take: impl FnMut(&[f32]) + Send + 'static) -> Result<cpal::Stream>
+    where
+        f32: cpal::FromSample<T>,
+    {
+        let mut mono = Vec::new();
+        let ready = move |data: &[T], _: &cpal::InputCallbackInfo| {
+            mono.clear();
+            mono.extend(data.chunks(channels).map(|frame| frame.iter().map(|s| <f32 as cpal::FromSample<T>>::from_sample_(*s)).sum::<f32>() / channels as f32));
+            take(&mono);
+        };
+        Ok(device.build_input_stream(config, ready, |e| eprintln!("microfono: {e}"), None)?)
     }
+    let config = device.default_input_config().context(t!("Microfono non disponibile", "Microphone not available"))?;
+    let (rate, channels, format) = (config.sample_rate(), (config.channels() as usize).max(1), config.sample_format());
+    let take = move |samples: &[f32]| take(samples);
+    let stream = match format {
+        cpal::SampleFormat::F32 => open::<f32>(device, config.config(), channels, take)?,
+        cpal::SampleFormat::I16 => open::<i16>(device, config.config(), channels, take)?,
+        cpal::SampleFormat::I32 => open::<i32>(device, config.config(), channels, take)?,
+        _ => bail!(t!("Il microfono usa un formato che Piuma non conosce", "The microphone uses a format Piuma doesn't know")),
+    };
+    Ok((stream, rate))
+}
+
+/// Apre l'uscita audio predefinita. `fill` riempie un campione per ogni istante, uguale su tutti i canali.
+pub fn speak(device: &cpal::Device, fill: impl FnMut(&mut [f32]) + Send + 'static, broken: impl FnMut(cpal::Error) + Send + 'static) -> Result<cpal::Stream> {
+    fn open<T: cpal::SizedSample + cpal::FromSample<f32> + Send + 'static>(
+        device: &cpal::Device,
+        config: cpal::StreamConfig,
+        channels: usize,
+        mut fill: impl FnMut(&mut [f32]) + Send + 'static,
+        broken: impl FnMut(cpal::Error) + Send + 'static,
+    ) -> Result<cpal::Stream> {
+        let mut mono = Vec::new();
+        let ready = move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
+            mono.resize(out.len() / channels, 0.0);
+            fill(&mut mono);
+            for (frame, sample) in out.chunks_mut(channels).zip(&mono) {
+                frame.fill(T::from_sample_(*sample));
+            }
+        };
+        Ok(device.build_output_stream(config, ready, broken, None)?)
+    }
+    let config = device.default_output_config()?;
+    let channels = (config.channels() as usize).max(1);
+    Ok(match config.sample_format() {
+        cpal::SampleFormat::F32 => open::<f32>(device, config.config(), channels, fill, broken)?,
+        cpal::SampleFormat::I16 => open::<i16>(device, config.config(), channels, fill, broken)?,
+        cpal::SampleFormat::I32 => open::<i32>(device, config.config(), channels, fill, broken)?,
+        _ => bail!(t!("L'uscita audio usa un formato che Piuma non conosce", "The audio output uses a format Piuma doesn't know")),
+    })
+}
+
+/// Due note, per una chiamata in arrivo. Sul Mac si usa un suono di sistema.
+#[cfg(not(target_os = "macos"))]
+pub fn chime() -> Result<()> {
+    let device = cpal::default_host().default_output_device().context(t!("nessuna uscita audio", "no audio output"))?;
+    let rate = device.default_output_config()?.sample_rate() as f32;
+    let mut at = 0.0f32;
+    let fill = move |out: &mut [f32]| {
+        for sample in out {
+            let (tone, since) = if at < 0.35 { (660.0, at) } else { (880.0, at - 0.35) };
+            *sample = (std::f32::consts::TAU * tone * at).sin() * 0.18 * (-4.0 * since).exp();
+            at += 1.0 / rate;
+        }
+    };
+    let stream = speak(&device, fill, |e| eprintln!("audio: {e}"))?;
+    stream.play()?;
+    std::thread::sleep(std::time::Duration::from_millis(1100));
     Ok(())
 }
 
@@ -228,23 +300,15 @@ pub struct Recorder {
 impl Recorder {
     pub fn start() -> Result<Self> {
         let device = cpal::default_host().default_input_device().context(t!("Nessun microfono trovato", "No microphone found"))?;
-        let config = device.default_input_config().context(t!("Microfono non disponibile", "Microphone not available"))?;
-        let (rate, channels) = (config.sample_rate(), config.channels() as usize);
         let samples = Arc::new(Mutex::new(Vec::new()));
         let sink = samples.clone();
-        // Su macOS il formato predefinito è sempre a virgola mobile.
-        let stream = device.build_input_stream(
-            config.config(),
-            move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                let mut sink = sink.lock().unwrap_or_else(|p| p.into_inner());
-                // Un quarto d'ora basta per un vocale.
-                if sink.len() < rate as usize * 900 {
-                    sink.extend(data.chunks(channels).map(|frame| frame.iter().sum::<f32>() / channels as f32));
-                }
-            },
-            |e| eprintln!("microfono: {e}"),
-            None,
-        )?;
+        let (stream, rate) = listen(&device, move |heard| {
+            let mut sink = sink.lock().unwrap_or_else(|p| p.into_inner());
+            // Un'ora basta per un vocale.
+            if sink.len() < LONGEST {
+                sink.extend(heard);
+            }
+        })?;
         stream.play()?;
         Ok(Self { _stream: stream, samples, rate })
     }
@@ -402,8 +466,7 @@ fn play(path: &Path, deck: &Arc<Deck>, repaint: &impl Fn()) -> Result<()> {
     let samples = read(path)?;
     deck.seconds.store((samples.len() as u32).div_ceil(RATE), Ordering::Relaxed);
     let device = cpal::default_host().default_output_device().context(t!("nessuna uscita audio", "no audio output"))?;
-    let config = device.default_output_config()?;
-    let (rate, channels) = (config.sample_rate(), config.channels() as usize);
+    let rate = device.default_output_config()?.sample_rate();
     let total = samples.len() as f32;
     let mut tape = Stretch { samples, next: 0, target: 0.0 };
     let (mut block, mut at) = (Vec::with_capacity(Stretch::HOP), 0.0f64);
@@ -411,9 +474,9 @@ fn play(path: &Path, deck: &Arc<Deck>, repaint: &impl Fn()) -> Result<()> {
     let step = RATE as f64 / rate as f64;
     let shared = deck.clone();
     let broken = deck.clone();
-    let stream = device.build_output_stream(
-        config.config(),
-        move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
+    let stream = speak(
+        &device,
+        move |out: &mut [f32]| {
             let jump = shared.seek.swap(NOWHERE, Ordering::Relaxed);
             if jump != NOWHERE {
                 tape.seek(f32::from_bits(jump));
@@ -424,7 +487,7 @@ fn play(path: &Path, deck: &Arc<Deck>, repaint: &impl Fn()) -> Result<()> {
                 return;
             }
             let speed = f32::from_bits(shared.speed.load(Ordering::Relaxed));
-            for frame in out.chunks_mut(channels) {
+            for sample in out.iter_mut() {
                 // Tra un campione e il successivo si interpola: serve alle uscite che non vanno a 48 kHz.
                 while at as usize >= block.len() {
                     if tape.done() {
@@ -437,7 +500,7 @@ fn play(path: &Path, deck: &Arc<Deck>, repaint: &impl Fn()) -> Result<()> {
                 let index = at as usize;
                 let before = if index == 0 { last } else { block.get(index - 1).copied().unwrap_or(0.0) };
                 let here = block.get(index).copied().unwrap_or(0.0);
-                frame.fill(before + (here - before) * at.fract() as f32);
+                *sample = before + (here - before) * at.fract() as f32;
                 at += step;
             }
             if shared.seek.load(Ordering::Relaxed) == NOWHERE {
@@ -450,7 +513,6 @@ fn play(path: &Path, deck: &Arc<Deck>, repaint: &impl Fn()) -> Result<()> {
             eprintln!("audio: {e}");
             broken.stopped.store(true, Ordering::Relaxed);
         },
-        None,
     )?;
     stream.play()?;
     let mut silent = false;

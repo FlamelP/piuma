@@ -365,7 +365,7 @@ impl App {
         ui.add_space(14.0);
         ui.label(bold(t!("Trascrizione", "Transcription"), 16.0));
         if !crate::scribe::installed() {
-            ui.label(t!("Serve Whisper. Si installa dal Terminale con: brew install whisper-cpp", "You need Whisper. Install it from the Terminal with: brew install whisper-cpp"));
+            ui.label(if !crate::system::MAC { t!("Serve Whisper: installa whisper.cpp, in modo che il programma whisper-cli sia nel PATH.", "You need Whisper: install whisper.cpp so that whisper-cli is on your PATH.") } else { t!("Serve Whisper. Si installa dal Terminale con: brew install whisper-cpp", "You need Whisper. Install it from the Terminal with: brew install whisper-cpp") });
         } else if crate::scribe::ready(&self.hub.dir) {
             ui.label(t!("Pronta. I vocali si trascrivono sul Mac e non escono da qui.", "Ready. Voice messages are transcribed on this Mac and never leave it."));
         } else if let Some(done) = self.hub.scribe.downloading() {
@@ -405,7 +405,7 @@ impl App {
             }
             return;
         }
-        ui.label(tf!("Tolgo {} e cancello da questo Mac le sue chat e i suoi file. Sul telefono non cambia nulla.", "This removes {} and deletes its chats and files from this Mac. Nothing changes on your phone.", account.label));
+        ui.label(tf!("Tolgo {} e cancello da questo computer le sue chat e i suoi file. Sul telefono non cambia nulla.", "This removes {} and deletes its chats and files from this computer. Nothing changes on your phone.", account.label));
         ui.horizontal(|ui| {
             let button = egui::Button::new(bold(t!("Togli l'account", "Remove account"), 13.0).color(Color32::WHITE)).fill(Color32::from_rgb(0xB4, 0x23, 0x18));
             if ui.add(button).clicked() {

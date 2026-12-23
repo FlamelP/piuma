@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Piuma
+Comment=WhatsApp and Telegram accounts in one window
+Comment[it]=Account WhatsApp e Telegram in una sola finestra
+Exec=piuma
+Icon=piuma
+Categories=Network;InstantMessaging;
+Terminal=false
+StartupWMClass=piuma

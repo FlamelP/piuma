@@ -223,6 +223,14 @@ pub fn picture(buffer: &cv::CVPixelBuffer) -> Option<ColorImage> {
     }
 }
 
+pub fn to_m4a(source: &Path, target: &Path) -> Result<()> {
+    let done = std::process::Command::new("/usr/bin/afconvert").args(["-f", "m4af", "-d", "aac"]).arg(source).arg(target).status()?;
+    if !done.success() {
+        bail!(t!("file non convertito", "file not converted"));
+    }
+    Ok(())
+}
+
 /// Trasforma una .gif nel video muto che WhatsApp si aspetta.
 pub fn gif_to_mp4(source: &Path, target: &Path) -> Result<()> {
     let file = std::io::BufReader::new(std::fs::File::open(source)?);

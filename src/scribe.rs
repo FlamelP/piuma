@@ -4,7 +4,6 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail};
@@ -17,7 +16,7 @@ const MODEL: &str = "ggml-large-v3-turbo-q5_0.bin";
 const SOURCE: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin";
 const SIZE: u64 = 574_041_195;
 const DIGEST: &str = "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2";
-const PROGRAMS: [&str; 2] = ["/opt/homebrew/bin/whisper-cli", "/usr/local/bin/whisper-cli"];
+const PROGRAM: &str = "whisper-cli";
 
 #[derive(Default)]
 struct State {
@@ -62,7 +61,7 @@ pub fn ready(dir: &Path) -> bool {
 }
 
 pub fn installed() -> bool {
-    PROGRAMS.iter().any(|p| Path::new(p).exists())
+    crate::system::find(PROGRAM).is_some()
 }
 
 /// Scarica il modello, solo quando la persona lo chiede.
@@ -114,7 +113,7 @@ fn download(hub: &Hub) -> Result<()> {
 
 /// Trascrive un file audio. Blocca fino alla fine.
 pub fn transcribe(dir: &Path, source: &Path) -> Result<String> {
-    let program = PROGRAMS.iter().find(|p| Path::new(p).exists()).context(t!("Whisper non è installato", "Whisper isn't installed"))?;
+    let program = crate::system::find(PROGRAM).context(t!("Whisper non è installato", "Whisper isn't installed"))?;
     let model = model(dir);
     if !model.exists() {
         bail!(t!("manca il modello di Whisper: si scarica dalle impostazioni di Piuma", "Whisper's model is missing: download it from Piuma's settings"));
@@ -125,7 +124,7 @@ pub fn transcribe(dir: &Path, source: &Path) -> Result<String> {
     let name = format!("piuma-voce-{}-{}.wav", std::process::id(), jiff::Timestamp::now().as_nanosecond());
     let wav = std::env::temp_dir().join(name);
     std::fs::write(&wav, audio::wav(&samples.iter().map(|s| (s * 32767.0) as i16).collect::<Vec<_>>(), 16_000))?;
-    let output = Command::new(program).arg("-m").arg(&model).arg("-f").arg(&wav).args(["-l", "auto", "-nt", "-np", "-t", "4"]).output();
+    let output = crate::system::command(program).arg("-m").arg(&model).arg("-f").arg(&wav).args(["-l", "auto", "-nt", "-np", "-t", "4"]).output();
     let _ = std::fs::remove_file(&wav);
     let output = output?;
     if !output.status.success() {

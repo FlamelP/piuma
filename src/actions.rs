@@ -94,6 +94,11 @@ pub enum Action {
     Channels,
     LeaveChannel { chat: String },
     ShowOnline { on: bool },
+    // messaggi sponsorizzati di Telegram
+    Ads { chat: String },
+    AdView { id: Vec<u8> },
+    AdClick { id: Vec<u8>, media: bool },
+    AdReport { chat: String, id: Vec<u8>, option: Vec<u8> },
     ProfileName { name: String },
     ProfileAbout { text: String },
     ProfilePhoto { path: PathBuf },
@@ -554,6 +559,10 @@ impl Worker {
                 if msg.once != once::SEALED {
                     bail!(t!("Questo messaggio è già stato aperto", "This message was already opened"));
                 }
+                // Si apre una volta sola: meglio non consumarla dove il video non si potrebbe vedere.
+                if msg.kind == Kind::Video && !crate::system::MAC {
+                    bail!(t!("Su questo sistema il video si può aprire solo dal telefono", "On this system the video can only be opened on your phone"));
+                }
                 let path = self.download(&chat, &id, ONCE_PREFIX, false).await?;
                 store.spend(account, &chat, &id)?;
                 self.hub.notify(Notice::ShowOnce { path, kind: msg.kind });
@@ -805,6 +814,8 @@ impl Worker {
                 client.newsletter().leave(&jid(&chat)?).await?;
                 store.clear_chat(account, &chat, true)?;
             }
+            // Esistono solo su Telegram.
+            Action::Ads { .. } | Action::AdView { .. } | Action::AdClick { .. } | Action::AdReport { .. } => {}
             Action::ShowOnline { on } => {
                 if on {
                     client.presence().set_available().await?;

@@ -195,6 +195,11 @@ impl Drop for Open {
     }
 }
 
+/// Gli oggetti temporanei di macOS si liberano subito, non alla fine della chiamata.
+pub fn pool<T>(work: impl FnOnce() -> T) -> T {
+    objc2::rc::autoreleasepool(|_| work())
+}
+
 /// Legge il video di una persona.
 pub struct Decoder {
     // Prima di `slot`: la sessione si chiude quando il posto dove scrive esiste ancora.

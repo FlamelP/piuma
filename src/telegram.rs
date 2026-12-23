@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,7 +23,7 @@ use grammers_session::{Session, SessionData};
 use tokio::sync::mpsc;
 
 use crate::actions::{Action, kind_of, mime, picture_path, safe_name};
-use crate::hub::{GroupInfo, Hub, Member, Notice, Status};
+use crate::hub::{Ad, GroupInfo, Hub, Member, Notice, Status};
 use crate::store::{self, Kind, Msg, Shelf, delivery, role};
 
 pub enum Command {
@@ -131,6 +130,9 @@ async fn connect(hub: &Arc<Hub>, account: &str, mut commands: mpsc::UnboundedRec
             writer.execute(action).await;
         }
     });
+    if let Ok(dir) = hub.media_dir(account) {
+        let _ = std::fs::remove_dir_all(dir.join(ADS));
+    }
     let mut autosave = tokio::time::interval(Duration::from_secs(60));
     loop {
         tokio::select! {
@@ -175,6 +177,11 @@ async fn connect(hub: &Arc<Hub>, account: &str, mut commands: mpsc::UnboundedRec
             },
             command = commands.recv() => match command {
                 Some(Command::OpenChat(chat)) => if let Some(peer) = known(&peers, &chat) {
+                    if hub.store.chat(account, &chat).is_some_and(|c| c.is_channel() || c.role == role::TELEGRAM_BOT) {
+                        let work = Work { hub: hub.clone(), account: account.into(), client: client.clone(), peers: peers.clone() };
+                        let chat = chat.clone();
+                        tokio::spawn(async move { work.execute(Action::Ads { chat }).await });
+                    }
                     // Un errore su una chat non deve chiudere il collegamento.
                     if let Err(e) = load_history(hub, account, &client, &peers, &chat, peer).await {
                         eprintln!("telegram: cronologia non disponibile: {e:#}");
@@ -455,6 +462,7 @@ fn role_of(peer: &Peer) -> i64 {
     match peer {
         Peer::Group(_) => role::TELEGRAM_GROUP,
         Peer::Channel(_) => role::TELEGRAM_CHANNEL,
+        Peer::User(user) if user.is_bot() => role::TELEGRAM_BOT,
         _ => role::PLAIN,
     }
 }
@@ -463,6 +471,9 @@ fn role_of(peer: &Peer) -> i64 {
 fn muted_until(seconds: i32) -> i64 {
     if seconds == i32::MAX { -1 } else { i64::from(seconds) * 1000 }
 }
+
+/// Cartella delle immagini degli annunci: si svuota a ogni avvio.
+const ADS: &str = "annunci";
 
 struct Work {
     hub: Arc<Hub>,
@@ -474,8 +485,8 @@ struct Work {
 impl Work {
     async fn execute(&self, action: Action) {
         // Le foto del profilo si chiedono da sole: se mancano restano le iniziali.
-        let quiet = matches!(action, Action::Picture { .. } | Action::Gallery { .. } | Action::Info { .. } | Action::Read { .. } | Action::Typing { .. } | Action::Download { auto: true, .. });
-        let silent = matches!(action, Action::Typing { .. } | Action::ShowOnline { .. });
+        let quiet = matches!(action, Action::Ads { .. } | Action::AdView { .. } | Action::AdClick { .. } | Action::Picture { .. } | Action::Gallery { .. } | Action::Info { .. } | Action::Read { .. } | Action::Typing { .. } | Action::Download { auto: true, .. });
+        let silent = matches!(action, Action::Typing { .. } | Action::ShowOnline { .. } | Action::AdView { .. } | Action::AdClick { .. });
         match self.act(action).await {
             Ok(()) if silent => {}
             Ok(()) => self.hub.changed(),
@@ -622,6 +633,14 @@ impl Work {
             Action::ShowOnline { on } => {
                 client.invoke(&tl::functions::account::UpdateStatus { offline: !on }).await?;
             }
+            Action::Ads { chat } => self.ads(&chat).await?,
+            Action::AdView { id } => {
+                client.invoke(&tl::functions::messages::ViewSponsoredMessage { random_id: id }).await?;
+            }
+            Action::AdClick { id, media } => {
+                client.invoke(&tl::functions::messages::ClickSponsoredMessage { media, fullscreen: false, random_id: id }).await?;
+            }
+            Action::AdReport { chat, id, option } => self.report_ad(&chat, id, option).await?,
             Action::Typing { chat, on } => {
                 let action = if on { tl::enums::SendMessageAction::SendMessageTypingAction } else { tl::enums::SendMessageAction::SendMessageCancelAction };
                 client.invoke(&tl::functions::messages::SetTyping { peer: (&self.peer(&chat)?).into(), top_msg_id: None, action }).await?;
@@ -782,6 +801,96 @@ impl Work {
         Ok(())
     }
 
+    /// I messaggi sponsorizzati di un canale o di un bot, da tenere cinque minuti.
+    async fn ads(&self, chat: &str) -> Result<()> {
+        const KEEP: i64 = 300;
+        let now = jiff::Timestamp::now().as_second();
+        if now - self.hub.live(&self.account, chat).ads_at < KEEP {
+            return Ok(());
+        }
+        let request = tl::functions::messages::GetSponsoredMessages { peer: (&self.peer(chat)?).into(), msg_id: None };
+        let found = match self.client.invoke(&request).await? {
+            tl::enums::messages::SponsoredMessages::Messages(found) => found.messages,
+            tl::enums::messages::SponsoredMessages::Empty => Vec::new(),
+        };
+        // Se ne mostra uno per volta: gli altri non si scaricano.
+        let Some(tl::enums::SponsoredMessage::Message(raw)) = found.into_iter().next() else {
+            self.set_ad(chat, now, None);
+            return Ok(());
+        };
+        let media = raw.media.and_then(Media::from_raw);
+        let mut ad = Ad {
+            recommended: raw.recommended,
+            can_report: raw.can_report,
+            title: raw.title,
+            text: raw.message,
+            url: raw.url,
+            button: raw.button_text,
+            info: [raw.sponsor_info, raw.additional_info].into_iter().flatten().collect::<Vec<_>>().join("\n\n"),
+            color: match raw.color {
+                Some(tl::enums::PeerColor::Color(c)) => c.color,
+                _ => None,
+            },
+            id: raw.random_id,
+            ..Default::default()
+        };
+        // Il testo si vede subito, le immagini appena arrivano.
+        self.set_ad(chat, now, Some(ad.clone()));
+        let dir = self.hub.media_dir(&self.account)?.join(ADS);
+        std::fs::create_dir_all(&dir)?;
+        let name: String = ad.id.iter().map(|b| format!("{b:02x}")).collect();
+        if let Some(photo) = raw.photo {
+            let path = dir.join(format!("{name}-foto.jpg"));
+            if self.fetch(&grammers_client::media::Photo::from_raw(photo), path.clone()).await.is_ok() {
+                ad.portrait = Some(path.to_string_lossy().into_owned());
+            }
+        }
+        let kind = match &media {
+            Some(Media::Photo(_)) => Some(("jpg", false)),
+            Some(Media::Document(d)) if d.mime_type().is_some_and(|m| m.starts_with("video/")) => Some(("mp4", true)),
+            _ => None,
+        };
+        if let (Some(media), Some((extension, video))) = (&media, kind) {
+            let path = dir.join(format!("{name}.{extension}"));
+            if self.fetch(media, path.clone()).await.is_ok() {
+                (ad.picture, ad.video) = (Some(path.to_string_lossy().into_owned()), video);
+            }
+        }
+        self.set_ad(chat, now, Some(ad));
+        Ok(())
+    }
+
+    fn set_ad(&self, chat: &str, now: i64, ad: Option<Ad>) {
+        self.hub.update_live(&self.account, chat, |live| {
+            live.ads = ad.into_iter().collect();
+            live.ads_at = now;
+        });
+    }
+
+    async fn report_ad(&self, chat: &str, id: Vec<u8>, option: Vec<u8>) -> Result<()> {
+        use tl::enums::channels::SponsoredMessageReportResult as Outcome;
+        let request = tl::functions::messages::ReportSponsoredMessage { random_id: id, option };
+        match self.client.invoke(&request).await? {
+            Outcome::ChooseOption(ask) => {
+                let options = ask.options.into_iter().map(|o| {
+                    let tl::enums::SponsoredMessageReportOption::Option(o) = o;
+                    (o.text, o.option)
+                });
+                let reasons = Some((ask.title, options.collect()));
+                self.hub.update_live(&self.account, chat, |live| live.ads.iter_mut().for_each(|ad| ad.reasons = reasons.clone()));
+            }
+            Outcome::AdsHidden => {
+                self.set_ad(chat, jiff::Timestamp::now().as_second(), None);
+                self.hub.notify(Notice::Done(t!("Telegram non ti mostrerà più annunci", "Telegram won't show you ads any more").into()));
+            }
+            Outcome::Reported => {
+                self.set_ad(chat, jiff::Timestamp::now().as_second(), None);
+                self.hub.notify(Notice::Done(t!("Annuncio segnalato a Telegram", "Ad reported to Telegram").into()));
+            }
+        }
+        Ok(())
+    }
+
     /// Scarica su un file provvisorio: se si interrompe non resta una foto a metà.
     async fn fetch<D: grammers_client::media::Downloadable>(&self, item: &D, path: PathBuf) -> Result<()> {
         let partial = path.with_extension("part");
@@ -877,6 +986,8 @@ fn human(e: &anyhow::Error) -> String {
     let known = [
         ("CHAT_WRITE_FORBIDDEN", t!("in questa chat non puoi scrivere", "you can't write in this chat")),
         ("CHAT_SEND_", t!("gli amministratori non permettono di inviare questo", "admins don't allow sending this")),
+        ("AD_EXPIRED", t!("questo annuncio è scaduto", "this ad has expired")),
+        ("PREMIUM_ACCOUNT_REQUIRED", t!("nascondere gli annunci richiede Telegram Premium", "hiding ads requires Telegram Premium")),
         ("USER_BANNED_IN_CHANNEL", t!("Telegram ti impedisce di scrivere nei gruppi pubblici", "Telegram is keeping you from writing in public groups")),
         ("CHAT_ADMIN_REQUIRED", t!("serve essere amministratore", "you need to be an admin")),
         ("REACTION_INVALID", t!("questa reazione non è ammessa qui", "this reaction isn't allowed here")),
@@ -1019,12 +1130,11 @@ async fn save_session(path: &Path, session: &PersistentSession) -> Result<()> {
     let data = session.snapshot().await?;
     let bytes = serde_json::to_vec(&data)?;
     let temporary: PathBuf = path.with_extension("tmp");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&temporary)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&temporary)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
     std::fs::rename(temporary, path)?;
@@ -1164,8 +1274,8 @@ mod tests {
         let again = load_session(&path).unwrap();
         assert_eq!(again.home_dc_id().unwrap(), 4);
         assert_eq!(again.dc_option(4).unwrap().unwrap().auth_key, Some([7; 256]));
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions()) & 0o777, 0o600);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1,8 +1,16 @@
 #!/bin/sh
-# Compila Piuma e la installa nelle Applicazioni.
+# Compila Piuma e la installa nelle Applicazioni. Con --solo-app la lascia in target/nuova, per distribuirla.
 set -e
 cd "$(dirname "$0")"
-cargo build --release
+if [ "$1" = "--solo-app" ]; then
+  # Una sola app per i Mac Apple silicon e Intel.
+  cargo build --release --target aarch64-apple-darwin
+  cargo build --release --target x86_64-apple-darwin
+  mkdir -p target/release
+  lipo -create -output target/release/piuma target/aarch64-apple-darwin/release/piuma target/x86_64-apple-darwin/release/piuma
+else
+  cargo build --release
+fi
 # Si prepara a parte e si scambia alla fine: se macOS legge l'app a metà, ne ricorda un'icona bianca.
 NUOVA=target/nuova/Piuma.app
 rm -rf target/nuova
@@ -19,7 +27,7 @@ cat > $NUOVA/Contents/Info.plist <<'P'
 <key>CFBundleExecutable</key><string>piuma</string>
 <key>CFBundleIconFile</key><string>piuma</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.0</string>
+<key>CFBundleShortVersionString</key><string>0.4.0</string>
 <key>CFBundleVersion</key><string>VERSIONE</string>
 <key>NSMicrophoneUsageDescription</key><string>Serve per i messaggi vocali, il dettato e le chiamate.</string>
 <key>NSCameraUsageDescription</key><string>Serve per le videochiamate.</string>
@@ -38,6 +46,7 @@ P
 # Un numero nuovo a ogni creazione: il Mac tiene in memoria l'icona per versione, e una copia vuota resterebbe lì.
 plutil -replace CFBundleVersion -string "$(date +%Y%m%d.%H%M%S)" $NUOVA/Contents/Info.plist
 codesign --force --sign - $NUOVA
+if [ "$1" = "--solo-app" ]; then exit 0; fi
 # Si prepara a parte e si scambia in un colpo: il Mac non vede mai un'app a metà.
 DOVE=/Applications/Piuma.app
 rm -rf target/vecchia

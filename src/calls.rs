@@ -1,5 +1,5 @@
 //! Chiamate e videochiamate di WhatsApp, a due e di gruppo: una alla volta, con microfono, altoparlante e fotocamera del Mac.
-//! L'eco si toglie con lo stesso componente di macOS usato da FaceTime.
+//! Sul Mac l'eco si toglie con lo stesso componente usato da FaceTime; altrove servono le cuffie.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,8 +7,11 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+#[cfg(target_os = "macos")]
 use coreaudio::audio_unit::audio_format::LinearPcmFlags;
+#[cfg(target_os = "macos")]
 use coreaudio::audio_unit::render_callback::{Args, data::Interleaved};
+#[cfg(target_os = "macos")]
 use coreaudio::audio_unit::{AudioUnit, Element, IOType, SampleFormat, Scope, StreamFormat};
 use eframe::egui::ColorImage;
 use whatsapp_rust::Client;
@@ -205,7 +208,10 @@ fn ring(hub: Arc<Hub>, number: u64) {
         let waiting = || hub.calls.current().is_some_and(|c| c.number == number && c.stage == Stage::Incoming);
         while waiting() && start.elapsed() < UNANSWERED {
             if hub.store.setting("notify_sound").as_deref() != Some("0") {
+                #[cfg(target_os = "macos")]
                 let _ = std::process::Command::new("/usr/bin/afplay").arg("/System/Library/Sounds/Submarine.aiff").status();
+                #[cfg(not(target_os = "macos"))]
+                let _ = audio::chime();
             }
             std::thread::sleep(Duration::from_millis(1200));
         }
@@ -238,7 +244,7 @@ fn screen(hub: &Arc<Hub>, account: &str, number: u64) -> async_channel::Sender<V
         while let Ok(frame) = frames.recv_blocking() {
             let who = frame.sender.as_ref().map_or_else(|| OTHER.to_string(), |s| person(&hub, &account, s));
             let decoder = decoders.entry(who.clone()).or_insert_with(camera::Decoder::new);
-            match objc2::rc::autoreleasepool(|_| decoder.decode(&frame.data)) {
+            match camera::pool(|| decoder.decode(&frame.data)) {
                 Ok(Some(image)) => {
                     hub.calls.show(number, &who, Some(camera::upright(image, frame.orientation)));
                     hub.ctx.request_repaint();
@@ -599,6 +605,7 @@ impl Sound {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn prepare(voice: async_channel::Sender<Vec<i16>>, heard: async_channel::Receiver<Vec<i16>>, apart: async_channel::Receiver<(String, Vec<i16>)>) -> Result<AudioUnit> {
     let explain = |e: coreaudio::Error| anyhow!(tf!("Audio del Mac non disponibile: {e}", "Mac audio not available: {e}"));
     let mut unit = AudioUnit::new_uninitialized(IOType::VoiceProcessingIO).map_err(explain)?;
@@ -643,6 +650,111 @@ fn prepare(voice: async_channel::Sender<Vec<i16>>, heard: async_channel::Receive
     Ok(unit)
 }
 
+/// Fuori dal Mac: ingresso e uscita separati, ciascuno alla sua frequenza.
+#[cfg(not(target_os = "macos"))]
+struct Unit {
+    input: cpal::Stream,
+    output: cpal::Stream,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Unit {
+    fn start(&mut self) -> Result<()> {
+        use cpal::traits::StreamTrait;
+        self.input.play()?;
+        self.output.play()?;
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        use cpal::traits::StreamTrait;
+        self.input.pause()?;
+        self.output.pause()?;
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn prepare(voice: async_channel::Sender<Vec<i16>>, heard: async_channel::Receiver<Vec<i16>>, apart: async_channel::Receiver<(String, Vec<i16>)>) -> Result<Unit> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let host = cpal::default_host();
+    let microphone = host.default_input_device().context(t!("Nessun microfono trovato", "No microphone found"))?;
+    let speaker = host.default_output_device().context(t!("nessuna uscita audio", "no audio output"))?;
+    let rate = microphone.default_input_config()?.sample_rate();
+    let mut narrow = Narrow::new(rate);
+    let mut frame = Vec::with_capacity(FRAME);
+    let (input, _) = audio::listen(&microphone, move |samples| {
+        for sample in samples {
+            narrow.push(*sample, |sample| {
+                frame.push((sample.clamp(-1.0, 1.0) * 32767.0) as i16);
+                if frame.len() == FRAME {
+                    let _ = voice.try_send(std::mem::replace(&mut frame, Vec::with_capacity(FRAME)));
+                }
+            });
+        }
+    })?;
+
+    let mut playout = Playout::default();
+    let mut voices: HashMap<String, Playout> = HashMap::new();
+    let step = f64::from(RATE) / f64::from(speaker.default_output_config()?.sample_rate());
+    let (mut at, mut before, mut after) = (1.0f64, 0.0f32, 0.0f32);
+    let output = audio::speak(
+        &speaker,
+        move |out| {
+            while let Ok(more) = heard.try_recv() {
+                playout.push(&more);
+            }
+            while let Ok((who, more)) = apart.try_recv() {
+                voices.entry(who).or_default().push(&more);
+            }
+            for sample in out {
+                while at >= 1.0 {
+                    let mut next = [0.0];
+                    for voice in voices.values_mut().chain([&mut playout]) {
+                        voice.add(&mut next);
+                    }
+                    (before, after) = (after, next[0]);
+                    at -= 1.0;
+                }
+                *sample = before + (after - before) * at as f32;
+                at += step;
+            }
+        },
+        |e| eprintln!("audio: {e}"),
+    )?;
+    Ok(Unit { input, output })
+}
+
+/// Porta il microfono a 16 kHz facendo la media, senza perdere il filo tra un blocco e l'altro.
+#[cfg(any(test, not(target_os = "macos")))]
+struct Narrow {
+    step: f64,
+    at: f64,
+    sum: f32,
+    count: f32,
+    last: f32,
+}
+
+#[cfg(any(test, not(target_os = "macos")))]
+impl Narrow {
+    fn new(rate: u32) -> Self {
+        Self { step: f64::from(RATE) / f64::from(rate.max(1)), at: 0.0, sum: 0.0, count: 0.0, last: 0.0 }
+    }
+
+    fn push(&mut self, sample: f32, mut out: impl FnMut(f32)) {
+        (self.sum, self.count) = (self.sum + sample, self.count + 1.0);
+        self.at += self.step;
+        while self.at >= 1.0 {
+            self.at -= 1.0;
+            if self.count > 0.0 {
+                self.last = self.sum / self.count;
+                (self.sum, self.count) = (0.0, 0.0);
+            }
+            out(self.last);
+        }
+    }
+}
+
 /// La voce arriva a scatti: se ne tiene un po' da parte, senza accumulare ritardo.
 #[derive(Default)]
 struct Playout {
@@ -673,6 +785,17 @@ impl Playout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn il_microfono_arriva_a_sedici_kilohertz() {
+        for rate in [48_000, 44_100, 16_000, 8_000] {
+            let mut narrow = Narrow::new(rate);
+            let mut got = Vec::new();
+            (0..rate).for_each(|_| narrow.push(0.5, |s| got.push(s)));
+            assert!(got.len().abs_diff(RATE as usize) <= 1, "{rate}: {}", got.len());
+            assert!(got.iter().all(|s| (s - 0.5).abs() < 1e-6));
+        }
+    }
 
     #[test]
     fn una_chiamata_alla_volta() {

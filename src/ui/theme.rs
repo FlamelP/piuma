@@ -100,15 +100,35 @@ impl Theme {
 }
 
 /// I file di sistema si mappano invece di leggerli: le parti non usate non occupano memoria.
-fn system_font(path: &str) -> Option<&'static [u8]> {
+pub fn system_font(path: &str) -> Option<&'static [u8]> {
     let file = File::open(path).ok()?;
-    // SAFETY: file di sistema in sola lettura, che macOS non modifica a sistema acceso.
+    // SAFETY: file di sistema in sola lettura, che non cambia mentre Piuma è aperta.
     let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
     Some(Box::leak(Box::new(map)))
 }
 
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
+    // Fuori dal Mac: Segoe su Windows, il carattere più comune su Linux.
+    if !crate::system::MAC {
+        const SETS: [(&str, &str); 4] = [
+            ("C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\seguisb.ttf"),
+            ("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+            ("/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"),
+        ];
+        if let Some((plain, bold)) = SETS.iter().find_map(|(plain, bold)| Some((system_font(plain)?, system_font(bold)?))) {
+            fonts.font_data.insert("sf".into(), FontData::from_static(plain).into());
+            fonts.font_data.insert("sf-bold".into(), FontData::from_static(bold).into());
+            fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "sf".into());
+        }
+        for (name, path) in [("world", "C:\\Windows\\Fonts\\msyh.ttc"), ("world", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")] {
+            if let Some(bytes) = system_font(path) {
+                fonts.font_data.insert(name.into(), FontData::from_static(bytes).into());
+                fonts.families.entry(FontFamily::Proportional).or_default().push(name.into());
+            }
+        }
+    }
     if let Some(bytes) = system_font("/System/Library/Fonts/SFNS.ttf") {
         for (name, weight) in [("sf", 400.0), ("sf-bold", 640.0)] {
             let tweak = FontTweak { coords: VariationCoords::new([(b"wght", weight)]), ..Default::default() };

@@ -73,7 +73,7 @@ pub(super) fn paint_cropped(ui: &Ui, texture: &egui::TextureHandle, rect: Rect, 
 }
 
 /// Il tondo al centro di un'anteprima, con quello che succede facendo clic.
-fn badge(ui: &Ui, rect: Rect, response: &Response, glyph: &str) {
+pub(super) fn badge(ui: &Ui, rect: Rect, response: &Response, glyph: &str) {
     let shade = if response.hovered() || response.has_focus() { 190 } else { 140 };
     ui.painter().circle_filled(rect.center(), 24.0, Color32::from_black_alpha(shade));
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, FontId::proportional(22.0), Color32::WHITE);
@@ -115,6 +115,11 @@ impl App {
             .frame(Frame::new().inner_margin(Margin { left: 12, right: 12, top: 6, bottom: 12 }))
             .show(ui, |ui| self.composer(ui, &chat, cover));
         self.elsewhere(ui, &chat);
+        if chat.role == crate::store::role::TELEGRAM_BOT
+            && let Some(ad) = self.hub.live(&chat.account, &chat.id).ads.first()
+        {
+            self.bot_ad(ui, &chat, ad);
+        }
         self.timeline(ui, &chat, cover);
         self.dropped(ui, &chat);
     }
@@ -238,6 +243,9 @@ impl App {
         }
         let mut wishes = Vec::new();
         let messages = std::mem::take(&mut self.messages);
+        let ad = if chat.is_channel() { self.hub.live(&chat.account, &chat.id).ads.into_iter().next() } else { None };
+        let pulled = ui.input(|i| i.smooth_scroll_delta().y) < 0.0;
+        let mut ad_height = 0.0;
         let mut more = false;
         let jump = self.scroll_to.take();
         let area = ui.available_rect_before_wrap();
@@ -286,8 +294,19 @@ impl App {
                     last = Some(msg);
                 }
                 ui.add_space(12.0);
+                if let Some(ad) = ad.as_ref().filter(|_| self.ad_open) {
+                    ad_height = ui.scope(|ui| self.channel_ad(ui, chat, ad)).response.rect.height();
+                }
             });
-        let below = scroll.content_size.y - scroll.inner_rect.height() - scroll.state.clamped_offset().y;
+        // L'annuncio compare scorrendo oltre l'ultimo messaggio, o da subito se non c'è niente da scorrere.
+        let room = scroll.inner_rect.height();
+        let at_end = scroll.content_size.y - room - scroll.state.clamped_offset().y < 2.0;
+        let over = ui.rect_contains_pointer(area);
+        if ad.is_some() && !self.ad_open && (scroll.content_size.y <= room || at_end && pulled && over) {
+            self.ad_open = true;
+            ui.ctx().request_repaint();
+        }
+        let below = scroll.content_size.y - ad_height - scroll.inner_rect.height() - scroll.state.clamped_offset().y;
         if below < 160.0 {
             self.read_to = messages.last().map_or(0, |m| m.ts);
         } else if jump.is_none() {
@@ -553,7 +572,7 @@ impl App {
     /// Le GIF già passate dalle chat, da rimandare con un clic; più quelle sul Mac.
     pub(super) fn gifs(&mut self, ui: &mut Ui, chat: &ChatRow) {
         let t = Theme::of(ui);
-        if ui.button(tf!("{}  Scegli dal Mac", "{}  Choose from the Mac", icon::FOLDER_OPEN)).clicked() {
+        if ui.button(tf!("{}  Scegli dal computer", "{}  Choose from this computer", icon::FOLDER_OPEN)).clicked() {
             let files = rfd::FileDialog::new().add_filter("GIF", &["gif"]).pick_files().unwrap_or_default();
             self.attachments.extend(files.into_iter().map(|path| (path, false)));
             self.focus_input = true;

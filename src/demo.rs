@@ -86,8 +86,10 @@ pub fn fill(store: &Store) -> Result<()> {
     let own = folder.join(format!("piuma-demo-{}-{turn}", std::process::id()));
     crate::audio::demo_voice(&own.with_extension("ogg"))?;
     std::fs::rename(own.with_extension("ogg"), &voice)?;
-    crate::video::demo_gif(&own.with_extension("gif"), &own.with_extension("mp4"))?;
-    std::fs::rename(own.with_extension("mp4"), &gif)?;
+    // Fuori dal Mac serve ffmpeg: senza, la dimostrazione parte lo stesso.
+    if let Err(e) = crate::video::demo_gif(&own.with_extension("gif"), &own.with_extension("mp4")).and_then(|()| Ok(std::fs::rename(own.with_extension("mp4"), &gif)?)) {
+        eprintln!("gif: {e:#}");
+    }
     let _ = std::fs::remove_file(own.with_extension("gif"));
     put(3, Msg { kind: Kind::Voice, file: voice.to_string_lossy().into(), ..text("0:14") })?;
     put(4, Msg { kind: Kind::Document, ..text("Preventivo cucina.pdf") })?;

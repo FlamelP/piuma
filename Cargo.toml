@@ -1,25 +1,14 @@
 [package]
 name = "piuma"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
-description = "Lightweight native macOS client for multiple WhatsApp and Telegram accounts"
+description = "Lightweight native desktop client for multiple WhatsApp and Telegram accounts"
 license = "MIT"
 publish = false
 
 [dependencies]
 anyhow = "1"
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "clipboard"] }
-objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSSet", "NSDictionary", "NSLocale", "NSString", "NSURL", "NSValue", "NSError"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder", "NSRunningApplication"] }
-objc2-user-notifications = "0.3"
-block2 = "0.6"
-dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
-objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "objc2-core-media", "objc2-core-video", "AVAsset", "AVAssetReader", "AVAssetReaderOutput", "AVAssetTrack", "AVAssetWriter", "AVAssetWriterInput", "AVMediaFormat", "AVVideoSettings", "AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase", "AVCaptureSession", "AVCaptureSessionPreset", "AVCaptureVideoDataOutput", "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "block2", "dispatch2"] }
-objc2-video-toolbox = { version = "0.3", default-features = false, features = ["std", "objc2", "objc2-core-media", "objc2-core-video", "VTCompressionSession", "VTCompressionProperties", "VTDecompressionSession", "VTDecompressionProperties", "VTErrors", "VTSession"] }
-objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFBase", "CFDictionary", "CFNumber", "CFString"] }
-objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "objc2-core-video"] }
-objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVPixelBuffer", "CVImageBuffer", "CVBuffer", "CVReturn"] }
 emojis = "0.9"
 arboard = { version = "3", default-features = false }
 grammers-client = "0.12"
@@ -42,8 +31,34 @@ ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 qrcode = { version = "0.15", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 whatsapp-rust = { version = "0.9", features = ["voip-mlow", "voip-relay-native"] }
-coreaudio-rs = "0.14"
 async-channel = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSSet", "NSDictionary", "NSLocale", "NSString", "NSURL", "NSValue", "NSError"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder", "NSRunningApplication"] }
+objc2-user-notifications = "0.3"
+block2 = "0.6"
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "objc2-core-media", "objc2-core-video", "AVAsset", "AVAssetReader", "AVAssetReaderOutput", "AVAssetTrack", "AVAssetWriter", "AVAssetWriterInput", "AVMediaFormat", "AVVideoSettings", "AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase", "AVCaptureSession", "AVCaptureSessionPreset", "AVCaptureVideoDataOutput", "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "block2", "dispatch2"] }
+objc2-video-toolbox = { version = "0.3", default-features = false, features = ["std", "objc2", "objc2-core-media", "objc2-core-video", "VTCompressionSession", "VTCompressionProperties", "VTDecompressionSession", "VTDecompressionProperties", "VTErrors", "VTSession"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFBase", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "objc2-core-video"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVPixelBuffer", "CVImageBuffer", "CVBuffer", "CVReturn"] }
+coreaudio-rs = "0.14"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+notify-rust = "4.19"
+sys-locale = "0.3"
+swash = "0.2"
+rusqlite = { version = "0.43", features = ["bundled"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["x11", "wayland"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 lto = "thin"

@@ -65,6 +65,7 @@ pub mod role {
     pub const ANNOUNCEMENTS: i64 = 2;
     pub const TELEGRAM_GROUP: i64 = 3;
     pub const TELEGRAM_CHANNEL: i64 = 4;
+    pub const TELEGRAM_BOT: i64 = 5;
 }
 
 /// Raccolte del pannello informazioni.

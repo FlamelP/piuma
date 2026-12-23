@@ -63,22 +63,29 @@ fn copy_in(dir: &Path, from: &Path) -> Result<String> {
     std::fs::create_dir_all(&folder)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
     let (rough, name) = (folder.join(format!(".{stamp}.jpg")), format!("{stamp}.jpg"));
-    let done = std::process::Command::new("/usr/bin/sips")
+    if !crate::system::MAC {
+        std::fs::copy(from, &rough)?;
+    }
+    let done = !crate::system::MAC || std::process::Command::new("/usr/bin/sips")
         .args(["-s", "format", "jpeg", "-Z", &SIDE.to_string()])
         .arg(from)
         .arg("--out")
         .arg(&rough)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()?;
+        .status()?
+        .success();
     let copied = (|| {
-        if !done.success() {
+        if !done {
             bail!(t!("questa foto non si può leggere", "this photo can't be read"));
         }
         let mut decoder = image::ImageReader::open(&rough)?.with_guessed_format()?.into_decoder()?;
         let turned = decoder.orientation()?;
         let mut picture = image::DynamicImage::from_decoder(decoder)?;
         picture.apply_orientation(turned);
+        if picture.width().max(picture.height()) > SIDE as u32 {
+            picture = picture.thumbnail(SIDE as u32, SIDE as u32);
+        }
         picture.to_rgb8().save(folder.join(&name)).context(t!("foto non salvata", "photo not saved"))
     })();
     let _ = std::fs::remove_file(&rough);

@@ -1,8 +1,12 @@
 //! La finestra. Rilegge l'archivio solo quando cambia qualcosa.
 
+mod ads;
 mod call;
 mod chat;
 mod emoji;
+#[cfg_attr(target_os = "macos", path = "ui/emoji_mac.rs")]
+#[cfg_attr(not(target_os = "macos"), path = "ui/emoji_altrove.rs")]
+mod emoji_draw;
 mod info;
 mod list;
 mod panel;
@@ -186,6 +190,10 @@ pub struct App {
     scroll_to: Option<String>,
     /// Ora dell'ultimo messaggio visto in fondo: i successivi si contano sul pulsante per scendere.
     read_to: i64,
+    /// L'annuncio del canale aperto è stato raggiunto scorrendo.
+    ad_open: bool,
+    ad_ask: bool,
+    ads_seen: HashSet<Vec<u8>>,
     /// Da quando si è detto a Telegram che si è in linea.
     present: Option<Instant>,
     /// La chat aperta ha uno sfondo: ciò che di solito sta sul foglio nudo prende un fondo suo.
@@ -272,6 +280,9 @@ impl App {
             typing_sent: None,
             scroll_to: None,
             read_to: 0,
+            ad_open: false,
+            ad_ask: false,
+            ads_seen: HashSet::new(),
             present: None,
             walled: false,
             answer: String::new(),
@@ -378,6 +389,28 @@ impl App {
             "risposta" => {
                 self.reply = self.messages.iter().rev().find(|m| !m.from_me).cloned();
                 self.input = "Sì, alle otto va benissimo".into();
+            }
+            "annuncio" | "bot" => {
+                let channel = scene == "annuncio";
+                let Some(mut chat) = self.chats.iter().find(|c| c.network == Network::Telegram && !c.is_group()).cloned() else { return };
+                let role = if channel { crate::store::role::TELEGRAM_CHANNEL } else { crate::store::role::TELEGRAM_BOT };
+                let _ = self.hub.store.batch(|c| crate::store::put_role(c, &chat.account, &chat.id, role, ""));
+                chat.role = role;
+                self.hub.update_live(&chat.account, &chat.id, |live| {
+                    live.ads = vec![crate::hub::Ad {
+                        id: vec![1],
+                        can_report: true,
+                        title: "Libreria del Porto".into(),
+                        text: "Ogni venerdì un libro consigliato da chi li vende, con la prima pagina da leggere.".into(),
+                        url: "https://example.com/libri".into(),
+                        button: "Apri il sito".into(),
+                        info: "Libreria del Porto, esempio inventato".into(),
+                        color: Some(4),
+                        ..Default::default()
+                    }]
+                });
+                self.open_chat(chat);
+                self.ad_open = channel;
             }
             "community" => {
                 if let Some(chat) = self.chats.iter().find(|c| !c.parent.is_empty()).cloned() {
@@ -625,7 +658,7 @@ impl App {
     fn save_file(&mut self, source: PathBuf, kind: Kind, name: String) {
         let hub = self.hub.clone();
         std::thread::spawn(move || {
-            let folder = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Downloads");
+            let folder = crate::system::downloads();
             hub.notify(match save_in(&folder, &source, kind, &name) {
                 Ok(saved) => Notice::Done(tf!("Salvato in Download: {saved}", "Saved to Downloads: {saved}")),
                 Err(e) => Notice::Failed(tf!("Non salvato: {e:#}", "Not saved: {e:#}")),
@@ -678,6 +711,7 @@ impl App {
 
     fn open_chat(&mut self, chat: ChatRow) {
         self.save_draft();
+        (self.ad_open, self.ad_ask) = (false, false);
         if let Some(sender) = self.links.get(&chat.account).and_then(|l| l.commands.as_ref()) {
             let _ = sender.send(Command::OpenChat(chat.id.clone()));
         }
@@ -888,7 +922,9 @@ impl App {
             if self.once.is_some() {
                 self.fail(t!("Questo video non si può leggere", "This video can't be read").into());
             } else {
-                self.fail(t!("Piuma non sa leggere questo video: lo apro con il lettore del Mac", "Piuma can't read this video: opening it with the Mac's player").into());
+                if crate::system::MAC {
+                    self.fail(t!("Piuma non sa leggere questo video: lo apro con il lettore del Mac", "Piuma can't read this video: opening it with the Mac's player").into());
+                }
                 open_file(std::path::Path::new(path));
             }
             self.close_viewer();
@@ -973,7 +1009,7 @@ impl App {
         let url = if lower.starts_with("https://") || lower.starts_with("http://") { url.to_string() } else { format!("https://{url}") };
         if self.demo {
             self.toast = Some(Toast { text: tf!("Apro {url}", "Opening {url}"), failed: false, since: Instant::now() });
-        } else if !std::process::Command::new("/usr/bin/open").arg(&url).status().is_ok_and(|s| s.success()) {
+        } else if !crate::system::open_url(&url) {
             self.fail(t!("Il Mac non è riuscito ad aprire il link", "The Mac couldn't open the link").into());
         }
     }
@@ -1027,7 +1063,10 @@ impl App {
 impl App {
     fn draw(&mut self, ui: &mut Ui) {
         let focused = ui.input(|i| i.focused);
-        // Il pulsante rosso nasconde la finestra: i messaggi continuano ad arrivare. Per uscire c'è Cmd Q.
+        #[cfg(not(target_os = "macos"))]
+        crate::notify::set_active(focused);
+        // Sul Mac il pulsante rosso nasconde la finestra: i messaggi continuano ad arrivare. Per uscire c'è Cmd Q.
+        #[cfg(target_os = "macos")]
         if !self.demo && ui.input(|i| i.viewport().close_requested()) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.save_draft();
@@ -1153,14 +1192,16 @@ fn saved_name(title: &str, msg: &Msg) -> String {
 
 /// Il nome arriva da altri: niente cartelle, file nascosti o caratteri di controllo.
 fn clean(name: &str) -> String {
-    let name: String = name.chars().map(|c| if c.is_control() || "/\\:".contains(c) { ' ' } else { c }).take(100).collect();
-    name.trim_start_matches(|c: char| c == '.' || c.is_whitespace()).trim_end().into()
+    let name: String = name.chars().map(|c| if c.is_control() || "/\\:<>\"|?*".contains(c) { ' ' } else { c }).take(100).collect();
+    name.trim_start_matches(|c: char| c == '.' || c.is_whitespace()).trim_end_matches(|c: char| c == '.' || c.is_whitespace()).into()
 }
 
 /// Salva senza mai sovrascrivere; restituisce il nome usato.
 fn save_in(folder: &std::path::Path, source: &std::path::Path, kind: Kind, stem: &str) -> anyhow::Result<String> {
     let extension = source.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "bin".into());
-    let voice = matches!(kind, Kind::Voice | Kind::Audio) && matches!(extension.as_str(), "ogg" | "opus" | "oga");
+    let voice = matches!(kind, Kind::Voice | Kind::Audio) && matches!(extension.as_str(), "ogg" | "opus" | "oga")
+        // Senza ffmpeg, fuori dal Mac, il vocale si salva com'è.
+        && (crate::system::MAC || crate::system::find("ffmpeg").is_some());
     let extension = if voice { "m4a".into() } else { extension };
     let name = (1..).map(|n| if n == 1 { format!("{stem}.{extension}") } else { format!("{stem} {n}.{extension}") });
     let name = name.into_iter().find(|n| !folder.join(n).exists()).unwrap_or_default();
@@ -1174,17 +1215,7 @@ fn save_in(folder: &std::path::Path, source: &std::path::Path, kind: Kind, stem:
     Ok(name)
 }
 
-/// I file arrivano da altri: macOS li deve controllare prima di aprirli.
-fn quarantine(path: &std::path::Path) {
-    let _ = std::process::Command::new("/usr/bin/xattr").args(["-w", "com.apple.quarantine", "0081;00000000;Piuma;"]).arg(path).status();
-}
-
-fn open_file(path: &std::path::Path) {
-    if path.is_absolute() {
-        quarantine(path);
-        let _ = std::process::Command::new("/usr/bin/open").arg(path).status();
-    }
-}
+use crate::system::{open_file, quarantine};
 
 fn local(ts: i64, format: &str) -> String {
     if ts <= 0 {

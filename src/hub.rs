@@ -38,6 +38,29 @@ pub struct Live {
     pub about: String,
     pub blocked: bool,
     pub group: Option<GroupInfo>,
+    /// Messaggi sponsorizzati da Telegram, e quando sono stati chiesti.
+    pub ads: Vec<Ad>,
+    pub ads_at: i64,
+}
+
+/// Un messaggio sponsorizzato ufficiale di Telegram.
+#[derive(Clone, Debug, Default)]
+pub struct Ad {
+    pub id: Vec<u8>,
+    pub recommended: bool,
+    pub can_report: bool,
+    pub title: String,
+    pub text: String,
+    pub url: String,
+    pub button: String,
+    /// Chi paga, se Telegram lo dice.
+    pub info: String,
+    pub color: Option<i32>,
+    pub portrait: Option<String>,
+    pub picture: Option<String>,
+    pub video: bool,
+    /// Domanda e motivi da scegliere per completare una segnalazione.
+    pub reasons: Option<(String, Vec<(String, Vec<u8>)>)>,
 }
 
 #[derive(Clone, Debug, Default)]
