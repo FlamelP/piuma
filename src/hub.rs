@@ -218,6 +218,7 @@ impl Hub {
             return;
         }
         let sender = if row.is_group() { sender } else { "" };
+        let text = &self.store.readable(account, text);
         notify::message(self, notify::Alert { account, chat, id, title: &row.title, sender, text });
     }
 

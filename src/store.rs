@@ -530,6 +530,11 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Il testo come si legge in chat, con i nomi al posto dei numeri nelle menzioni.
+    pub fn readable(&self, account: &str, text: &str) -> String {
+        with_names(&self.db(), account, text.into())
+    }
+
     pub fn chat(&self, account: &str, id: &str) -> Option<ChatRow> {
         // Pochi risultati: l'identificativo è quasi unico tra gli account.
         [Section::Chats, Section::Archived, Section::Channels]
@@ -1388,6 +1393,15 @@ mod tests {
         found.sort();
         assert_eq!(found, [("anna".into(), "B".into(), 21), ("luca".into(), "A".into(), 12)]);
         assert_eq!(s.read_by("wa-1", "1@g.us", "A"), 2);
+    }
+
+    #[test]
+    fn negli_avvisi_le_menzioni_hanno_un_nome() {
+        let s = store();
+        s.put_name("wa-1", "391234567890@s.whatsapp.net", "Anna Rossi", 2).unwrap();
+        s.put_name("wa-1", "123456789012345@lid", "Bruno", 2).unwrap();
+        assert_eq!(s.readable("wa-1", "@391234567890 e @123456789012345, ci siete?"), "@Anna Rossi e @Bruno, ci siete?");
+        assert_eq!(s.readable("wa-1", "scrivi a info@esempio.it"), "scrivi a info@esempio.it");
     }
 
     #[test]
