@@ -17,6 +17,7 @@ Un'app leggera per macOS, Windows e Linux che tiene più account WhatsApp e Tele
 - Risposte, reazioni, modifiche, menzioni, sondaggi, sticker, GIF, vocali, foto e video
 - Dettagli dei gruppi: persone, permessi, media, community, chi ha letto (WhatsApp)
 - Chiamate WhatsApp con cancellazione dell’eco e videochiamate sperimentali
+- Lettore interno per video H.264 in file MP4, MOV e M4V su Windows e Linux
 - Uno sfondo per tutte le chat, o uno diverso per ognuna
 - Trascrizione dei vocali e dettatura, fatte sul tuo computer con [Whisper](https://github.com/ggml-org/whisper.cpp)
 - Server MCP facoltativo: un'AI può leggere le chat WhatsApp e preparare bozze. È spento finché non lo accendi e non può inviare nulla
@@ -46,7 +47,9 @@ Se non ti fidi di un file scaricato, confrontalo con `SHA256SUMS.txt` nella [pag
 ### Aggiunte facoltative
 
 - **Trascrizione:** serve [whisper.cpp](https://github.com/ggml-org/whisper.cpp). Su macOS esegui `brew install whisper-cpp`; altrove `whisper-cli` deve essere nel PATH. Poi scarica il modello dalle impostazioni di Piuma (574 MB).
-- **Su Windows e Linux**, Piuma riproduce direttamente i video MP4 in H.264 e le GIF di WhatsApp. Aggiungi [ffmpeg](https://ffmpeg.org) al PATH per ascoltare musica in formati diversi da M4A, inviare file GIF o salvare i vocali in M4A. Chiudere la finestra chiude Piuma. Riducila a icona per continuare a ricevere.
+- **Su Windows e Linux**, Piuma riproduce direttamente le GIF di WhatsApp. Aggiungi FFmpeg al PATH per ascoltare musica in formati diversi da M4A, inviare file GIF o salvare i vocali in M4A. Esegui `ffmpeg -version` nel terminale per verificare l’installazione. [Scarica FFmpeg](https://ffmpeg.org/download.html)
+
+Su Windows e Linux, chiudere la finestra chiude Piuma. Riducila a icona per continuare a ricevere.
 
 ### Compilarla da te
 

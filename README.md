@@ -17,6 +17,7 @@ A lightweight desktop app for macOS, Windows and Linux that keeps several WhatsA
 - Replies, reactions, edits, mentions, polls, stickers, GIFs, voice messages, photos and videos
 - Group details: people, permissions, shared media, communities, who read your message (WhatsApp)
 - WhatsApp voice calls with echo cancellation and experimental video calls
+- Built-in video player for H.264 video in MP4, MOV and M4V files on Windows and Linux
 - A wallpaper for all chats, or a different one for each
 - Voice message transcription and dictation, done on your computer with [Whisper](https://github.com/ggml-org/whisper.cpp)
 - Optional MCP server that lets an AI read your WhatsApp chats and prepare drafts. It's off by default and can't send anything
@@ -46,7 +47,9 @@ If you'd rather not trust a download, compare it with `SHA256SUMS.txt` on the [r
 ### Optional extras
 
 - **Transcription** needs [whisper.cpp](https://github.com/ggml-org/whisper.cpp). On macOS run `brew install whisper-cpp`; elsewhere `whisper-cli` must be on your PATH. Then download the model from Piuma's settings (574 MB).
-- **On Windows and Linux**, Piuma plays H.264 MP4 videos and WhatsApp GIFs directly. Add [ffmpeg](https://ffmpeg.org) to your PATH to play music in formats other than M4A, send GIF files, or save voice messages as M4A. Closing the window quits Piuma. Minimise it to keep receiving messages.
+- **On Windows and Linux**, Piuma plays WhatsApp GIFs directly. Add FFmpeg to your PATH to play music in formats other than M4A, send GIF files, or save voice messages as M4A. Run `ffmpeg -version` in a terminal to check the installation. [Download FFmpeg](https://ffmpeg.org/download.html)
+
+Closing the window on Windows or Linux quits Piuma. Minimise it to keep receiving messages.
 
 ### Build it yourself
 
