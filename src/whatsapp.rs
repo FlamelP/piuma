@@ -109,6 +109,7 @@ async fn handle(hub: &Arc<Hub>, account: &str, event: &Event, client: Arc<Client
         Event::Messages(batch) => {
             let mut incoming = Vec::new();
             let mut votes = Vec::new();
+            let mut reacted = Vec::new();
             let saved = hub.store.batch(|c| {
                 for item in batch.iter() {
                     let source = &item.info.source;
@@ -135,7 +136,11 @@ async fn handle(hub: &Arc<Hub>, account: &str, event: &Event, client: Arc<Client
                         }
                         Some(Content::Edit { id, text }) => store::edit(c, account, &chat, &id, &text)?,
                         Some(Content::Revoke { id }) => store::mark_deleted(c, account, &chat, &id)?,
-                        Some(Content::Reaction { id, emoji }) => store::react(c, account, &chat, &id, author, &emoji)?,
+                        Some(Content::Reaction { id, emoji }) => {
+                            if store::react(c, account, &chat, &id, author, &emoji)? && !source.is_from_me {
+                                reacted.push((chat, id, item.info.timestamp.as_secs(), sender, emoji));
+                            }
+                        }
                         Some(Content::Ephemeral(seconds)) => {
                             c.execute(
                                 "UPDATE chats SET ephemeral=?3 WHERE account=?1 AND id=?2",
@@ -160,6 +165,9 @@ async fn handle(hub: &Arc<Hub>, account: &str, event: &Event, client: Arc<Client
             }
             for (chat, id, ts, sender, text) in incoming {
                 hub.incoming(account, &chat, &id, ts, &hub.store.name(account, &sender), &text);
+            }
+            for (chat, id, ts, sender, emoji) in reacted {
+                hub.reacted(account, &chat, &id, ts, &hub.store.canonical(account, &sender), &emoji);
             }
         }
         Event::UndecryptableMessage(event) if matches!(event.unavailable_type, UnavailableType::ViewOnce) => {

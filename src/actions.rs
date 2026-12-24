@@ -33,6 +33,8 @@ pub enum Action {
     Revoke { chat: String, id: String },
     DeleteForMe { chat: String, id: String },
     React { chat: String, id: String, emoji: String },
+    /// Chiede chi ha reagito, quando si sa solo quanti sono.
+    Reactors { chat: String, id: String },
     Star { chat: String, id: String, on: bool },
     PinMessage { chat: String, id: String },
     Forward { chat: String, id: String, to: Vec<String> },
@@ -814,7 +816,7 @@ impl Worker {
                 store.clear_chat(account, &chat, true)?;
             }
             // Esistono solo su Telegram.
-            Action::Ads { .. } | Action::FilmAds { .. } | Action::Find { .. } | Action::Follow { .. } | Action::AdView { .. } | Action::AdClick { .. } | Action::AdReport { .. } => {}
+            Action::Reactors { .. } | Action::Ads { .. } | Action::FilmAds { .. } | Action::Find { .. } | Action::Follow { .. } | Action::AdView { .. } | Action::AdClick { .. } | Action::AdReport { .. } => {}
             Action::ShowOnline { on } => {
                 if on {
                     client.presence().set_available().await?;

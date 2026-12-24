@@ -13,7 +13,7 @@ use crate::calls::Calls;
 use crate::notify;
 use crate::scribe::Scribe;
 use crate::update::Updater;
-use crate::store::{Kind, STATUS_CHAT, Store};
+use crate::store::{ChatRow, Kind, Network, STATUS_CHAT, Store};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
@@ -290,6 +290,9 @@ impl Hub {
         let mut viewing = self.viewing.lock().unwrap_or_else(|p| p.into_inner());
         if viewing.as_ref().map(|(a, c)| (a.as_str(), c.as_str())) != chat {
             *viewing = chat.map(|(a, c)| (a.into(), c.into()));
+            if let Some((account, chat)) = chat {
+                notify::opened(account, chat);
+            }
         }
     }
 
@@ -297,18 +300,52 @@ impl Hub {
         active && self.viewing.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|(a, c)| a == account && c == chat)
     }
 
-    /// Un messaggio nuovo: si avvisa se non lo si sta già leggendo, e mai per arretrati, chat silenziate o archiviate.
-    pub fn incoming(&self, account: &str, chat: &str, id: &str, ts: i64, sender: &str, text: &str) {
+    /// Si avvisa se non lo si sta già leggendo, e mai per arretrati, chat silenziate o archiviate.
+    fn worth_an_alert(&self, account: &str, chat: &str, ts: i64) -> Option<ChatRow> {
         if !self.alerts() || jiff::Timestamp::now().as_second() - ts > 120 || self.reading(notify::active(), account, chat) {
-            return;
+            return None;
         }
-        let Some(row) = self.store.chat(account, chat) else { return };
-        if row.muted() || row.archived || chat == STATUS_CHAT {
-            return;
-        }
+        self.store.chat(account, chat).filter(|row| !row.muted() && !row.archived && chat != STATUS_CHAT)
+    }
+
+    /// Un messaggio nuovo.
+    pub fn incoming(&self, account: &str, chat: &str, id: &str, ts: i64, sender: &str, text: &str) {
+        let Some(row) = self.worth_an_alert(account, chat, ts) else { return };
         let sender = if row.is_group() { sender } else { "" };
         let text = &self.store.readable(account, text);
-        notify::message(self, notify::Alert { account, chat, id, title: &row.title, sender, text });
+        notify::message(self, notify::Alert { account, chat, id, title: &row.title, sender, text, reaction: false });
+    }
+
+    /// Qualcuno ha reagito: si avvisa solo se il messaggio è dell'utente.
+    pub fn reacted(&self, account: &str, chat: &str, id: &str, ts: i64, sender: &str, emoji: &str) {
+        if self.store.setting("notify_reactions").as_deref() == Some("0") {
+            return;
+        }
+        let Some(row) = self.worth_an_alert(account, chat, ts) else { return };
+        let Some(text) = self.reaction_text(account, chat, id, emoji, row.network) else { return };
+        let name = self.store.name(account, sender);
+        let id = &format!("{emoji} {sender} {id}");
+        notify::message(self, notify::Alert { account, chat, id, title: &row.title, sender: if row.is_group() { &name } else { "" }, text: &text, reaction: true });
+    }
+
+    fn reaction_text(&self, account: &str, chat: &str, id: &str, emoji: &str, network: Network) -> Option<String> {
+        const LONG: usize = 80;
+        let about = match self.store.message(account, chat, id) {
+            Some(msg) if !msg.from_me => return None,
+            Some(msg) => self.store.readable(account, &msg.summary()),
+            // Telegram dice da sé quali reazioni sono ai propri messaggi, anche se in archivio non ci sono.
+            None if network == Network::Telegram => String::new(),
+            None => return None,
+        };
+        let mut short: String = about.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(LONG).collect();
+        if about.chars().count() > LONG {
+            short.push('…');
+        }
+        Some(if short.is_empty() {
+            tf!("Ha reagito con {emoji} a un tuo messaggio", "Reacted with {emoji} to your message")
+        } else {
+            tf!("Ha reagito con {emoji} a “{short}”", "Reacted with {emoji} to “{short}”")
+        })
     }
 
     /// Dove mandare le azioni che non passano dalla finestra, come la risposta da una notifica.
@@ -363,5 +400,17 @@ mod tests {
         assert!(!hub.reading(true, "tg-1", "8") && !hub.reading(true, "tg-2", "7") && !hub.reading(false, "tg-1", "7"));
         hub.set_viewing(None);
         assert!(!hub.reading(true, "tg-1", "7"));
+    }
+
+    #[test]
+    fn avvisa_solo_per_le_reazioni_ai_propri_messaggi() {
+        let hub = Hub::new(Store::in_memory().unwrap(), std::env::temp_dir(), Default::default());
+        for (id, from_me) in [("mio", true), ("suo", false)] {
+            hub.store.put_message("wa-1", "c", &crate::store::Msg { id: id.into(), ts: 1, from_me, text: "Ci vediamo\nalle otto".into(), ..Default::default() }, false).unwrap();
+        }
+        let text = |id: &str, network| hub.reaction_text("wa-1", "c", id, "👍", network);
+        assert!(text("mio", Network::WhatsApp).unwrap().ends_with("👍 a “Ci vediamo alle otto”"));
+        assert!(text("suo", Network::WhatsApp).is_none() && text("ignoto", Network::WhatsApp).is_none());
+        assert!(text("ignoto", Network::Telegram).is_some());
     }
 }

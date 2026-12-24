@@ -423,6 +423,7 @@ impl App {
                     crate::notify::open_settings();
                 }
             }
+            self.switch(ui, "notify_reactions", true, t!("Avvisa anche delle reazioni ai miei messaggi", "Also alert me about reactions to my messages"), "");
             self.switch(ui, "notify_text", true, t!("Mostra il testo negli avvisi", "Show the text in alerts"), "");
             self.switch(ui, "notify_sound", true, t!("Fai un suono", "Play a sound"), "");
         }

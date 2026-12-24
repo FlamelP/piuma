@@ -32,6 +32,8 @@ pub struct Alert<'a> {
     pub title: &'a str,
     pub sender: &'a str,
     pub text: &'a str,
+    /// Una reazione a un proprio messaggio, non un messaggio.
+    pub reaction: bool,
 }
 
 /// Si accorge di ciò che scrive un'AI collegata: una bozza o una trascrizione.
@@ -49,9 +51,12 @@ pub fn start(hub: &Arc<Hub>) {
     });
 }
 
+pub fn opened(_account: &str, _chat: &str) {}
+
 pub fn message(hub: &Hub, alert: Alert) {
     let hidden = hub.store.setting("notify_text").as_deref() == Some("0");
     let text = match (hidden, alert.sender) {
+        (true, _) if alert.reaction => t!("Nuova reazione", "New reaction").to_string(),
         (true, _) => t!("Nuovo messaggio", "New message").to_string(),
         (false, "") => alert.text.to_string(),
         (false, sender) => format!("{sender}: {}", alert.text),

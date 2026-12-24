@@ -15,7 +15,8 @@ Un'app leggera per macOS, Windows e Linux che tiene più account WhatsApp e Tele
 - Più account WhatsApp e Telegram insieme, ognuno con il suo colore: sai sempre da quale scrivi
 - Accesso a entrambi con il codice QR
 - Si ricollega da sola dopo una sospensione o una caduta di rete, e recupera i messaggi persi
-- Risposte, reazioni, modifiche, menzioni, sondaggi, sticker, GIF, vocali, foto e video
+- Reazioni, con chi le ha messe e un avviso quando qualcuno reagisce a un tuo messaggio
+- Risposte, modifiche, menzioni, sondaggi, sticker, GIF, vocali, foto e video
 - Dettagli dei gruppi: persone, permessi, media, community, chi ha letto (WhatsApp)
 - Chiamate WhatsApp con cancellazione dell’eco e videochiamate sperimentali
 - Lettore interno per video H.264 in file MP4, MOV e M4V su Windows e Linux

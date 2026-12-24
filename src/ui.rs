@@ -113,6 +113,8 @@ pub struct App {
     hub: Arc<Hub>,
     runtime: tokio::runtime::Handle,
     demo: bool,
+    /// Nelle schermate di prova: mostra chi ha reagito come se il puntatore fosse lì.
+    showing_who: bool,
     accounts: Vec<Account>,
     links: HashMap<String, Link>,
     seen: u64,
@@ -231,6 +233,7 @@ impl App {
             hub,
             runtime,
             demo,
+            showing_who: false,
             accounts: accounts.clone(),
             links: HashMap::new(),
             seen: 0,
@@ -327,6 +330,12 @@ impl App {
             }
             "vario" => {
                 if let Some(chat) = self.chats.iter().find(|c| c.title == "Anna Rossi").cloned() {
+                    self.open_chat(chat);
+                }
+            }
+            "reazioni" => {
+                self.showing_who = true;
+                if let Some(chat) = self.chats.iter().find(|c| c.is_group()).cloned() {
                     self.open_chat(chat);
                 }
             }
@@ -1176,7 +1185,7 @@ impl App {
         self.clips.retain(|_, clip| std::mem::take(&mut clip.used));
         self.keyboard(ui);
         self.presence(ui.ctx(), focused);
-        let viewing = self.open.as_ref().filter(|_| self.view == View::Chat).map(|c| (c.account.as_str(), c.id.as_str()));
+        let viewing = self.open.as_ref().filter(|_| focused && self.view == View::Chat).map(|c| (c.account.as_str(), c.id.as_str()));
         self.hub.set_viewing(viewing);
         // Leggere vuol dire averla davanti: con la finestra in secondo piano resta da leggere.
         if focused
@@ -1657,7 +1666,7 @@ mod tests {
     #[test]
     fn ogni_schermata_si_disegna_e_a_riposo_non_si_ridisegna() {
         let mut b = Bench::new();
-        for scene in ["", "info", "gruppo", "risposta", "nuovo", "sondaggio", "stati", "account", "vuoto", "telegram", "community", "tggruppo", "media", "gif", "audio", "allegato"] {
+        for scene in ["", "info", "gruppo", "reazioni", "risposta", "nuovo", "sondaggio", "stati", "account", "vuoto", "telegram", "community", "tggruppo", "media", "gif", "audio", "allegato"] {
             b.app.stage(scene, None);
             b.time += 5.0;
             let mut delay = b.frames(6);

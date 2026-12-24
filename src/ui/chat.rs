@@ -18,7 +18,7 @@ use crate::audio::{Player, Recorder};
 use crate::hub::{EVERYONE, Live, Member};
 use crate::video::Clip;
 use crate::whatsapp::LinkCard;
-use crate::store::{ChatRow, Kind, Msg, Network, Reader, delivery, once};
+use crate::store::{ChatRow, Kind, Msg, Network, Reaction, Reader, delivery, once};
 
 /// "sta scrivendo…", finché l'avviso è recente.
 pub fn typing(live: &Live, group: bool) -> Option<String> {
@@ -1176,7 +1176,21 @@ impl App {
                             let (fill, ink) = if reaction.mine { (cover, Color32::WHITE) } else { (t.incoming, t.ink) };
                             let chip = egui::Button::new(RichText::new(text).size(13.0).color(ink)).fill(fill).corner_radius(12).stroke(egui::Stroke::new(2.0, t.page)).min_size(vec2(32.0, 25.0));
                             let hint = if reaction.mine { t!("Togli la reazione", "Remove the reaction") } else { t!("Aggiungi la stessa reazione", "Add the same reaction") };
-                            if ui.add(chip).on_hover_text(hint).clicked() {
+                            let mut chip = ui.add(chip);
+                            if chip.hovered() {
+                                ask_reactors(ui, chat, msg, wishes);
+                            }
+                            let who = |ui: &mut Ui| {
+                                ui.set_max_width(280.0);
+                                ui.label(who_reacted(reaction));
+                                ui.weak(hint);
+                            };
+                            if self.showing_who && reaction.who.len() > 1 {
+                                chip.show_tooltip_ui(who);
+                            } else {
+                                chip = chip.on_hover_ui(who);
+                            }
+                            if chip.clicked() {
                                 let emoji = if reaction.mine { String::new() } else { reaction.emoji.clone() };
                                 wishes.push(Wish::Act(Action::React { chat: chat.id.clone(), id: msg.id.clone(), emoji }));
                             }
@@ -2027,8 +2041,36 @@ fn plain(ui: &mut Ui, text: &str) -> bool {
     ui.button(text).clicked()
 }
 
+/// Telegram a volte dice solo quante persone hanno reagito: i nomi si chiedono quando si guarda.
+fn ask_reactors(ui: &Ui, chat: &ChatRow, msg: &Msg, wishes: &mut Vec<Wish>) {
+    if chat.network != Network::Telegram || chat.is_channel() || msg.reactions.iter().all(|r| r.unnamed() == 0) {
+        return;
+    }
+    let (key, now) = (Id::unique(("chi ha reagito", &msg.id)), ui.input(|i| i.time));
+    if ui.data(|d| d.get_temp::<f64>(key)).is_none_or(|last| now - last > 30.0) {
+        ui.data_mut(|d| d.insert_temp(key, now));
+        wishes.push(Wish::Act(Action::Reactors { chat: chat.id.clone(), id: msg.id.clone() }));
+    }
+}
+
+/// "Tu, Anna Rossi, Luca Neri e altri 3".
+fn who_reacted(reaction: &Reaction) -> String {
+    const SHOWN: usize = 12;
+    let me = reaction.mine.then_some(t!("Tu", "You"));
+    let names: Vec<&str> = me.into_iter().chain(reaction.who.iter().map(String::as_str)).take(SHOWN).collect();
+    let (named, others) = (names.join(", "), reaction.count.saturating_sub(names.len()));
+    match (names.len(), others) {
+        (_, 0) => named,
+        (0, 1) => t!("Una persona", "1 person").into(),
+        (0, n) => tf!("{n} persone", "{n} people"),
+        (_, 1) => tf!("{named} e un'altra persona", "{named} and 1 other"),
+        (_, n) => tf!("{named} e altri {n}", "{named} and {n} others"),
+    }
+}
+
 fn message_menu(ui: &mut Ui, chat: &ChatRow, msg: &Msg, wishes: &mut Vec<Wish>) {
     ui.set_min_width(190.0);
+    ask_reactors(ui, chat, msg, wishes);
     let id = || msg.id.clone();
     let to = || chat.id.clone();
     let mut item = |ui: &mut Ui, text: &str, wish: Wish| {
@@ -2062,6 +2104,19 @@ fn message_menu(ui: &mut Ui, chat: &ChatRow, msg: &Msg, wishes: &mut Vec<Wish>) 
     }
     if editable(msg) {
         item(ui, t!("Modifica", "Edit"), Wish::Edit(msg.clone()));
+    }
+    if !msg.reactions.is_empty() {
+        ui.menu_button(t!("Chi ha reagito", "Who reacted"), |ui| {
+            ui.set_max_width(280.0);
+            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                for reaction in &msg.reactions {
+                    ui.horizontal_top(|ui| {
+                        ui.label(RichText::new(&reaction.emoji).size(16.0));
+                        ui.add(egui::Label::new(who_reacted(reaction)).wrap());
+                    });
+                }
+            });
+        });
     }
     ui.separator();
     item(ui, t!("Elimina per me", "Delete for me"), Wish::Act(Action::DeleteForMe { chat: to(), id: id() }));

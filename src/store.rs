@@ -164,6 +164,15 @@ pub struct Reaction {
     pub emoji: String,
     pub count: usize,
     pub mine: bool,
+    /// Chi l'ha messa, oltre all'utente. Può mancare qualcuno: Telegram a volte dice solo quanti sono.
+    pub who: Vec<String>,
+}
+
+impl Reaction {
+    /// Quante persone hanno reagito senza che se ne sappia il nome.
+    pub fn unnamed(&self) -> usize {
+        self.count.saturating_sub(self.who.len() + usize::from(self.mine))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -265,7 +274,7 @@ CREATE TABLE IF NOT EXISTS names(
 ";
 
 /// Modifiche successive allo schema iniziale, una voce per versione.
-const MIGRATIONS: [&str; 6] = ["
+const MIGRATIONS: [&str; 7] = ["
 ALTER TABLE chats ADD COLUMN draft TEXT NOT NULL DEFAULT '';
 ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE chats ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
@@ -322,6 +331,9 @@ CREATE TABLE transcripts(
 ", "
 -- chat di Telegram trovate cercando e aperte senza farne parte
 ALTER TABLE chats ADD COLUMN visiting INTEGER NOT NULL DEFAULT 0;
+", "
+-- quante persone vale la riga: più di una quando Telegram dice solo il totale, e allora chi reagisce è '+' con l'emoji
+ALTER TABLE reactions ADD COLUMN people INTEGER NOT NULL DEFAULT 1;
 "];
 
 const MESSAGE_COLUMNS: &str = "m.id, m.ts, m.from_me, m.sender, COALESCE(n.name, m.sender), m.text, m.kind, m.status,
@@ -578,9 +590,11 @@ impl Store {
 
     /// Nome in rubrica, o il numero leggibile.
     pub fn name(&self, account: &str, id: &str) -> String {
-        self.db()
-            .query_row("SELECT name FROM names WHERE account=?1 AND id=?2", [account, id], |r| r.get(0))
-            .unwrap_or_else(|_| fallback_title(id))
+        self.known_name(account, id).unwrap_or_else(|| fallback_title(id))
+    }
+
+    pub fn known_name(&self, account: &str, id: &str) -> Option<String> {
+        self.db().query_row("SELECT name FROM names WHERE account=?1 AND id=?2", [account, id], |r| r.get(0)).ok()
     }
 
     /// L'identificativo con cui Piuma conosce questa persona: il numero, quando si sa.
@@ -943,7 +957,7 @@ impl Store {
     }
 
     pub fn react(&self, account: &str, chat: &str, msg: &str, sender: &str, emoji: &str) -> Result<()> {
-        self.batch(|c| react(c, account, chat, msg, sender, emoji))
+        self.batch(|c| react(c, account, chat, msg, sender, emoji).map(drop))
     }
 
     pub fn vote(&self, account: &str, chat: &str, msg: &str, voter: &str, names: &[String]) -> Result<()> {
@@ -994,16 +1008,32 @@ pub fn fallback_title(id: &str) -> String {
 /// Chiave usata per le reazioni e i voti dell'utente, uguale su tutti gli account.
 pub const ME: &str = "me";
 
+/// Inizio della chiave di chi ha reagito senza che Telegram ne dica il nome.
+const CROWD: char = '+';
+
 fn load_extras(c: &Connection, account: &str, chat: &str, msg: &mut Msg) -> rusqlite::Result<()> {
-    msg.reactions = c
-        .prepare_cached(
-            "SELECT emoji, COUNT(*), MAX(sender='me') FROM reactions WHERE account=?1 AND chat=?2 AND msg=?3
-             GROUP BY emoji ORDER BY COUNT(*) DESC, emoji",
-        )?
-        .query_map([account, chat, &msg.id], |r| {
-            Ok(Reaction { emoji: r.get(0)?, count: r.get::<_, i64>(1)? as usize, mine: r.get(2)? })
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+    let mut stmt = c.prepare_cached(
+        "SELECT r.emoji, r.sender, r.people, COALESCE(n.name, '') FROM reactions r
+         LEFT JOIN names n ON n.account=r.account AND n.id=r.sender
+         WHERE r.account=?1 AND r.chat=?2 AND r.msg=?3 ORDER BY r.emoji, n.name, r.sender",
+    )?;
+    let mut rows = stmt.query([account, chat, &msg.id])?;
+    while let Some(r) = rows.next()? {
+        let (emoji, sender, people, name): (String, String, i64, String) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+        if msg.reactions.last().is_none_or(|last| last.emoji != emoji) {
+            msg.reactions.push(Reaction { emoji, ..Default::default() });
+        }
+        let Some(reaction) = msg.reactions.last_mut() else { continue };
+        reaction.count += people as usize;
+        // Un numero di Telegram senza nome non dice niente a nessuno.
+        let known = !name.is_empty() || !(sender.starts_with(CROWD) || sender.parse::<i64>().is_ok());
+        if sender == ME {
+            reaction.mine = true;
+        } else if known {
+            reaction.who.push(if name.is_empty() { fallback_title(&sender) } else { name });
+        }
+    }
+    msg.reactions.sort_by_key(|r| std::cmp::Reverse(r.count));
     if msg.kind == Kind::Poll {
         msg.poll = c
             .prepare_cached(
@@ -1127,14 +1157,66 @@ pub fn mark_deleted(c: &Connection, account: &str, chat: &str, id: &str) -> rusq
     refresh_preview(c, account, chat)
 }
 
-/// Una reazione per persona; un'emoji vuota la toglie.
-pub fn react(c: &Connection, account: &str, chat: &str, msg: &str, sender: &str, emoji: &str) -> rusqlite::Result<()> {
+fn reactors(c: &Connection, account: &str, chat: &str, msg: &str) -> rusqlite::Result<Vec<(String, String, i64)>> {
+    c.prepare_cached("SELECT sender, emoji, people FROM reactions WHERE account=?1 AND chat=?2 AND msg=?3")?
+        .query_map([account, chat, msg], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect()
+}
+
+pub fn own_reaction(c: &Connection, account: &str, chat: &str, msg: &str) -> rusqlite::Result<Option<String>> {
+    Ok(reactors(c, account, chat, msg)?.into_iter().find(|(who, ..)| who == ME).map(|(_, emoji, _)| emoji))
+}
+
+/// Tutte le reazioni di un messaggio, come le manda Telegram: qualche nome, e quante sono per emoji.
+/// Senza totali restano quelli di prima. Restituisce chi degli altri ha appena reagito, e con che cosa.
+pub fn set_reactions(
+    c: &Connection,
+    account: &str,
+    chat: &str,
+    msg: &str,
+    people: &[(String, String)],
+    totals: Option<&[(String, i64)]>,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    let before = reactors(c, account, chat, msg)?;
+    let mut now: Vec<(String, String)> = Vec::new();
+    for (who, emoji) in people {
+        if !now.iter().any(|(w, _)| w == who) {
+            now.push((who.clone(), emoji.clone()));
+        }
+    }
+    let mut left: Vec<(String, i64)> = totals.map(<[_]>::to_vec).unwrap_or_default();
+    if totals.is_none() {
+        for (_, emoji, people) in &before {
+            match left.iter_mut().find(|(e, _)| e == emoji) {
+                Some((_, count)) => *count += people,
+                None => left.push((emoji.clone(), *people)),
+            }
+        }
+    }
+    let mut add = c.prepare_cached("INSERT OR REPLACE INTO reactions(account,chat,msg,sender,emoji,people) VALUES(?1,?2,?3,?4,?5,?6)")?;
+    c.prepare_cached("DELETE FROM reactions WHERE account=?1 AND chat=?2 AND msg=?3")?.execute([account, chat, msg])?;
+    for (who, emoji) in &now {
+        add.execute(params![account, chat, msg, who, emoji, 1])?;
+    }
+    for (emoji, count) in left {
+        let rest = count - now.iter().filter(|(_, e)| *e == emoji).count() as i64;
+        if rest > 0 {
+            add.execute(params![account, chat, msg, format!("{CROWD}{emoji}"), emoji, rest])?;
+        }
+    }
+    now.retain(|(who, emoji)| who != ME && !before.iter().any(|(w, e, _)| w == who && e == emoji));
+    Ok(now)
+}
+
+/// Una reazione per persona; un'emoji vuota la toglie. Vero se prima non c'era.
+pub fn react(c: &Connection, account: &str, chat: &str, msg: &str, sender: &str, emoji: &str) -> rusqlite::Result<bool> {
+    let known = reactors(c, account, chat, msg)?.iter().any(|(w, e, _)| w == sender && e == emoji);
     if emoji.is_empty() {
         c.execute("DELETE FROM reactions WHERE account=?1 AND chat=?2 AND msg=?3 AND sender=?4", [account, chat, msg, sender])?;
     } else {
-        c.execute("INSERT OR REPLACE INTO reactions VALUES(?1,?2,?3,?4,?5)", [account, chat, msg, sender, emoji])?;
+        c.execute("INSERT OR REPLACE INTO reactions(account,chat,msg,sender,emoji) VALUES(?1,?2,?3,?4,?5)", [account, chat, msg, sender, emoji])?;
     }
-    Ok(())
+    Ok(!known && !emoji.is_empty())
 }
 
 /// "+39∙∙∙∙∙∙12": WhatsApp lo manda al posto del nome di chi non è in rubrica.
@@ -1536,6 +1618,40 @@ mod tests {
     }
 
     #[test]
+    fn di_ogni_reazione_si_sa_chi_l_ha_messa() {
+        let s = store();
+        s.put_message("tg-1", CHAT, &msg("P", 10, "Quando?"), false).unwrap();
+        s.put_name("tg-1", "11", "Anna", 1).unwrap();
+        let pair = |who: &str, emoji: &str| (who.to_string(), emoji.to_string());
+        let set = |people: &[(String, String)], totals: Option<&[(String, i64)]>| {
+            let mut new = Vec::new();
+            s.batch(|c| { new = set_reactions(c, "tg-1", CHAT, "P", people, totals)?; Ok(()) }).unwrap();
+            new
+        };
+        let read = || s.messages("tg-1", CHAT, 10).unwrap()[0].reactions.clone();
+        // Cinque cuori, ma Telegram dice il nome di due persone: di una Piuma non sa ancora il nome.
+        let totals = [("❤".to_string(), 5), ("👍".to_string(), 1)];
+        let people = [pair("11", "❤"), pair("12", "❤"), pair(ME, "👍")];
+        assert_eq!(set(&people, Some(&totals)), [pair("11", "❤"), pair("12", "❤")]);
+        let found = read();
+        assert_eq!((found[0].count, found[0].who.clone(), found[0].unnamed()), (5, vec!["Anna".to_string()], 4));
+        assert!(found[1].mine && found[1].unnamed() == 0);
+        // Lo stesso elenco un'altra volta non è una novità; un'emoji cambiata sì.
+        assert!(set(&people, Some(&totals)).is_empty());
+        assert_eq!(set(&[pair("11", "👍")], Some(&[("👍".to_string(), 1)])), [pair("11", "👍")]);
+        // Senza totali si aggiungono solo i nomi.
+        set(&[], Some(&totals));
+        set(&[pair("11", "❤")], None);
+        assert_eq!((read()[0].count, read()[0].who.len()), (5, 1));
+        set(&[], Some(&[]));
+        assert!(read().is_empty());
+        // Chi non è in rubrica su WhatsApp ha comunque il suo numero.
+        s.react("tg-1", CHAT, "P", "39333@s.whatsapp.net", "❤").unwrap();
+        assert_eq!(read()[0].who, ["+39333"]);
+        assert!(!s.db().unchecked_transaction().and_then(|t| react(&t, "tg-1", CHAT, "P", "39333@s.whatsapp.net", "❤")).unwrap());
+    }
+
+    #[test]
     fn una_reazione_e_un_voto_per_persona() {
         let s = store();
         let mut m = msg("P", 10, "Quando?");
@@ -1548,7 +1664,7 @@ mod tests {
         s.vote("wa-1", CHAT, "P", ME, &["Mar".into()]).unwrap();
         s.vote("wa-1", CHAT, "P", "altro", &["Mar".into()]).unwrap();
         let m = &s.messages("wa-1", CHAT, 10).unwrap()[0];
-        assert_eq!(m.reactions, [Reaction { emoji: "❤".into(), count: 1, mine: true }]);
+        assert_eq!(m.reactions, [Reaction { emoji: "❤".into(), count: 1, mine: true, who: vec![] }]);
         assert_eq!(m.poll.iter().map(|o| (o.votes, o.mine)).collect::<Vec<_>>(), [(0, false), (2, true)]);
     }
 

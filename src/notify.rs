@@ -26,6 +26,8 @@ static DENIED: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
 /// Notifiche ancora a schermo, per account e chat: si tolgono quando la chat è letta.
 static SHOWN: Mutex<Option<HashMap<(String, String), Vec<String>>>> = Mutex::new(None);
+/// Le reazioni non lasciano niente da leggere: i loro avvisi si tolgono quando si apre la chat.
+static REACTED: Mutex<Option<HashMap<(String, String), Vec<String>>>> = Mutex::new(None);
 
 /// Apre la pagina giusta delle Impostazioni di Sistema.
 pub fn open_settings() {
@@ -69,6 +71,8 @@ pub struct Alert<'a> {
     pub title: &'a str,
     pub sender: &'a str,
     pub text: &'a str,
+    /// Una reazione a un proprio messaggio, non un messaggio.
+    pub reaction: bool,
 }
 
 define_class!(
@@ -228,15 +232,25 @@ fn watch(hub: Arc<Hub>) {
     });
 }
 
+/// La chat è davanti all'utente: i suoi avvisi di reazione non servono più.
+pub fn opened(account: &str, chat: &str) {
+    let gone = REACTED.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_default().remove(&(account.into(), chat.into()));
+    if let Some(ids) = gone {
+        let ids: Vec<_> = ids.iter().map(|id| NSString::from_str(id)).collect();
+        UNUserNotificationCenter::currentNotificationCenter().removeDeliveredNotificationsWithIdentifiers(&NSArray::from_retained_slice(&ids));
+    }
+}
+
 pub fn message(hub: &Hub, alert: Alert) {
     let hidden = hub.store.setting("notify_text").as_deref() == Some("0");
-    let content = content(hub, alert.title, if hidden { t!("Nuovo messaggio", "New message") } else { alert.text });
+    let what = if alert.reaction { t!("Nuova reazione", "New reaction") } else { t!("Nuovo messaggio", "New message") };
+    let content = content(hub, alert.title, if hidden { what } else { alert.text });
     let s = NSString::from_str;
     if !alert.sender.is_empty() && !hidden {
         content.setSubtitle(&s(alert.sender));
     }
     content.setThreadIdentifier(&s(&format!("{} {}", alert.account, alert.chat)));
-    if hub.can_act(alert.account) {
+    if !alert.reaction && hub.can_act(alert.account) {
         content.setCategoryIdentifier(&s(MESSAGE));
     }
     let copy = photo(hub, alert.account, alert.chat).map(|(photo, copy)| {
@@ -244,7 +258,7 @@ pub fn message(hub: &Hub, alert: Alert) {
         copy
     });
     let id = identifier(alert.account, alert.chat, alert.id);
-    let mut shown = SHOWN.lock().unwrap_or_else(|p| p.into_inner());
+    let mut shown = if alert.reaction { &REACTED } else { &SHOWN }.lock().unwrap_or_else(|p| p.into_inner());
     shown.get_or_insert_default().entry((alert.account.into(), alert.chat.into())).or_default().push(id.clone());
     drop(shown);
     post(&id, &content, copy);

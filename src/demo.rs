@@ -113,6 +113,9 @@ pub fn fill(store: &Store) -> Result<()> {
     }
     let mine = Msg { id: "mio".into(), ts: now - 200, from_me: true, text: "Io porto il vino".into(), status: delivery::DELIVERED, ..Default::default() };
     store.put_message(account, &id(3), &mine, false)?;
+    for (name, emoji) in [("Anna Rossi", "❤"), ("Marco Bianchi", "❤"), ("Giulia Conti", "❤"), ("Luca Neri", "😂"), (store::ME, "❤")] {
+        store.react(account, &id(3), "mio", name, emoji)?;
+    }
     store.batch(|c| {
         ["Luca Neri", "Nonna Pina", "Paolo Greco", "Sara Riva"].iter().enumerate().try_for_each(|(n, name)| {
             store::put_name(c, account, &format!("{name}@s.whatsapp.net"), name, 1)?;

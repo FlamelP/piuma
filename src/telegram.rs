@@ -231,13 +231,20 @@ async fn connect(
                         quoted(hub, account, &chat, &message, &mut msg);
                         learn_sender(&peers, &message).await;
                         let new = line.counted.get(&chat).is_none_or(|last| message.id() > *last);
+                        let mut reacted = Vec::new();
                         hub.save(account, hub.store.batch(|c| {
                             keep_sender(c, account, &message)?;
                             store::put_message(c, account, &chat, &msg, new)?;
                             // Se risponde qualcuno trovato cercando, la chat è vera. Ai canali invece ci si iscrive.
                             if message.peer_id().kind() == PeerKind::User { store::settle(c, account, &chat)?; }
+                            reacted = keep_reactions(c, account, &chat, &msg.id, reactions_of(&message))?;
                             if msg.edited { store::edit(c, account, &chat, &msg.id, &msg.text) } else { Ok(()) }
                         }));
+                        if !reacted.is_empty() {
+                            let work = Work { hub: hub.clone(), account: account.into(), client: client.clone(), peers: peers.clone() };
+                            let (chat, id) = (chat.clone(), msg.id.clone());
+                            tokio::spawn(async move { work.reacted(&chat, &id, reacted).await });
+                        }
                         if fresh && !msg.from_me {
                             hub.incoming(account, &chat, &msg.id, msg.ts, &hub.store.name(account, &msg.sender), &msg.summary());
                         }
@@ -248,7 +255,21 @@ async fn connect(
                     let ids: Vec<_> = gone.messages().iter().map(|id| number(*id)).collect();
                     hub.save(account, hub.store.forget_ids(account, channel.as_deref(), &ids));
                 }
-                Update::Raw(update) => progress(hub, account, &update.raw),
+                Update::Raw(update) => {
+                    if let tl::enums::Update::MessageReactions(update) = &update.raw {
+                        let (chat, id) = (PeerId::from(&update.peer).to_string(), number(update.msg_id));
+                        let mut reacted = Vec::new();
+                        hub.save(account, hub.store.batch(|c| {
+                            reacted = keep_reactions(c, account, &chat, &id, Some(&update.reactions))?;
+                            Ok(())
+                        }));
+                        if !reacted.is_empty() {
+                            let work = Work { hub: hub.clone(), account: account.into(), client: client.clone(), peers: peers.clone() };
+                            tokio::spawn(async move { work.reacted(&chat, &id, reacted).await });
+                        }
+                    }
+                    progress(hub, account, &update.raw)
+                }
                 _ => {}
             },
             command = commands.recv() => match command {
@@ -507,6 +528,7 @@ async fn load_dialogs(hub: &Hub, account: &str, client: &Client, peers: &Peers) 
             }
             if let Some(msg) = &last {
                 store::put_message(c, account, &id, msg, false)?;
+                keep_reactions(c, account, &id, &msg.id, dialog.last_message.as_ref().and_then(reactions_of))?;
             }
             store::put_chat(c, account, &id, Some(&title), 0, unread)?;
             store::settle(c, account, &id)?;
@@ -538,6 +560,7 @@ async fn load_history(hub: &Hub, account: &str, client: &Client, peers: &Peers, 
                 keep_sender(c, account, message)?;
                 if let Some(msg) = convert(message) {
                     store::put_message(c, account, chat, &msg, false)?;
+                    keep_reactions(c, account, chat, &msg.id, reactions_of(message))?;
                 }
             }
             Ok(())
@@ -552,6 +575,70 @@ async fn load_history(hub: &Hub, account: &str, client: &Client, peers: &Peers, 
         }
     }
     Ok(())
+}
+
+fn reactions_of(message: &Message) -> Option<&tl::enums::MessageReactions> {
+    match &message.raw {
+        tl::enums::Message::Message(m) => m.reactions.as_ref(),
+        tl::enums::Message::Service(m) => m.reactions.as_ref(),
+        tl::enums::Message::Empty(_) => None,
+    }
+}
+
+/// L'emoji di una reazione. Quelle disegnate da Telegram e le stelle a pagamento Piuma non le ha: mette un segno al loro posto.
+fn emoji_of(reaction: &tl::enums::Reaction) -> Option<String> {
+    match reaction {
+        tl::enums::Reaction::Emoji(r) => Some(r.emoticon.clone()),
+        tl::enums::Reaction::CustomEmoji(_) => Some("✨".into()),
+        tl::enums::Reaction::Paid => Some("⭐".into()),
+        tl::enums::Reaction::Empty => None,
+    }
+}
+
+fn reactor(found: &tl::enums::MessagePeerReaction) -> Option<(String, String)> {
+    let tl::enums::MessagePeerReaction::Reaction(r) = found;
+    let who = if r.my { store::ME.into() } else { PeerId::from(&r.peer_id).to_string() };
+    Some((who, emoji_of(&r.reaction)?))
+}
+
+/// Mette in archivio le reazioni di un messaggio. Restituisce quelle nuove ai messaggi dell'utente: chi, con che cosa e quando.
+fn keep_reactions(
+    c: &rusqlite::Connection,
+    account: &str,
+    chat: &str,
+    id: &str,
+    found: Option<&tl::enums::MessageReactions>,
+) -> rusqlite::Result<Vec<(String, String, i64)>> {
+    let Some(tl::enums::MessageReactions::Reactions(found)) = found else {
+        return store::set_reactions(c, account, chat, id, &[], Some(&[])).map(|_| Vec::new());
+    };
+    let recent = found.recent_reactions.as_deref().unwrap_or_default();
+    let mut people: Vec<_> = recent.iter().filter_map(reactor).collect();
+    let mut totals: Vec<(String, i64)> = Vec::new();
+    for tl::enums::ReactionCount::Count(r) in &found.results {
+        let Some(emoji) = emoji_of(&r.reaction) else { continue };
+        if r.chosen_order.is_some() && !people.iter().any(|(who, _)| who == store::ME) {
+            people.push((store::ME.into(), emoji.clone()));
+        }
+        match totals.iter_mut().find(|(e, _)| *e == emoji) {
+            Some((_, count)) => *count += i64::from(r.count),
+            None => totals.push((emoji, r.count.into())),
+        }
+    }
+    // Nella forma ridotta Telegram non dice quale ha scelto l'utente: resta quella che si sapeva.
+    if found.min
+        && !people.iter().any(|(who, _)| who == store::ME)
+        && let Some(emoji) = store::own_reaction(c, account, chat, id)?.filter(|e| totals.iter().any(|(t, _)| t == e))
+    {
+        people.push((store::ME.into(), emoji));
+    }
+    let new = store::set_reactions(c, account, chat, id, &people, Some(&totals))?;
+    // "Da leggere" sono solo le reazioni ai propri messaggi.
+    let mine = recent.iter().filter_map(|r| {
+        let tl::enums::MessagePeerReaction::Reaction(raw) = r;
+        reactor(r).filter(|pair| raw.unread && new.contains(pair)).map(|(who, emoji)| (who, emoji, raw.date.into()))
+    });
+    Ok(mine.collect())
 }
 
 async fn learn_sender(peers: &Peers, message: &Message) {
@@ -597,7 +684,7 @@ struct Work {
 impl Work {
     async fn execute(&self, action: Action) {
         // Le foto del profilo si chiedono da sole: se mancano restano le iniziali.
-        let quiet = matches!(action, Action::Ads { .. } | Action::FilmAds { .. } | Action::AdView { .. } | Action::AdClick { .. } | Action::Picture { .. } | Action::Gallery { .. } | Action::Info { .. } | Action::Read { .. } | Action::Typing { .. } | Action::Download { auto: true, .. });
+        let quiet = matches!(action, Action::Ads { .. } | Action::FilmAds { .. } | Action::AdView { .. } | Action::AdClick { .. } | Action::Picture { .. } | Action::Reactors { .. } | Action::Gallery { .. } | Action::Info { .. } | Action::Read { .. } | Action::Typing { .. } | Action::Download { auto: true, .. });
         let silent = matches!(action, Action::Typing { .. } | Action::ShowOnline { .. } | Action::AdView { .. } | Action::AdClick { .. });
         match self.act(action).await {
             Ok(()) if silent => {}
@@ -713,10 +800,13 @@ impl Work {
                 store.forget_message(account, &chat, &id)?;
             }
             Action::React { chat, id, emoji } => {
-                let reaction = if emoji.is_empty() { InputReactions::remove() } else { emoji.trim_end_matches('\u{fe0f}').into() };
+                // Telegram scrive ❤ senza il segno che lo colora: così si somma a quelli degli altri.
+                let emoji = emoji.trim_end_matches('\u{fe0f}');
+                let reaction = if emoji.is_empty() { InputReactions::remove() } else { emoji.into() };
                 client.send_reactions(self.peer(&chat)?, id.parse()?, reaction).await?;
-                store.react(account, &chat, &id, store::ME, &emoji)?;
+                store.react(account, &chat, &id, store::ME, emoji)?;
             }
+            Action::Reactors { chat, id } => self.reactors(&chat, &id).await?,
             Action::Forward { chat, id, to } => {
                 for target in &to {
                     let sent = client.forward_messages(self.peer(target)?, &[id.parse()?], self.peer(&chat)?).await?;
@@ -1020,6 +1110,43 @@ impl Work {
             Err(e) => answer.error = Some(human(&e.into())),
         }
         self.hub.answer(&self.account, answer);
+    }
+
+    /// Chi ha reagito a un messaggio, con i nomi.
+    async fn reactors(&self, chat: &str, id: &str) -> Result<()> {
+        let ask = tl::functions::messages::GetMessageReactionsList { peer: self.peer(chat)?.into(), id: id.parse()?, reaction: None, offset: None, limit: 100 };
+        let tl::enums::messages::MessageReactionsList::List(found) = self.client.invoke(&ask).await?;
+        let people: Vec<_> = found.reactions.iter().filter_map(reactor).collect();
+        let names = self.gather(found.users, found.chats).await;
+        // Se l'elenco è completo i totali si contano da qui, altrimenti restano quelli già noti.
+        let mut totals: Vec<(String, i64)> = Vec::new();
+        for (_, emoji) in &people {
+            match totals.iter_mut().find(|(e, _)| e == emoji) {
+                Some((_, count)) => *count += 1,
+                None => totals.push((emoji.clone(), 1)),
+            }
+        }
+        let totals = found.next_offset.is_none().then_some(totals.as_slice());
+        self.hub.store.batch(|c| {
+            for hit in names.values() {
+                store::put_name(c, &self.account, &hit.id, &hit.title, 1)?;
+            }
+            store::set_reactions(c, &self.account, chat, id, &people, totals).map(drop)
+        })
+    }
+
+    /// Avvisa di chi ha reagito a un messaggio dell'utente. L'aggiornamento non porta i nomi: se mancano si chiedono.
+    async fn reacted(&self, chat: &str, id: &str, new: Vec<(String, String, i64)>) {
+        let hub = &self.hub;
+        if new.iter().any(|(who, ..)| hub.store.known_name(&self.account, who).is_none())
+            && let Err(e) = self.reactors(chat, id).await
+        {
+            eprintln!("telegram: chi ha reagito: {e:#}");
+        }
+        for (who, emoji, ts) in new {
+            hub.reacted(&self.account, chat, id, ts, &who, &emoji);
+        }
+        hub.changed();
     }
 
     /// Impara le chiavi d'accesso di chi è stato trovato, così lo si può aprire.
@@ -1437,6 +1564,40 @@ mod tests {
         }
         assert!(!passing(&rpc(401).into()));
         assert!(!passing(&anyhow!("archivio pieno")));
+    }
+
+    #[test]
+    fn le_reazioni_nuove_ai_propri_messaggi_si_segnalano_una_volta() {
+        use tl::enums::{MessagePeerReaction, MessageReactions, Reaction, ReactionCount};
+        let store = crate::store::Store::in_memory().unwrap();
+        let heart = || Reaction::Emoji(tl::types::ReactionEmoji { emoticon: "❤".into() });
+        let from = |user_id, unread, my| MessagePeerReaction::Reaction(tl::types::MessagePeerReaction {
+            big: false, unread, my, date: 100, reaction: heart(),
+            peer_id: tl::types::PeerUser { user_id }.into(),
+        });
+        let all = |count, min, chosen_order, people| MessageReactions::Reactions(tl::types::MessageReactions {
+            min, can_see_list: true, reactions_as_tags: false, top_reactors: None, recent_reactions: Some(people),
+            results: vec![ReactionCount::Count(tl::types::ReactionCount { chosen_order, reaction: heart(), count })],
+        });
+        let keep = |found: Option<&MessageReactions>| {
+            let mut new = Vec::new();
+            store.batch(|c| { new = keep_reactions(c, "tg-1", "7", "1", found)?; Ok(()) }).unwrap();
+            new
+        };
+        let own = || {
+            let mut own = None;
+            store.batch(|c| { own = store::own_reaction(c, "tg-1", "7", "1")?; Ok(()) }).unwrap();
+            own
+        };
+        // La propria e quelle già lette, o ai messaggi altrui, non si segnalano.
+        let first = all(3, false, Some(0), vec![from(5, true, false), from(6, false, false), from(9, false, true)]);
+        assert_eq!(keep(Some(&first)), [("5".to_string(), "❤".to_string(), 100)]);
+        assert!(keep(Some(&first)).is_empty());
+        // La forma ridotta non fa dimenticare la propria.
+        keep(Some(&all(3, true, None, vec![from(5, true, false)])));
+        assert_eq!(own().as_deref(), Some("❤"));
+        keep(None);
+        assert_eq!(own(), None);
     }
 
     #[tokio::test]

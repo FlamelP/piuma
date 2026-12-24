@@ -15,7 +15,8 @@ A lightweight desktop app for macOS, Windows and Linux that keeps several WhatsA
 - Several WhatsApp and Telegram accounts at once, each with its own colour, so you always know which one you're writing from
 - Sign in to both by scanning a QR code
 - Reconnects by itself after sleep or a lost connection, and fetches the messages you missed
-- Replies, reactions, edits, mentions, polls, stickers, GIFs, voice messages, photos and videos
+- Reactions, with who sent each one and an alert when someone reacts to your message
+- Replies, edits, mentions, polls, stickers, GIFs, voice messages, photos and videos
 - Group details: people, permissions, shared media, communities, who read your message (WhatsApp)
 - WhatsApp voice calls with echo cancellation and experimental video calls
 - Built-in video player for H.264 video in MP4, MOV and M4V files on Windows and Linux
