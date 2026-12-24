@@ -174,12 +174,14 @@ jobs:
         with: { name: prove-windows, path: prova/windows-*.png }
 
   # Le due metà dell'app per Mac si compilano insieme, poi si uniscono.
+  # Sui Mac Intel: quelli Apple silicon di GitHub sono più veloci, ma a volte non ce n'è uno libero e il lavoro viene annullato.
   mac-meta:
     needs: avvio
     strategy:
+      fail-fast: false
       matrix:
         bersaglio: [aarch64-apple-darwin, x86_64-apple-darwin]
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - id: prepara
@@ -198,7 +200,7 @@ jobs:
 
   mac:
     needs: mac-meta
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

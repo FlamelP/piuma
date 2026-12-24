@@ -35,4 +35,7 @@ runs:
           ~/.cargo/registry
           target
         key: ${{ steps.chiave.outputs.chiave }}
-        restore-keys: ${{ inputs.nome }}-
+        # L'ultima è la cache unica dei Mac Intel usata fino alla 0.4.1: serve solo la prima volta.
+        restore-keys: |
+          ${{ inputs.nome }}-
+          ${{ runner.os }}-${{ runner.arch }}-
