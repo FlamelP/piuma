@@ -54,6 +54,8 @@ pub struct ChatRow {
     /// Community di cui fa parte: identificativo e nome.
     pub parent: String,
     pub community: String,
+    /// Aperta dalla ricerca di Telegram, senza farne parte: non sta nell'elenco.
+    pub visiting: bool,
 }
 
 /// Che cos'è una chat, quando l'identificativo non basta a dirlo.
@@ -263,7 +265,7 @@ CREATE TABLE IF NOT EXISTS names(
 ";
 
 /// Modifiche successive allo schema iniziale, una voce per versione.
-const MIGRATIONS: [&str; 5] = ["
+const MIGRATIONS: [&str; 6] = ["
 ALTER TABLE chats ADD COLUMN draft TEXT NOT NULL DEFAULT '';
 ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE chats ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
@@ -317,6 +319,9 @@ CREATE TABLE stickers(
 CREATE TABLE transcripts(
   account TEXT NOT NULL, chat TEXT NOT NULL, msg TEXT NOT NULL, text TEXT NOT NULL,
   PRIMARY KEY(account, chat, msg)) WITHOUT ROWID;
+", "
+-- chat di Telegram trovate cercando e aperte senza farne parte
+ALTER TABLE chats ADD COLUMN visiting INTEGER NOT NULL DEFAULT 0;
 "];
 
 const MESSAGE_COLUMNS: &str = "m.id, m.ts, m.from_me, m.sender, COALESCE(n.name, m.sender), m.text, m.kind, m.status,
@@ -391,6 +396,13 @@ impl Store {
         for (index, migration) in MIGRATIONS.iter().enumerate().skip(version) {
             conn.execute_batch(&format!("BEGIN; {migration} PRAGMA user_version={}; COMMIT;", index + 1))?;
         }
+        // Le chat solo visitate non si conservano, a meno che ci sia una bozza.
+        conn.execute_batch(
+            "BEGIN;
+             DELETE FROM messages WHERE (account, chat) IN (SELECT account, id FROM chats WHERE visiting=1 AND draft='');
+             DELETE FROM chats WHERE visiting=1 AND draft='';
+             COMMIT;",
+        )?;
         // Ciò che era in attesa quando l'app si è chiusa non è partito.
         conn.execute("UPDATE messages SET status=-1 WHERE status=0", [])?;
         Ok(Self(Arc::new(Mutex::new(conn))))
@@ -475,6 +487,11 @@ impl Store {
 
     /// Chat di tutti gli account (o di uno solo): prima le fissate, poi dalla più recente.
     pub fn chats(&self, account: Option<&str>, search: &str, section: Section, limit: usize) -> Result<Vec<ChatRow>> {
+        self.rows(account, search, section, limit, false)
+    }
+
+    /// `visited`: anche le chat aperte dalla ricerca di Telegram, che nell'elenco non stanno.
+    fn rows(&self, account: Option<&str>, search: &str, section: Section, limit: usize, visited: bool) -> Result<Vec<ChatRow>> {
         let conn = self.db();
         // Cercando si guardano anche le chat archiviate.
         let place = match section {
@@ -486,15 +503,15 @@ impl Store {
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT * FROM (
                SELECT c.account, a.network, c.id, COALESCE(NULLIF(c.title,''), n.name, '') AS title, c.preview, c.ts,
-                      c.unread, c.draft, c.archived, c.pinned, c.muted_until, c.ephemeral, c.role, c.parent, c.pin_order,
+                      c.unread, c.draft, c.archived, c.pinned, c.muted_until, c.ephemeral, c.role, c.parent, c.pin_order, c.visiting,
                       COALESCE((SELECT name FROM names WHERE account=c.account AND id=c.parent), '') AS community
                FROM chats c JOIN accounts a ON a.id=c.account
                LEFT JOIN names n ON n.account=c.account AND n.id=c.id
                WHERE (?1 IS NULL OR c.account=?1) AND c.id<>'{STATUS_CHAT}' AND c.role<>1)
-             WHERE {place} AND (?2<>'' OR ts>0 OR pinned>0 OR archived=1 OR unread<>0) AND (?2='' OR instr(lower(title), lower(?2))>0 OR instr(lower(community), lower(?2))>0 OR instr(id, ?2)>0)
+             WHERE {place} AND (visiting=0 OR ?4) AND (?2<>'' OR ts>0 OR pinned>0 OR archived=1 OR unread<>0) AND (?2='' OR instr(lower(title), lower(?2))>0 OR instr(lower(community), lower(?2))>0 OR instr(id, ?2)>0)
              ORDER BY pinned>0 DESC, CASE WHEN pinned>0 THEN pin_order ELSE 0 END, ts DESC LIMIT ?3",
         ))?;
-        let rows = stmt.query_map(params![account, search, limit as i64], |r| {
+        let rows = stmt.query_map(params![account, search, limit as i64, visited], |r| {
             let id: String = r.get(2)?;
             let title: String = r.get(3)?;
             Ok(ChatRow {
@@ -512,7 +529,8 @@ impl Store {
                 ephemeral: r.get(11)?,
                 role: r.get(12)?,
                 parent: r.get(13)?,
-                community: r.get(15)?,
+                visiting: r.get(15)?,
+                community: r.get(16)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -524,7 +542,7 @@ impl Store {
         let conn = self.db();
         let mut stmt = conn.prepare_cached(
             "SELECT account, SUM(MAX(unread, 0)) FROM chats
-             WHERE archived=0 AND role<>1 AND muted_until>=0 AND muted_until<=?1 GROUP BY account",
+             WHERE archived=0 AND visiting=0 AND role<>1 AND muted_until>=0 AND muted_until<=?1 GROUP BY account",
         )?;
         let rows = stmt.query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -539,7 +557,23 @@ impl Store {
         // Pochi risultati: l'identificativo è quasi unico tra gli account.
         [Section::Chats, Section::Archived, Section::Channels]
             .into_iter()
-            .find_map(|s| self.chats(Some(account), id, s, 20).ok()?.into_iter().find(|c| c.id == id))
+            .find_map(|s| self.rows(Some(account), id, s, 20, true).ok()?.into_iter().find(|c| c.id == id))
+    }
+
+    pub fn has_chat(&self, account: &str, id: &str) -> bool {
+        self.db().query_row("SELECT 1 FROM chats WHERE account=?1 AND id=?2", [account, id], |_| Ok(())).is_ok()
+    }
+
+    /// Prepara una chat trovata cercando, senza metterla nell'elenco. Una già presente resta com'è.
+    pub fn visit(&self, account: &str, id: &str, title: &str, role: i64) -> Result<()> {
+        if self.has_chat(account, id) {
+            return Ok(());
+        }
+        self.batch(|c| {
+            put_chat(c, account, id, Some(title), 0, None)?;
+            put_role(c, account, id, role, "")?;
+            c.execute("UPDATE chats SET visiting=1 WHERE account=?1 AND id=?2", [account, id]).map(drop)
+        })
     }
 
     /// Nome in rubrica, o il numero leggibile.
@@ -1258,6 +1292,11 @@ pub fn put_chat(
     Ok(())
 }
 
+/// Una chat visitata diventa una chat vera: ci si è entrati, o si è scritto.
+pub fn settle(c: &Connection, account: &str, id: &str) -> rusqlite::Result<()> {
+    c.prepare_cached("UPDATE chats SET visiting=0 WHERE account=?1 AND id=?2 AND visiting=1")?.execute([account, id]).map(drop)
+}
+
 pub fn put_name(c: &Connection, account: &str, id: &str, name: &str, rank: i64) -> rusqlite::Result<()> {
     if name.trim().is_empty() || masked(name.trim()) {
         return Ok(());
@@ -1281,6 +1320,32 @@ mod tests {
         assert_eq!(to("You: Voice message", false), "Tu: Messaggio vocale");
         assert_eq!(to("Fotografia bella", true), "Fotografia bella");
         assert_eq!(to("Tu: ciao", false), "Tu: ciao");
+    }
+
+    #[test]
+    fn una_chat_visitata_non_entra_nell_elenco() {
+        let store = Store::in_memory().unwrap();
+        let account = store.add_account(Network::Telegram).unwrap().id;
+        let msg = Msg { id: "1".into(), ts: 10, text: "ciao".into(), ..Default::default() };
+        store.put_message(&account, "7", &msg, true).unwrap();
+        store.visit(&account, "7", "Vera", role::PLAIN).unwrap();
+        store.visit(&account, "-100", "Canale", role::TELEGRAM_CHANNEL).unwrap();
+        store.put_message(&account, "-100", &msg, false).unwrap();
+        let listed = |search: &str| store.chats(None, search, Section::Chats, 10).unwrap().into_iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!((listed(""), listed("canale")), (vec!["7".to_string()], vec![]));
+        assert!(store.chat(&account, "-100").unwrap().visiting && !store.chat(&account, "7").unwrap().visiting);
+        // Al riavvio se ne va solo la visita, con i suoi messaggi.
+        let folder = std::env::temp_dir().join(format!("piuma-prova-visite-{}.db", std::process::id()));
+        store.db().execute("VACUUM INTO ?1", [folder.to_string_lossy()]).unwrap();
+        let again = Store::open(&folder).unwrap();
+        assert!(again.chat(&account, "-100").is_none() && again.messages(&account, "-100", 9).unwrap().is_empty());
+        assert_eq!(again.messages(&account, "7", 9).unwrap().len(), 1);
+        drop(again);
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{end}", folder.display()));
+        }
+        store.batch(|c| settle(c, &account, "-100")).unwrap();
+        assert_eq!(listed("canale"), ["-100"]);
     }
 
     #[test]

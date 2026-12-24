@@ -143,6 +143,7 @@ impl App {
                 }
                 let danger = Theme::of(ui).danger;
                 let risky: &[&'static str] = match (chat.is_group(), chat.is_channel(), whatsapp) {
+                    _ if chat.visiting => &[],
                     (true, _, true) => &[CLEAR, LEAVE],
                     (true, _, false) => &[LEAVE],
                     (_, true, _) => &[UNFOLLOW],

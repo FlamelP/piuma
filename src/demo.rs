@@ -218,7 +218,37 @@ pub fn simulate(hub: &Hub, account: &str, action: Action) {
         Action::Mute { chat, hours } => store.set_muted(account, &chat, if hours == Some(0) { 0 } else { -1 }),
         Action::Read { chat } => store.set_unread(account, &chat, 0),
         Action::MarkUnread { chat } => store.set_unread(account, &chat, -1),
-        Action::Open { .. } | Action::Picture { .. } | Action::Info { .. } | Action::Typing { .. } | Action::Channels | Action::Gallery { .. } | Action::Download { .. } => return,
+        Action::AdView { .. } | Action::Open { .. } | Action::Picture { .. } | Action::Info { .. } | Action::Typing { .. } | Action::Channels | Action::Gallery { .. } | Action::Download { .. } => return,
+        Action::FilmAds { chat, .. } => {
+            hub.update_live(account, &chat, |live| {
+            live.film.ads = vec![crate::hub::Ad {
+                id: vec![2],
+                can_report: true,
+                title: "Libreria del Porto".into(),
+                text: "Ogni venerdì un libro consigliato da chi li vende.".into(),
+                url: "https://example.com/libri".into(),
+                button: "Apri il sito".into(),
+                info: "Libreria del Porto, esempio inventato".into(),
+                color: Some(4),
+                lasts: (5.0, 60.0),
+                ..Default::default()
+            }];
+            });
+            Ok(())
+        }
+        Action::Find { text } => {
+            use crate::hub::{Ad, Found, Hit};
+            let hit = |id: &str, title: &str, handle: &str, people, role| Hit { id: id.into(), title: title.into(), handle: handle.into(), people, role, ad: None };
+            let ad = Ad { id: vec![3], can_report: true, title: "Libreria del Porto".into(), info: "Libreria del Porto, esempio inventato".into(), ..Default::default() };
+            let hits = vec![
+                Hit { ad: Some(ad), ..hit("-1003", "Libreria del Porto", "libreriadelporto", Some(12_400), crate::store::role::TELEGRAM_CHANNEL) },
+                hit("-1001", "Libri usati", "libriusati", Some(3_180), crate::store::role::TELEGRAM_CHANNEL),
+                hit("-1002", "Libri, scambi e consigli tra chi legge in treno", "scambiolibri", Some(847), crate::store::role::TELEGRAM_GROUP),
+                hit("1004", "Cerca libri", "cercalibribot", None, crate::store::role::TELEGRAM_BOT),
+            ];
+            hub.answer(account, Found { query: text, hits, done: true, error: None });
+            Ok(())
+        }
         _ => {
             hub.notify(Notice::Done("Nella demo questa azione non parte".into()));
             Ok(())

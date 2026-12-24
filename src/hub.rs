@@ -42,6 +42,36 @@ pub struct Live {
     /// Messaggi sponsorizzati da Telegram, e quando sono stati chiesti.
     pub ads: Vec<Ad>,
     pub ads_at: i64,
+    /// Annunci da mostrare sopra il video che si sta guardando.
+    pub film: FilmAds,
+}
+
+/// Secondi di visione prima del primo annuncio e tra uno e l'altro, scelti da Telegram.
+#[derive(Clone, Debug, Default)]
+pub struct FilmAds {
+    pub start: f64,
+    pub between: f64,
+    pub ads: Vec<Ad>,
+}
+
+/// Una persona, un gruppo o un canale trovato in tutto Telegram.
+#[derive(Clone, Debug, Default)]
+pub struct Hit {
+    pub id: String,
+    pub title: String,
+    pub handle: String,
+    pub people: Option<i32>,
+    pub role: i64,
+    /// C'è se è un risultato a pagamento.
+    pub ad: Option<Ad>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Found {
+    pub query: String,
+    pub hits: Vec<Hit>,
+    pub done: bool,
+    pub error: Option<String>,
 }
 
 /// Un messaggio sponsorizzato ufficiale di Telegram.
@@ -62,6 +92,8 @@ pub struct Ad {
     pub video: bool,
     /// Domanda e motivi da scegliere per completare una segnalazione.
     pub reasons: Option<(String, Vec<(String, Vec<u8>)>)>,
+    /// Nei video: dopo quanti secondi si può chiudere e dopo quanti sparisce da solo.
+    pub lasts: (f64, f64),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -127,6 +159,7 @@ pub struct Hub {
     statuses: Mutex<HashMap<String, Status>>,
     revision: AtomicU64,
     live: Mutex<HashMap<(String, String), Live>>,
+    found: Mutex<HashMap<String, Found>>,
     notices: Mutex<Vec<Notice>>,
     /// File che i server non hanno più: inutile riprovare o mostrarne il posto vuoto.
     missing: Mutex<HashSet<String>>,
@@ -145,6 +178,7 @@ impl Hub {
             statuses: Mutex::default(),
             revision: AtomicU64::new(1),
             live: Mutex::default(),
+            found: Mutex::default(),
             notices: Mutex::default(),
             missing: Mutex::default(),
             outbox: Mutex::default(),
@@ -195,6 +229,44 @@ impl Hub {
 
     pub fn update_live(&self, account: &str, chat: &str, change: impl FnOnce(&mut Live)) {
         change(self.live.lock().unwrap_or_else(|p| p.into_inner()).entry((account.into(), chat.into())).or_default());
+        self.changed();
+    }
+
+    pub fn found(&self, account: &str) -> Found {
+        self.found.lock().unwrap_or_else(|p| p.into_inner()).get(account).cloned().unwrap_or_default()
+    }
+
+    /// I risultati di prima restano finché arrivano i nuovi.
+    pub fn look_for(&self, account: &str, query: &str) {
+        let mut found = self.found.lock().unwrap_or_else(|p| p.into_inner());
+        let found = found.entry(account.into()).or_default();
+        (found.query, found.done, found.error) = (query.into(), false, None);
+        if query.is_empty() {
+            found.hits.clear();
+        }
+    }
+
+    /// Una risposta lenta a una ricerca già cambiata si butta.
+    pub fn answer(&self, account: &str, answer: Found) {
+        if let Some(found) = self.found.lock().unwrap_or_else(|p| p.into_inner()).get_mut(account)
+            && found.query == answer.query
+        {
+            *found = answer;
+        }
+        self.changed();
+    }
+
+    /// Lo stesso annuncio, ovunque sia: in una chat, sopra un video o tra i risultati. `change` dice se tenerlo.
+    pub fn each_ad(&self, account: &str, change: impl Fn(&mut Ad) -> bool) {
+        for ((owner, _), live) in self.live.lock().unwrap_or_else(|p| p.into_inner()).iter_mut() {
+            if owner == account {
+                live.ads.retain_mut(&change);
+                live.film.ads.retain_mut(&change);
+            }
+        }
+        if let Some(found) = self.found.lock().unwrap_or_else(|p| p.into_inner()).get_mut(account) {
+            found.hits.retain_mut(|hit| hit.ad.as_mut().is_none_or(&change));
+        }
         self.changed();
     }
 

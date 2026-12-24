@@ -111,9 +111,9 @@ Other sites are contacted only for these features:
 
 - **WhatsApp** has no public API for personal accounts. Piuma relies on [whatsapp-rust](https://crates.io/crates/whatsapp-rust), and its authors warn that accounts can be suspended.
 - **Telegram** allows third-party apps that follow its [API terms](https://core.telegram.org/api/terms), and watches accounts that use them. Spam or bulk messages can get you banned for good.
-- Piuma shows Telegram's official sponsored messages in channels and bots, because its terms require it. Telegram picks the ads and gets the money; Piuma earns nothing.
+- Piuma shows Telegram's official ads in channels and bots, among global search results and over channel videos, because its terms require it. Telegram picks the ads and gets the money; Piuma earns nothing.
 - On Telegram, Piuma always reports read, typing and online status, doesn't keep self-destructing photos and videos, and doesn't give chats to AIs, because the terms require it.
-- **Known gap:** Telegram also has sponsored results in its global search and ads inside full-screen videos. Piuma has no global search, and doesn't support the video ads yet.
+- **Search all of Telegram** starts only when you ask for it: until then, what you type in the search field stays on your computer.
 
 ## Not there yet
 

@@ -111,9 +111,9 @@ Altri siti vengono contattati solo per queste funzioni:
 
 - **WhatsApp** non offre un'API pubblica per gli account personali. Piuma usa [whatsapp-rust](https://crates.io/crates/whatsapp-rust), i cui autori avvertono che l'account può essere sospeso.
 - **Telegram** ammette le app di terzi che rispettano le sue [regole](https://core.telegram.org/api/terms) e tiene sotto osservazione gli account che le usano. Spam e invii di massa possono portare al blocco definitivo.
-- Piuma mostra i messaggi sponsorizzati ufficiali di Telegram nei canali e nei bot, perché lo chiedono le regole. Gli annunci li sceglie Telegram e i soldi vanno a Telegram: Piuma non guadagna nulla.
+- Piuma mostra gli annunci ufficiali di Telegram nei canali e nei bot, tra i risultati della ricerca globale e sopra i video dei canali, perché lo chiedono le regole. Gli annunci li sceglie Telegram e i soldi vanno a Telegram: Piuma non guadagna nulla.
 - Su Telegram Piuma comunica sempre letture, scrittura e presenza, non conserva foto e video che si autodistruggono e non dà le chat alle AI, perché lo chiedono le regole.
-- **Mancanza nota:** Telegram ha anche risultati sponsorizzati nella ricerca globale e annunci nei video a tutto schermo. Piuma non ha la ricerca globale, e gli annunci nei video ancora non li mostra.
+- **La ricerca in tutto Telegram** parte solo se la chiedi: fino a quel momento, quello che scrivi nel campo di ricerca resta sul tuo computer.
 
 ## Cosa manca
 

@@ -1,14 +1,16 @@
 //! I messaggi sponsorizzati ufficiali di Telegram: chi mostra i suoi canali deve mostrarli, con le sue regole.
 //! https://core.telegram.org/api/sponsored-messages
 
+use std::time::Instant;
+
 use eframe::egui::{self, Align, Color32, FontId, Frame, Layout, Margin, Rect, RichText, Sense, Ui, pos2, vec2};
 use egui_phosphor::regular as icon;
 
 use super::theme::{Theme, bold, bold_font, icon_button};
 use super::{App, chat::paint_cropped};
 use crate::actions::Action;
-use crate::hub::Ad;
-use crate::store::ChatRow;
+use crate::hub::{Ad, FilmAds};
+use crate::store::{ChatRow, Network};
 
 /// I link di Telegram si aprono subito; per gli altri si chiede conferma.
 pub(super) fn trusted(url: &str) -> bool {
@@ -32,9 +34,115 @@ fn label(ad: &Ad) -> &'static str {
     if ad.recommended { t!("Consigliato", "Recommended") } else { t!("Sponsorizzato", "Sponsored") }
 }
 
+/// A che punto sono gli annunci sopra un video. Il tempo scorre solo mentre il video va.
+#[derive(Default)]
+pub(super) struct Turn {
+    index: usize,
+    clock: f64,
+    /// Quello a schermo ora.
+    shown: Option<Vec<u8>>,
+    /// Il primo aspetta un tempo suo.
+    started: bool,
+    last: Option<Instant>,
+}
+
+impl Turn {
+    fn advance<'a>(&mut self, step: f64, film: &'a FilmAds) -> Option<&'a Ad> {
+        self.clock += step;
+        let ad = film.ads.get(self.index);
+        if let Some(id) = &self.shown {
+            match ad {
+                Some(ad) if &ad.id == id && (ad.lasts.1 <= 0.0 || self.clock < ad.lasts.1) => return Some(ad),
+                Some(ad) if &ad.id == id => self.hide(),
+                // Segnalato: al suo posto c'è già il successivo, che aspetta il suo turno.
+                _ => (self.shown, self.clock) = (None, 0.0),
+            }
+            return None;
+        }
+        let wait = if self.started { film.between } else { film.start };
+        let ad = ad.filter(|_| self.clock >= wait)?;
+        (self.shown, self.started, self.clock) = (Some(ad.id.clone()), true, 0.0);
+        Some(ad)
+    }
+
+    fn hide(&mut self) {
+        self.index += 1;
+        (self.shown, self.clock) = (None, 0.0);
+    }
+}
+
 impl App {
-    fn follow_ad(&mut self, chat: &ChatRow, ad: &Ad, media: bool) {
-        self.act(&chat.account, Action::AdClick { id: ad.id.clone(), media });
+    /// Un video di un canale aperto a tutta finestra: si chiedono i suoi annunci.
+    pub(super) fn film_opened(&mut self, path: &str) {
+        (self.turn, self.film_chat, self.ad_ask) = (Turn::default(), None, false);
+        let Some(chat) = self.open.as_ref().filter(|c| c.network == Network::Telegram && c.is_channel() && self.once.is_none()) else { return };
+        let (account, chat) = (chat.account.clone(), chat.id.clone());
+        let Some(id) = self.messages.iter().chain(self.shelves.values().flat_map(|s| &s.2)).find(|m| m.file == path).map(|m| m.id.clone()) else { return };
+        self.hub.update_live(&account, &chat, |live| live.film = FilmAds::default());
+        self.film_chat = Some((account.clone(), chat.clone()));
+        self.act(&account, Action::FilmAds { chat, id });
+    }
+
+    /// Il riquadro sopra il video. Si chiude a mano dopo i secondi decisi da Telegram, o sparisce da solo.
+    pub(super) fn film_ad(&mut self, ui: &mut Ui) {
+        let Some((account, chat)) = self.film_chat.clone() else { return };
+        let playing = self.film.as_ref().is_some_and(|f| f.playing);
+        let now = Instant::now();
+        // Se la finestra era nascosta l'annuncio non si vedeva: quel tempo non conta.
+        let step = self.turn.last.replace(now).filter(|_| playing).map_or(0.0, |last| (now - last).as_secs_f64().min(0.5));
+        let film = self.hub.live(&account, &chat).film;
+        let Some(ad) = self.turn.advance(step, &film) else { return };
+        let left = (ad.lasts.0 - self.turn.clock).ceil();
+        let mut hide = false;
+        let mut follow = false;
+        let area = egui::Area::new(egui::Id::unique("annuncio-video")).order(egui::Order::Foreground).anchor(egui::Align2::LEFT_BOTTOM, [24.0, -76.0]);
+        let shown = area.show(ui.ctx(), |ui| {
+            let t = Theme::of(ui);
+            Frame::new().fill(t.incoming).corner_radius(12).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.set_width((ui.ctx().content_rect().width() - 76.0).clamp(200.0, 340.0));
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(label(ad)).size(12.5).color(t.soft));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if left > 0.0 {
+                            let wait = tf!("Puoi chiuderlo tra {left}", "You can close it in {left}");
+                            ui.label(RichText::new(wait).size(12.5).color(t.soft));
+                        } else {
+                            hide = icon_button(ui, icon::X, t!("Chiudi l'annuncio", "Close ad")).clicked();
+                        }
+                        let more = icon_button(ui, icon::DOTS_THREE, t!("Altro sull'annuncio", "More about this ad"));
+                        egui::Popup::menu(&more).show(|ui| self.ad_menu(ui, &account, ad));
+                    });
+                });
+                let title = egui::Label::new(bold(&ad.title, 14.5).color(tone(&t, ad.color))).wrap().sense(Sense::click());
+                let title = ui.add(title).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let text = ui.add(egui::Label::new(RichText::new(&ad.text).size(14.0).color(t.ink)).wrap());
+                if !ad.button.is_empty() {
+                    ui.add_space(2.0);
+                    follow = ui.button(&ad.button).clicked();
+                }
+                follow |= title.clicked();
+                self.ad_seen(ui, &account, ad, title.rect.union(text.rect));
+                self.ad_questions(ui, &account, ad);
+            });
+        });
+        // Un clic sul video lo porterebbe davanti al riquadro.
+        ui.ctx().move_to_top(shown.response.layer_id);
+        if follow {
+            // Il video si ferma, e con lui il tempo dell'annuncio.
+            if let Some(film) = self.film.as_mut().filter(|f| f.playing) {
+                film.toggle();
+            }
+            self.follow_ad(&account, ad, false);
+        }
+        if hide {
+            self.ad_ask = false;
+            self.turn.hide();
+        }
+    }
+
+    fn follow_ad(&mut self, account: &str, ad: &Ad, media: bool) {
+        self.act(account, Action::AdClick { id: ad.id.clone(), media });
         if trusted(&ad.url) {
             self.browse(&ad.url);
         } else {
@@ -42,7 +150,7 @@ impl App {
         }
     }
 
-    fn ad_menu(&mut self, ui: &mut Ui, chat: &ChatRow, ad: &Ad) {
+    pub(super) fn ad_menu(&mut self, ui: &mut Ui, account: &str, ad: &Ad) {
         ui.set_max_width(280.0);
         if !ad.info.is_empty() {
             ui.menu_button(t!("Chi è lo sponsor", "Sponsor info"), |ui| {
@@ -51,7 +159,7 @@ impl App {
             });
         }
         if ad.can_report && ui.button(t!("Segnala l'annuncio", "Report ad")).clicked() {
-            self.act(&chat.account, Action::AdReport { chat: chat.id.clone(), id: ad.id.clone(), option: Vec::new() });
+            self.act(account, Action::AdReport { id: ad.id.clone(), option: Vec::new() });
             ui.close();
         }
         if ad.info.is_empty() && !ad.can_report {
@@ -60,7 +168,7 @@ impl App {
     }
 
     /// Conferma prima di uscire da Telegram, oppure il motivo di una segnalazione.
-    fn ad_questions(&mut self, ui: &mut Ui, chat: &ChatRow, ad: &Ad) {
+    pub(super) fn ad_questions(&mut self, ui: &mut Ui, account: &str, ad: &Ad) {
         if self.ad_ask {
             ui.add_space(4.0);
             ui.add(egui::Label::new(tf!("Aprire {} nel browser?", "Open {} in the browser?", ad.url)).wrap());
@@ -79,19 +187,22 @@ impl App {
             ui.add(egui::Label::new(bold(title, 13.0)).wrap());
             for (text, option) in options {
                 if ui.button(text).clicked() {
-                    self.act(&chat.account, Action::AdReport { chat: chat.id.clone(), id: ad.id.clone(), option: option.clone() });
+                    self.act(account, Action::AdReport { id: ad.id.clone(), option: option.clone() });
                 }
             }
             if ui.button(t!("Annulla", "Cancel")).clicked() {
-                self.hub.update_live(&chat.account, &chat.id, |live| live.ads.iter_mut().for_each(|a| a.reasons = None));
+                self.hub.each_ad(account, |a| {
+                    a.reasons = None;
+                    true
+                });
             }
         }
     }
 
     /// Conta la visualizzazione solo quando tutto il testo è sullo schermo, una volta per annuncio.
-    fn ad_seen(&mut self, ui: &Ui, chat: &ChatRow, ad: &Ad, text: Rect) {
+    pub(super) fn ad_seen(&mut self, ui: &Ui, account: &str, ad: &Ad, text: Rect) {
         if ui.clip_rect().contains_rect(text) && self.ads_seen.insert(ad.id.clone()) {
-            self.act(&chat.account, Action::AdView { id: ad.id.clone() });
+            self.act(account, Action::AdView { id: ad.id.clone() });
         }
     }
 
@@ -109,7 +220,7 @@ impl App {
                 }
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &ad.title));
                 if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    self.follow_ad(chat, ad, false);
+                    self.follow_ad(&chat.account, ad, false);
                 }
             }
             let frame = Frame::new().fill(t.incoming).corner_radius(18).inner_margin(Margin::symmetric(13, 10));
@@ -121,15 +232,15 @@ impl App {
                         ui.label(RichText::new(label(ad)).size(12.5).color(t.soft));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let more = icon_button(ui, icon::DOTS_THREE, t!("Altro sull'annuncio", "More about this ad"));
-                            egui::Popup::menu(&more).show(|ui| self.ad_menu(ui, chat, ad));
+                            egui::Popup::menu(&more).show(|ui| self.ad_menu(ui, &chat.account, ad));
                         });
                     });
                     let title = egui::Label::new(bold(&ad.title, 14.5).color(tone(&t, ad.color))).wrap().sense(Sense::click());
                     if ui.add(title).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        self.follow_ad(chat, ad, false);
+                        self.follow_ad(&chat.account, ad, false);
                     }
                     let text = ui.add(egui::Label::new(RichText::new(&ad.text).size(14.5).color(t.ink)).wrap());
-                    self.ad_seen(ui, chat, ad, top.response.rect.union(text.rect));
+                    self.ad_seen(ui, &chat.account, ad, top.response.rect.union(text.rect));
                     if let Some(path) = &ad.picture
                         && let Ok(Some(texture)) = self.pictures.get(ui.ctx(), path, 720)
                     {
@@ -146,18 +257,18 @@ impl App {
                                 self.act(&chat.account, Action::AdClick { id: ad.id.clone(), media: true });
                                 self.photo = Some(path.clone());
                             } else {
-                                self.follow_ad(chat, ad, true);
+                                self.follow_ad(&chat.account, ad, true);
                             }
                         }
                     }
                     let button = egui::Button::new(bold(&ad.button, 13.5)).corner_radius(10).min_size(vec2(width, 34.0));
                     if ui.add(button).clicked() {
-                        self.follow_ad(chat, ad, false);
+                        self.follow_ad(&chat.account, ad, false);
                     }
-                    self.ad_questions(ui, chat, ad);
+                    self.ad_questions(ui, &chat.account, ad);
                 });
             });
-            response.response.context_menu(|ui| self.ad_menu(ui, chat, ad));
+            response.response.context_menu(|ui| self.ad_menu(ui, &chat.account, ad));
         });
         ui.add_space(12.0);
     }
@@ -170,7 +281,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let more = icon_button(ui, icon::DOTS_THREE, t!("Altro sull'annuncio", "More about this ad"));
-                        egui::Popup::menu(&more).show(|ui| self.ad_menu(ui, chat, ad));
+                        egui::Popup::menu(&more).show(|ui| self.ad_menu(ui, &chat.account, ad));
                         if let Some(path) = &ad.portrait
                             && let Ok(Some(texture)) = self.pictures.get(ui.ctx(), path, 120)
                         {
@@ -189,13 +300,13 @@ impl App {
                         let (rect, response) = ui.allocate_exact_size(vec2(width, galley.size().y), Sense::click());
                         ui.painter().galley(pos2(rect.left(), rect.top()), galley, t.ink);
                         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{prefix}: {} {}", ad.title, ad.text)));
-                        self.ad_seen(ui, chat, ad, rect);
+                        self.ad_seen(ui, &chat.account, ad, rect);
                         if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            self.follow_ad(chat, ad, false);
+                            self.follow_ad(&chat.account, ad, false);
                         }
                     });
                 });
-                self.ad_questions(ui, chat, ad);
+                self.ad_questions(ui, &chat.account, ad);
             });
         });
     }
@@ -204,6 +315,31 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// L'esempio della documentazione di Telegram: 5 secondi prima del primo, 10 tra uno e l'altro.
+    #[test]
+    fn gli_annunci_sui_video_rispettano_i_tempi() {
+        let ad = |id| Ad { id: vec![id], lasts: (5.0, 10.0), ..Default::default() };
+        let film = FilmAds { start: 5.0, between: 10.0, ads: vec![ad(1), ad(2)] };
+        let mut turn = Turn::default();
+        let mut run = |seconds: i32, film: &FilmAds| (0..seconds).map(|_| turn.advance(1.0, film).map_or(0, |ad| ad.id[0])).collect::<Vec<_>>();
+        assert_eq!(run(4, &film), [0; 4]);
+        assert_eq!(run(10, &film), [1; 10]);
+        assert_eq!(run(10, &film), [0; 10]);
+        assert_eq!(run(10, &film), [2; 10]);
+        assert_eq!(run(30, &film), [0; 30]);
+    }
+
+    #[test]
+    fn un_annuncio_segnalato_sparisce_e_il_prossimo_aspetta() {
+        let ad = |id| Ad { id: vec![id], lasts: (5.0, 10.0), ..Default::default() };
+        let mut film = FilmAds { start: 0.0, between: 3.0, ads: vec![ad(1), ad(2)] };
+        let mut turn = Turn::default();
+        assert!(turn.advance(1.0, &film).is_some());
+        film.ads.remove(0);
+        let after: Vec<_> = (0..5).map(|_| turn.advance(1.0, &film).map_or(0, |ad| ad.id[0])).collect();
+        assert_eq!(after, [0, 0, 0, 2, 2]);
+    }
 
     #[test]
     fn solo_i_link_di_telegram_si_aprono_senza_conferma() {

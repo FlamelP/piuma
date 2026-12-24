@@ -96,9 +96,15 @@ pub enum Action {
     ShowOnline { on: bool },
     // messaggi sponsorizzati di Telegram
     Ads { chat: String },
+    /// Quelli da mostrare sopra un video del canale.
+    FilmAds { chat: String, id: String },
+    /// Cerca persone, gruppi e canali in tutto Telegram.
+    Find { text: String },
+    /// Entra in un canale o gruppo trovato cercando.
+    Follow { chat: String },
     AdView { id: Vec<u8> },
     AdClick { id: Vec<u8>, media: bool },
-    AdReport { chat: String, id: Vec<u8>, option: Vec<u8> },
+    AdReport { id: Vec<u8>, option: Vec<u8> },
     ProfileName { name: String },
     ProfileAbout { text: String },
     ProfilePhoto { path: PathBuf },
@@ -808,7 +814,7 @@ impl Worker {
                 store.clear_chat(account, &chat, true)?;
             }
             // Esistono solo su Telegram.
-            Action::Ads { .. } | Action::AdView { .. } | Action::AdClick { .. } | Action::AdReport { .. } => {}
+            Action::Ads { .. } | Action::FilmAds { .. } | Action::Find { .. } | Action::Follow { .. } | Action::AdView { .. } | Action::AdClick { .. } | Action::AdReport { .. } => {}
             Action::ShowOnline { on } => {
                 if on {
                     client.presence().set_available().await?;

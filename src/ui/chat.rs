@@ -1581,6 +1581,20 @@ impl App {
             });
             return;
         }
+        if chat.visiting && (chat.is_channel() || chat.is_group()) {
+            ui.horizontal(|ui| {
+                let (note, join) = if chat.is_channel() {
+                    (t!("Non segui questo canale.", "You don't follow this channel."), t!("Segui", "Follow"))
+                } else {
+                    (t!("Non fai parte di questo gruppo.", "You're not in this group."), t!("Entra nel gruppo", "Join the group"))
+                };
+                ui.label(note);
+                if super::theme::primary(ui, join, cover, true) {
+                    self.act(&chat.account, Action::Follow { chat: chat.id.clone() });
+                }
+            });
+            return;
+        }
         if chat.is_channel() {
             ui.label(t!("Nei canali scrive solo chi li gestisce.", "Only admins can write in channels."));
             return;

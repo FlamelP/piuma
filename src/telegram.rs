@@ -23,7 +23,7 @@ use grammers_session::{Session, SessionData};
 use tokio::sync::mpsc;
 
 use crate::actions::{Action, kind_of, mime, picture_path, safe_name};
-use crate::hub::{Ad, GroupInfo, Hub, Member, Notice, Status};
+use crate::hub::{Ad, FilmAds, Found, GroupInfo, Hit, Hub, Member, Notice, Status};
 use crate::pulse;
 use crate::store::{self, Kind, Msg, Shelf, delivery, role};
 
@@ -215,7 +215,7 @@ async fn connect(
                     let (Update::NewMessage(message) | Update::MessageEdited(message)) = update else { continue };
                     let chat = message.peer_id().to_string();
                     if let Some(peer) = message.peer()
-                        && known(&peers, &chat).is_none()
+                        && (known(&peers, &chat).is_none() || !hub.store.has_chat(account, &chat))
                     {
                         if let Ok(Some(reference)) = peer.to_ref().await {
                             learn(&peers, chat.clone(), reference);
@@ -234,6 +234,8 @@ async fn connect(
                         hub.save(account, hub.store.batch(|c| {
                             keep_sender(c, account, &message)?;
                             store::put_message(c, account, &chat, &msg, new)?;
+                            // Se risponde qualcuno trovato cercando, la chat è vera. Ai canali invece ci si iscrive.
+                            if message.peer_id().kind() == PeerKind::User { store::settle(c, account, &chat)?; }
                             if msg.edited { store::edit(c, account, &chat, &msg.id, &msg.text) } else { Ok(()) }
                         }));
                         if fresh && !msg.from_me {
@@ -502,6 +504,7 @@ async fn load_dialogs(hub: &Hub, account: &str, client: &Client, peers: &Peers) 
                 store::put_message(c, account, &id, msg, false)?;
             }
             store::put_chat(c, account, &id, Some(&title), 0, unread)?;
+            store::settle(c, account, &id)?;
             store::put_role(c, account, &id, role, "")
         });
         hub.save(account, saved);
@@ -589,7 +592,7 @@ struct Work {
 impl Work {
     async fn execute(&self, action: Action) {
         // Le foto del profilo si chiedono da sole: se mancano restano le iniziali.
-        let quiet = matches!(action, Action::Ads { .. } | Action::AdView { .. } | Action::AdClick { .. } | Action::Picture { .. } | Action::Gallery { .. } | Action::Info { .. } | Action::Read { .. } | Action::Typing { .. } | Action::Download { auto: true, .. });
+        let quiet = matches!(action, Action::Ads { .. } | Action::FilmAds { .. } | Action::AdView { .. } | Action::AdClick { .. } | Action::Picture { .. } | Action::Gallery { .. } | Action::Info { .. } | Action::Read { .. } | Action::Typing { .. } | Action::Download { auto: true, .. });
         let silent = matches!(action, Action::Typing { .. } | Action::ShowOnline { .. } | Action::AdView { .. } | Action::AdClick { .. });
         match self.act(action).await {
             Ok(()) if silent => {}
@@ -622,6 +625,7 @@ impl Work {
                 (waiting.id, waiting.ts, waiting.status) = (number(message.id()), message.date().as_second(), delivery::SENT);
                 store.batch(|c| {
                     store::put_message(c, account, chat, &waiting, false)?;
+                    store::settle(c, account, chat)?;
                     c.execute("DELETE FROM messages WHERE account=?1 AND chat=?2 AND id=?3", [account, chat, &place])?;
                     Ok(())
                 })
@@ -738,13 +742,19 @@ impl Work {
                 client.invoke(&tl::functions::account::UpdateStatus { offline: !on }).await?;
             }
             Action::Ads { chat } => self.ads(&chat).await?,
+            Action::FilmAds { chat, id } => self.film_ads(&chat, &id).await?,
+            Action::Find { text } => self.find(text).await,
+            Action::Follow { chat } => {
+                client.join_chat(self.peer(&chat)?).await?;
+                store.batch(|c| store::settle(c, account, &chat))?;
+            }
             Action::AdView { id } => {
                 client.invoke(&tl::functions::messages::ViewSponsoredMessage { random_id: id }).await?;
             }
             Action::AdClick { id, media } => {
                 client.invoke(&tl::functions::messages::ClickSponsoredMessage { media, fullscreen: false, random_id: id }).await?;
             }
-            Action::AdReport { chat, id, option } => self.report_ad(&chat, id, option).await?,
+            Action::AdReport { id, option } => self.report_ad(id, option).await?,
             Action::Typing { chat, on } => {
                 let action = if on { tl::enums::SendMessageAction::SendMessageTypingAction } else { tl::enums::SendMessageAction::SendMessageCancelAction };
                 client.invoke(&tl::functions::messages::SetTyping { peer: (&self.peer(&chat)?).into(), top_msg_id: None, action }).await?;
@@ -918,28 +928,15 @@ impl Work {
             self.set_ad(chat, now, None);
             return Ok(());
         };
-        let media = raw.media.and_then(Media::from_raw);
-        let mut ad = Ad {
-            recommended: raw.recommended,
-            can_report: raw.can_report,
-            title: raw.title,
-            text: raw.message,
-            url: raw.url,
-            button: raw.button_text,
-            info: [raw.sponsor_info, raw.additional_info].into_iter().flatten().collect::<Vec<_>>().join("\n\n"),
-            color: match raw.color {
-                Some(tl::enums::PeerColor::Color(c)) => c.color,
-                _ => None,
-            },
-            id: raw.random_id,
-            ..Default::default()
-        };
+        let mut raw = raw;
+        let (media, portrait) = (raw.media.take().and_then(Media::from_raw), raw.photo.take());
+        let mut ad = read_ad(raw);
         // Il testo si vede subito, le immagini appena arrivano.
         self.set_ad(chat, now, Some(ad.clone()));
         let dir = self.hub.media_dir(&self.account)?.join(ADS);
         std::fs::create_dir_all(&dir)?;
         let name: String = ad.id.iter().map(|b| format!("{b:02x}")).collect();
-        if let Some(photo) = raw.photo {
+        if let Some(photo) = portrait {
             let path = dir.join(format!("{name}-foto.jpg"));
             if self.fetch(&grammers_client::media::Photo::from_raw(photo), path.clone()).await.is_ok() {
                 ad.portrait = Some(path.to_string_lossy().into_owned());
@@ -967,9 +964,83 @@ impl Work {
         });
     }
 
-    async fn report_ad(&self, chat: &str, id: Vec<u8>, option: Vec<u8>) -> Result<()> {
+    /// Gli annunci di solo testo che accompagnano un video del canale.
+    async fn film_ads(&self, chat: &str, id: &str) -> Result<()> {
+        let request = tl::functions::messages::GetSponsoredMessages { peer: (&self.peer(chat)?).into(), msg_id: Some(id.parse()?) };
+        let film = match self.client.invoke(&request).await? {
+            tl::enums::messages::SponsoredMessages::Empty => FilmAds::default(),
+            tl::enums::messages::SponsoredMessages::Messages(found) => FilmAds {
+                start: f64::from(found.start_delay.unwrap_or(0)),
+                between: f64::from(found.between_delay.unwrap_or(0)),
+                ads: found.messages.into_iter().map(|tl::enums::SponsoredMessage::Message(raw)| read_ad(raw)).collect(),
+            },
+        };
+        self.hub.update_live(&self.account, chat, |live| live.film = film);
+        Ok(())
+    }
+
+    /// Prima le proprie chat, poi i risultati a pagamento, poi tutti gli altri: è l'ordine chiesto da Telegram.
+    async fn find(&self, text: String) {
+        let search = tl::functions::contacts::Search { broadcasts: false, bots: false, q: text.clone(), limit: 30 };
+        let paid = tl::functions::contacts::GetSponsoredPeers { q: text.clone() };
+        let (found, paid) = tokio::join!(self.client.invoke(&search), self.client.invoke(&paid));
+        let mut answer = Found { query: text, done: true, ..Default::default() };
+        match found {
+            Ok(tl::enums::contacts::Found::Found(found)) => {
+                let people = self.gather(found.users, found.chats).await;
+                let pick = |list: &[tl::enums::Peer]| list.iter().filter_map(|p| people.get(&PeerId::from(p.clone()).to_string()).cloned()).collect::<Vec<_>>();
+                let (mine, others) = (pick(&found.my_results), pick(&found.results));
+                answer.hits = mine;
+                match paid {
+                    Ok(tl::enums::contacts::SponsoredPeers::Peers(paid)) => {
+                        let sponsors = self.gather(paid.users, paid.chats).await;
+                        for tl::enums::SponsoredPeer::Peer(raw) in paid.peers {
+                            let Some(hit) = sponsors.get(&PeerId::from(raw.peer).to_string()) else { continue };
+                            let info = [raw.sponsor_info, raw.additional_info].into_iter().flatten().collect::<Vec<_>>().join("\n\n");
+                            let ad = Ad { id: raw.random_id, title: hit.title.clone(), info, can_report: true, ..Default::default() };
+                            answer.hits.push(Hit { ad: Some(ad), ..hit.clone() });
+                        }
+                    }
+                    Ok(tl::enums::contacts::SponsoredPeers::Empty) => {}
+                    Err(e) => eprintln!("telegram: risultati sponsorizzati: {e}"),
+                }
+                for hit in others {
+                    if !answer.hits.iter().any(|h| h.id == hit.id) {
+                        answer.hits.push(hit);
+                    }
+                }
+            }
+            // Troppo corta, o fatta di soli segni: non c'è niente da trovare.
+            Err(e) if e.is("QUERY_TOO_SHORT") || e.is("SEARCH_QUERY_EMPTY") || e.is("Q_INVALID") => {}
+            Err(e) => answer.error = Some(human(&e.into())),
+        }
+        self.hub.answer(&self.account, answer);
+    }
+
+    /// Impara le chiavi d'accesso di chi è stato trovato, così lo si può aprire.
+    async fn gather(&self, users: Vec<tl::enums::User>, chats: Vec<tl::enums::Chat>) -> HashMap<String, Hit> {
+        let count = |chat: &tl::enums::Chat| match chat {
+            tl::enums::Chat::Channel(c) => c.participants_count,
+            tl::enums::Chat::Chat(c) => Some(c.participants_count),
+            _ => None,
+        };
+        let users = users.into_iter().map(|u| (Peer::User(User::from_raw(&self.client, u)), None));
+        let chats = chats.into_iter().map(|c| (count(&c), c)).map(|(people, c)| (Peer::from_raw(&self.client, c), people));
+        let mut out = HashMap::new();
+        for (peer, people) in users.chain(chats).collect::<Vec<_>>() {
+            let id = peer.id().to_string();
+            let Ok(Some(reference)) = peer.to_ref().await else { continue };
+            learn(&self.peers, id.clone(), reference);
+            let title = peer.name().unwrap_or_default().to_string();
+            let handle = peer.username().unwrap_or_default().to_string();
+            out.insert(id.clone(), Hit { id, title, handle, people, role: role_of(&peer), ad: None });
+        }
+        out
+    }
+
+    async fn report_ad(&self, id: Vec<u8>, option: Vec<u8>) -> Result<()> {
         use tl::enums::channels::SponsoredMessageReportResult as Outcome;
-        let request = tl::functions::messages::ReportSponsoredMessage { random_id: id, option };
+        let request = tl::functions::messages::ReportSponsoredMessage { random_id: id.clone(), option };
         match self.client.invoke(&request).await? {
             Outcome::ChooseOption(ask) => {
                 let options = ask.options.into_iter().map(|o| {
@@ -977,14 +1048,19 @@ impl Work {
                     (o.text, o.option)
                 });
                 let reasons = Some((ask.title, options.collect()));
-                self.hub.update_live(&self.account, chat, |live| live.ads.iter_mut().for_each(|ad| ad.reasons = reasons.clone()));
+                self.hub.each_ad(&self.account, |ad| {
+                    if ad.id == id {
+                        ad.reasons = reasons.clone();
+                    }
+                    true
+                });
             }
             Outcome::AdsHidden => {
-                self.set_ad(chat, jiff::Timestamp::now().as_second(), None);
+                self.hub.each_ad(&self.account, |_| false);
                 self.hub.notify(Notice::Done(t!("Telegram non ti mostrerà più annunci", "Telegram won't show you ads any more").into()));
             }
             Outcome::Reported => {
-                self.set_ad(chat, jiff::Timestamp::now().as_second(), None);
+                self.hub.each_ad(&self.account, |ad| ad.id != id);
                 self.hub.notify(Notice::Done(t!("Annuncio segnalato a Telegram", "Ad reported to Telegram").into()));
             }
         }
@@ -1081,6 +1157,27 @@ impl Work {
 }
 
 /// Gli errori che capitano scrivendo, in parole normali.
+/// Il testo di un annuncio, senza le immagini.
+fn read_ad(raw: tl::types::SponsoredMessage) -> Ad {
+    let shortest = f64::from(raw.min_display_duration.unwrap_or(0));
+    Ad {
+        recommended: raw.recommended,
+        can_report: raw.can_report,
+        title: raw.title,
+        text: raw.message,
+        url: raw.url,
+        button: raw.button_text,
+        info: [raw.sponsor_info, raw.additional_info].into_iter().flatten().collect::<Vec<_>>().join("\n\n"),
+        color: match raw.color {
+            Some(tl::enums::PeerColor::Color(c)) => c.color,
+            _ => None,
+        },
+        id: raw.random_id,
+        lasts: (shortest, f64::from(raw.max_display_duration.unwrap_or(0)).max(shortest)),
+        ..Default::default()
+    }
+}
+
 fn human(e: &anyhow::Error) -> String {
     let text = format!("{e:#}");
     let known = [

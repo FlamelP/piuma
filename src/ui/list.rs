@@ -10,7 +10,7 @@ use crate::hub::Status;
 use crate::store::{ChatRow, Network, Section};
 use crate::update::State;
 
-const ROW: f32 = 60.0;
+pub(super) const ROW: f32 = 60.0;
 const PINNED: f32 = 104.0;
 
 pub fn search_id() -> Id {
@@ -164,6 +164,7 @@ impl App {
                     if icon_button(ui, icon::X, t!("Chiudi la ricerca", "Close search")).clicked() {
                         self.searching = false;
                         self.search.clear();
+                        self.close_wide();
                         dirty = true;
                     }
                     return;
@@ -203,6 +204,7 @@ impl App {
                     _ => t!("Le chat compaiono appena arrivano dal telefono.", "Chats appear as soon as they arrive from your phone."),
                 });
             });
+            self.only_everywhere(ui);
             return;
         }
 
@@ -316,6 +318,9 @@ impl App {
             for index in first.min(last)..last {
                 let at = origin + vec2(8.0, grid_height + index as f32 * ROW);
                 show(self, ui, &rest[index], Rect::from_min_size(at, vec2(width - 16.0, ROW)), false, &mut 0);
+            }
+            if let Some(chat) = self.all_telegram(ui) {
+                open = Some(chat);
             }
         });
         if let Some(order) = arranged {

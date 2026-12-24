@@ -15,6 +15,7 @@ mod settings;
 mod text;
 pub mod theme;
 mod wall;
+mod wide;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -197,6 +198,11 @@ pub struct App {
     ad_open: bool,
     ad_ask: bool,
     ads_seen: HashSet<Vec<u8>>,
+    /// Gli annunci sul video aperto, e il canale da cui viene.
+    turn: ads::Turn,
+    film_chat: Option<(String, String)>,
+    /// Si cerca anche in tutto Telegram: il testo scritto, e da quando.
+    wide: Option<(String, Instant)>,
     /// Da quando si è detto a Telegram che si è in linea.
     present: Option<Instant>,
     /// La chat aperta ha uno sfondo: ciò che di solito sta sul foglio nudo prende un fondo suo.
@@ -287,6 +293,9 @@ impl App {
             ad_open: false,
             ad_ask: false,
             ads_seen: HashSet::new(),
+            turn: Default::default(),
+            film_chat: None,
+            wide: None,
             present: None,
             walled: false,
             answer: String::new(),
@@ -416,6 +425,28 @@ impl App {
                 self.open_chat(chat);
                 self.ad_open = channel;
             }
+            "ovunque" => {
+                let Some(account) = self.accounts.iter().find(|a| a.network == Network::Telegram).map(|a| a.id.clone()) else { return };
+                (self.searching, self.search) = (true, "libri".into());
+                self.wide = Some((self.search.clone(), Instant::now()));
+                self.reload();
+                self.hub.look_for(&account, "libri");
+                self.act(&account, Action::Find { text: "libri".into() });
+            }
+            "visita" => {
+                let Some(account) = self.accounts.iter().find(|a| a.network == Network::Telegram).map(|a| a.id.clone()) else { return };
+                let _ = self.hub.store.visit(&account, "-1001", "Libri usati", crate::store::role::TELEGRAM_CHANNEL);
+                let msg = Msg { id: "1".into(), ts: Timestamp::now().as_second() - 600, text: "Da oggi trovate anche i fumetti, scaffale in fondo a destra.".into(), ..Default::default() };
+                let _ = self.hub.store.put_message(&account, "-1001", &msg, false);
+                if let Some(chat) = self.hub.store.chat(&account, "-1001") {
+                    self.open_chat(chat);
+                }
+            }
+            "filmannuncio" => {
+                let shot = self.shot.take();
+                self.stage("visita", shot);
+                self.stage_film();
+            }
             "community" => {
                 if let Some(chat) = self.chats.iter().find(|c| !c.parent.is_empty()).cloned() {
                     self.open_chat(chat);
@@ -467,6 +498,15 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn stage_film(&mut self) {
+        let path = std::env::temp_dir().join("piuma-demo-film.mp4").to_string_lossy().into_owned();
+        if let (Some(chat), Some(msg)) = (&self.open, self.messages.first()) {
+            let _ = self.hub.store.set_file(&chat.account, &chat.id, &msg.id, &path);
+        }
+        self.reload_messages();
+        self.photo = Some(path);
     }
 
     fn start(&mut self, account: &Account) {
@@ -854,6 +894,7 @@ impl App {
     fn close_viewer(&mut self) {
         self.photo = None;
         self.film = None;
+        self.film_chat = None;
         if let Some((path, _)) = self.once.take() {
             let _ = std::fs::remove_file(path);
         }
@@ -928,6 +969,7 @@ impl App {
             if let Some(player) = self.player.as_ref().filter(|p| !p.paused()) {
                 player.toggle();
             }
+            self.film_opened(path);
             self.film = Film::open(path).inspect_err(|e| eprintln!("video: {e:#}")).ok();
         }
         let frame = self.film.as_mut().map(|f| f.frame(ui.ctx()));
@@ -1012,6 +1054,7 @@ impl App {
         if close || other {
             self.close_viewer();
         }
+        self.film_ad(ui);
     }
 
     /// Apre un indirizzo con il browser del Mac.
