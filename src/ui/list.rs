@@ -8,6 +8,7 @@ use super::{App, Panel, View, short_time};
 use crate::actions::{self, Action};
 use crate::hub::Status;
 use crate::store::{ChatRow, Network, Section};
+use crate::update::State;
 
 const ROW: f32 = 60.0;
 const PINNED: f32 = 104.0;
@@ -205,6 +206,20 @@ impl App {
             return;
         }
 
+        let state = self.hub.update.state();
+        let shown = match &state {
+            State::Ready(release) => self.update_hidden.as_ref() != Some(&release.version),
+            State::Downloading(..) | State::Installing(_) | State::Failed(_) => true,
+            _ => false,
+        };
+        if shown && self.view != View::General {
+            Frame::new().fill(Theme::of(ui).wash(false)).corner_radius(10).inner_margin(egui::Margin::same(12)).outer_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // Sul riquadro i pulsanti normali si confonderebbero con lo sfondo.
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = Theme::of(ui).wash(true);
+                self.update_step(ui, &state);
+            });
+        }
         // Senza permesso gli avvisi non arrivano, e nessun altro lo direbbe.
         if !self.demo && crate::notify::denied() && self.setting("notifications", true) {
             Frame::new().fill(Theme::of(ui).wash(false)).corner_radius(10).inner_margin(egui::Margin::same(12)).outer_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {

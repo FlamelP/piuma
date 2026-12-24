@@ -18,6 +18,8 @@ A lightweight desktop app for macOS, Windows and Linux that keeps several WhatsA
 - Group details: people, permissions, shared media, communities, who read your message (WhatsApp)
 - WhatsApp voice calls with echo cancellation and experimental video calls
 - Built-in video player for H.264 video in MP4, MOV and M4V files on Windows and Linux
+- As many pinned chats as you like, kept only in Piuma
+- Updates from inside the app, with one click
 - A wallpaper for all chats, or a different one for each
 - Voice message transcription and dictation, done on your computer with [Whisper](https://github.com/ggml-org/whisper.cpp)
 - Optional MCP server that lets an AI read your WhatsApp chats and prepare drafts. It's off by default and can't send anything
@@ -43,6 +45,8 @@ The files aren't signed with a paid developer certificate, so the system warns y
 - **Linux:** install the package with `sudo apt install ./Piuma-linux-x64.deb`, or extract the archive and run `./piuma`.
 
 If you'd rather not trust a download, compare it with `SHA256SUMS.txt` on the [release page](https://github.com/FlamelP/piuma/releases/latest) or build it yourself.
+
+From 0.4.2 on, Piuma updates itself: it asks GitHub twice a day whether a new version is out, and installs it when you press Update. It checks each file against `SHA256SUMS.txt` first. On Debian and Ubuntu the system asks for your password. You can turn the check off in Settings.
 
 ### Optional extras
 
@@ -100,6 +104,7 @@ Other sites are contacted only for these features:
 | Previews of links you receive | YouTube and Vimeo only |
 | GIF search | GIPHY, with your own key |
 | Whisper model download | Hugging Face |
+| Checking for and downloading updates | GitHub |
 
 ## Risks
 
@@ -121,6 +126,8 @@ Other sites are contacted only for these features:
 ```sh
 cargo test
 ```
+
+To release a version, change `version` in `Cargo.toml` and the notes in `pacchetti/note.md`, then run the `eseguibili` workflow on `main` with `pubblica` ticked. It leaves a draft release: installed copies see it once you publish it.
 
 Code comments and test names are in Italian. Interface text lives next to its translation in the `t!` and `tf!` macros, defined in `src/lang.rs`.
 

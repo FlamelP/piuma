@@ -1,6 +1,5 @@
-- Windows and Linux calls now cancel echo.
-- Play H.264 MP4 videos and WhatsApp GIFs directly on Windows and Linux.
-- Try experimental WhatsApp video calls on Windows and Linux.
-- Notifications show names for contacts mentioned in messages.
+- Piuma reconnects by itself after sleep, a lost connection or a change of network, and downloads the messages you missed.
+- Updates from inside the app: Piuma tells you when a new version is out and installs it with one click. You can turn the check off in Settings.
+- Pin as many chats as you like. Pins now live only in Piuma, so WhatsApp's limit of three no longer applies.
 
-See the [installation instructions](https://github.com/FlamelP/piuma#install) for help opening the downloads.
+This is the last version you need to download by hand. See the [installation instructions](https://github.com/FlamelP/piuma#install) for help opening the downloads.

@@ -1488,6 +1488,20 @@ mod tests {
     }
 
     #[test]
+    fn in_alto_ci_stanno_piu_di_tre_chat() {
+        let s = store();
+        let all: Vec<String> = (0..12).map(|n| format!("{n}@g.us")).collect();
+        for (n, id) in all.iter().enumerate() {
+            s.put_message("wa-1", id, &msg("A", n as i64, "x"), true).unwrap();
+        }
+        for id in &all[..9] {
+            s.set_pinned("wa-1", id, true).unwrap();
+        }
+        let pinned: Vec<_> = s.chats(None, "", Section::Chats, 100).unwrap().into_iter().filter(|c| c.pinned).map(|c| c.id).collect();
+        assert_eq!(pinned, all[..9]);
+    }
+
+    #[test]
     fn fissate_archiviate_e_non_lette() {
         let s = store();
         for (n, id) in ["1@g.us", "2@g.us", "3@g.us"].into_iter().enumerate() {

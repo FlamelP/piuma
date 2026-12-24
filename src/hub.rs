@@ -12,6 +12,7 @@ use crate::actions::Action;
 use crate::calls::Calls;
 use crate::notify;
 use crate::scribe::Scribe;
+use crate::update::Updater;
 use crate::store::{Kind, STATUS_CHAT, Store};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -132,6 +133,7 @@ pub struct Hub {
     outbox: Mutex<HashMap<String, mpsc::UnboundedSender<Action>>>,
     pub calls: Calls,
     pub scribe: Scribe,
+    pub update: Updater,
 }
 
 impl Hub {
@@ -148,6 +150,7 @@ impl Hub {
             outbox: Mutex::default(),
             calls: Calls::default(),
             scribe: Scribe::default(),
+            update: Updater::default(),
         })
     }
 

@@ -138,7 +138,6 @@ pub fn anticipate(store: &Store, account: &str, action: &Action) -> Result<bool>
 /// Il contrario, se poi WhatsApp rifiuta.
 fn opposite(action: &Action) -> Option<Action> {
     Some(match action {
-        Action::PinChat { chat, on } => Action::PinChat { chat: chat.clone(), on: !on },
         Action::Archive { chat, on } => Action::Archive { chat: chat.clone(), on: !on },
         Action::Mute { chat, hours } => Action::Mute { chat: chat.clone(), hours: if *hours == Some(0) { None } else { Some(0) } },
         _ => return None,
@@ -629,15 +628,8 @@ impl Worker {
                 }
                 store.set_archived(account, &chat, on)?;
             }
-            Action::PinChat { chat, on } => {
-                let to = jid(&chat)?;
-                if on {
-                    client.chat_actions().pin_chat(&to).await?;
-                } else {
-                    client.chat_actions().unpin_chat(&to).await?;
-                }
-                store.set_pinned(account, &chat, on)?;
-            }
+            // Solo in Piuma: WhatsApp ne concede tre, qui non c'è un limite.
+            Action::PinChat { chat, on } => store.set_pinned(account, &chat, on)?,
             Action::Mute { chat, hours } => {
                 let to = jid(&chat)?;
                 let until = match hours {

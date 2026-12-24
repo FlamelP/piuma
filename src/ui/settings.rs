@@ -9,6 +9,7 @@ use crate::actions::Action;
 use crate::hub::Status;
 use crate::store::{Account, Kind, Network, STATUS_CHAT};
 use crate::telegram::Command;
+use crate::update::{self, State};
 
 fn page(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -114,12 +115,80 @@ impl App {
                     }
                 }
             });
+            self.updates(ui);
             ui.add_space(14.0);
             ui.label(bold(t!("Sfondo delle chat", "Chat wallpaper"), 16.0));
             self.wall_picker(ui, super::wall::EVERYWHERE);
             ui.weak(t!("Per una sola chat si cambia dalle sue informazioni.", "To change it for a single chat, open that chat's info."));
             self.everywhere(ui);
         });
+    }
+
+    fn updates(&mut self, ui: &mut Ui) {
+        ui.add_space(14.0);
+        ui.label(bold(t!("Aggiornamenti", "Updates"), 16.0));
+        let state = self.hub.update.state();
+        if !self.update_step(ui, &state) {
+            ui.label(match &state {
+                State::Checking => t!("Controllo se c'è una versione nuova…", "Checking for a new version…").into(),
+                State::Latest => tf!("Hai la {}, l'ultima versione.", "You have {}, the latest version.", update::CURRENT),
+                _ => tf!("Hai la versione {}.", "You have version {}.", update::CURRENT),
+            });
+            if ui.add_enabled(state != State::Checking, egui::Button::new(t!("Cerca adesso", "Check now"))).clicked() {
+                update::check(&self.hub, true);
+            }
+        }
+        self.switch(ui, update::SETTING, true, t!("Cerca da sola le versioni nuove", "Check for new versions automatically"), t!("Lo chiede a GitHub due volte al giorno. Prima di installare aspetta il tuo sì.", "It asks GitHub twice a day. It waits for your yes before installing."));
+    }
+
+    /// La versione nuova, dal pulsante alla fine dell'installazione. Falso se non c'è niente da mostrare.
+    pub(super) fn update_step(&mut self, ui: &mut Ui, state: &State) -> bool {
+        let megabytes = |bytes: u64| bytes / 1_000_000;
+        match state {
+            State::Ready(release) => {
+                ui.label(tf!("È uscita Piuma {}.", "Piuma {} is out.", release.version));
+                let calling = self.hub.calls.current().is_some();
+                if calling {
+                    ui.weak(t!("Potrai installarla quando finisce la chiamata.", "You can install it when the call ends."));
+                }
+                ui.horizontal(|ui| {
+                    if release.installable() {
+                        let text = tf!("Aggiorna ({} MB)", "Update ({} MB)", megabytes(release.size));
+                        if primary(ui, &text, super::COVERS[0].1, !calling) && !self.demo {
+                            update::run(&self.hub, release.clone());
+                        }
+                    } else if ui.button(t!("Scaricala da GitHub", "Download it from GitHub")).clicked() {
+                        crate::system::open_url(update::PAGE);
+                    }
+                    if self.view != View::General && ui.button(t!("Più tardi", "Later")).clicked() {
+                        self.update_hidden = Some(release.version.clone());
+                    }
+                });
+            }
+            State::Downloading(release, got) => {
+                ui.label(tf!("Scarico Piuma {}: {} di {} MB", "Downloading Piuma {}: {} of {} MB", release.version, megabytes(*got), megabytes(release.size)));
+                ui.add(egui::ProgressBar::new(*got as f32 / release.size.max(1) as f32).desired_height(6.0));
+            }
+            State::Installing(release) => {
+                ui.label(tf!("Installo Piuma {}. Tra poco si chiude e si riapre da sola.", "Installing Piuma {}. It will close and reopen by itself shortly.", release.version));
+            }
+            State::Failed(text) => {
+                ui.label(RichText::new(tf!("Aggiornamento non riuscito: {text}", "Update failed: {text}")).color(Theme::of(ui).danger));
+                ui.horizontal(|ui| {
+                    if ui.button(t!("Riprova", "Try again")).clicked() {
+                        update::check(&self.hub, true);
+                    }
+                    if ui.button(t!("Scaricala da GitHub", "Download it from GitHub")).clicked() {
+                        crate::system::open_url(update::PAGE);
+                    }
+                    if self.view != View::General && ui.button(t!("Chiudi", "Close")).clicked() {
+                        self.hub.update.set(State::Quiet);
+                    }
+                });
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn sign_in(&mut self, ui: &mut Ui, account: &Account, status: Option<Status>) {

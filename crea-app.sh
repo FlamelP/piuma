@@ -1,8 +1,11 @@
 #!/bin/sh
-# Compila Piuma e la installa nelle Applicazioni. Con --solo-app la lascia in target/nuova, per distribuirla.
+# Compila Piuma e la installa nelle Applicazioni. Con --solo-app la lascia in target/nuova, per distribuirla;
+# con --solo-app --pronto usa il programma già compilato in target/release.
 set -e
 cd "$(dirname "$0")"
-if [ "$1" = "--solo-app" ]; then
+if [ "$2" = "--pronto" ]; then
+  test -x target/release/piuma
+elif [ "$1" = "--solo-app" ]; then
   # Una sola app per i Mac Apple silicon e Intel.
   cargo build --release --target aarch64-apple-darwin
   cargo build --release --target x86_64-apple-darwin
@@ -27,7 +30,7 @@ cat > $NUOVA/Contents/Info.plist <<'P'
 <key>CFBundleExecutable</key><string>piuma</string>
 <key>CFBundleIconFile</key><string>piuma</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.4.1</string>
+<key>CFBundleShortVersionString</key><string>VERSIONE</string>
 <key>CFBundleVersion</key><string>VERSIONE</string>
 <key>NSMicrophoneUsageDescription</key><string>Serve per i messaggi vocali, il dettato e le chiamate.</string>
 <key>NSCameraUsageDescription</key><string>Serve per le videochiamate.</string>
@@ -44,6 +47,7 @@ cat > $NUOVA/Contents/Resources/en.lproj/InfoPlist.strings <<'P'
 "NSCameraUsageDescription" = "Needed for video calls.";
 P
 # Un numero nuovo a ogni creazione: il Mac tiene in memoria l'icona per versione, e una copia vuota resterebbe lì.
+plutil -replace CFBundleShortVersionString -string "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" $NUOVA/Contents/Info.plist
 plutil -replace CFBundleVersion -string "$(date +%Y%m%d.%H%M%S)" $NUOVA/Contents/Info.plist
 codesign --force --sign - $NUOVA
 if [ "$1" = "--solo-app" ]; then exit 0; fi

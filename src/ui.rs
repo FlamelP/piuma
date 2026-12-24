@@ -35,6 +35,7 @@ use crate::demo;
 use crate::hub::{Hub, Notice, Status};
 use crate::store::{Account, ChatRow, Kind, Msg, Network, Reader, Section, Shelf};
 use crate::telegram::{self, Command};
+use crate::update;
 use crate::film::Film;
 use crate::preview::Previews;
 use crate::video::Clip;
@@ -135,6 +136,8 @@ pub struct App {
     panel: Option<Panel>,
     form: Form,
     toast: Option<Toast>,
+    /// Versione nuova rimandata: non si ripropone fino al prossimo avvio.
+    update_hidden: Option<String>,
     emoji_search: String,
     /// Il video aperto a tutta finestra.
     film: Option<Film>,
@@ -242,6 +245,7 @@ impl App {
             panel: None,
             form: Form::default(),
             toast: None,
+            update_hidden: None,
             transcripts: HashMap::new(),
             live: HashMap::new(),
             emoji_search: String::new(),
@@ -439,6 +443,11 @@ impl App {
             "stati" => self.view = View::Statuses(wa),
             "account" => self.view = View::Account(wa),
             "impostazioni" => self.view = View::General,
+            "aggiornamento" => self.hub.update.set(update::State::Ready(update::Release::sample())),
+            "aggiornamento-corso" => {
+                self.view = View::General;
+                self.hub.update.set(update::State::Downloading(update::Release::sample(), 31_000_000));
+            }
             "tinta" => self.set_wall(wall::EVERYWHERE, Some(wall::Wall::Tint(5))),
             "sfondo" => {
                 if let Some(file) = std::env::args().skip_while(|a| a != "--foto").nth(1) {
@@ -523,6 +532,10 @@ impl App {
         }
         if actions::anticipate(&self.hub.store, account, &action).unwrap_or(false) {
             self.reload();
+        }
+        // Le chat in alto sono una scelta di Piuma: vale anche senza rete.
+        if matches!(action, Action::PinChat { .. }) {
+            return;
         }
         let Some(link) = self.links.get(account) else { return };
         let sent = match (&link.actions, &link.commands) {
@@ -1059,13 +1072,17 @@ impl App {
 }
 
 impl App {
+    fn updated(&self) -> bool {
+        matches!(self.hub.update.state(), update::State::Done(_))
+    }
+
     fn draw(&mut self, ui: &mut Ui) {
         let focused = ui.input(|i| i.focused);
         #[cfg(not(target_os = "macos"))]
         crate::notify::set_active(focused);
         // Sul Mac il pulsante rosso nasconde la finestra: i messaggi continuano ad arrivare. Per uscire c'è Cmd Q.
         #[cfg(target_os = "macos")]
-        if !self.demo && ui.input(|i| i.viewport().close_requested()) {
+        if !self.demo && !self.updated() && ui.input(|i| i.viewport().close_requested()) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.save_draft();
             if self.hub.calls.current().is_some() {
@@ -1074,6 +1091,10 @@ impl App {
             } else {
                 crate::notify::hide();
             }
+        }
+        // La versione nuova è al suo posto: si chiude questa, e riparte quella.
+        if self.updated() && !self.demo {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.pictures.collect(ui.ctx());
         if let Some((account, chat, file)) = self.giphy.collect() {
@@ -1173,6 +1194,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_draft();
         self.close_viewer();
+        crate::update::relaunch(&self.hub);
     }
 }
 

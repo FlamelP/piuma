@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -24,6 +24,7 @@ use tokio::sync::mpsc;
 
 use crate::actions::{Action, kind_of, mime, picture_path, safe_name};
 use crate::hub::{Ad, GroupInfo, Hub, Member, Notice, Status};
+use crate::pulse;
 use crate::store::{self, Kind, Msg, Shelf, delivery, role};
 
 pub enum Command {
@@ -54,31 +55,89 @@ const HISTORY: usize = 60;
 const MEMBERS: usize = 200;
 const GALLERY: usize = 90;
 
-pub async fn run(hub: Arc<Hub>, account: String, commands: mpsc::UnboundedReceiver<Command>) {
-    hub.set_status(&account, Status::Connecting);
-    if let Err(e) = connect(&hub, &account, commands).await {
-        hub.set_status(&account, Status::Error(format!("{e:#}")));
+/// Quanto si aspetta una risposta prima di dare per morto il collegamento.
+const ANSWER: Duration = Duration::from_secs(15);
+/// Per quanto vale l'elenco delle chat già scaricato: se cade la linea, i messaggi persi arrivano comunque da soli.
+const FRESH: Duration = Duration::from_secs(3600);
+
+/// Quello che resta tra un collegamento e il successivo.
+#[derive(Default)]
+struct Line {
+    session: Option<Arc<PersistentSession>>,
+    peers: Peers,
+    /// Ultimo messaggio di ogni chat già compreso nel conto dei non letti dato da Telegram.
+    counted: HashMap<String, i32>,
+    loaded: Option<SystemTime>,
+    open: Option<String>,
+    /// Il collegamento è riuscito: la prossima attesa riparte da capo.
+    reached: bool,
+}
+
+pub async fn run(hub: Arc<Hub>, account: String, mut commands: mpsc::UnboundedReceiver<Command>) {
+    let mut line = Line::default();
+    let mut pulse = pulse::listen();
+    let mut pause = Duration::from_secs(1);
+    loop {
+        hub.set_status(&account, Status::Connecting);
+        let Err(e) = connect(&hub, &account, &mut commands, &mut line, &mut pulse).await else { return };
+        if !passing(&e) {
+            return hub.set_status(&account, Status::Error(format!("{e:#}")));
+        }
+        eprintln!("telegram: collegamento perso, riprovo: {e:#}");
+        hub.set_status(&account, Status::Connecting);
+        if std::mem::take(&mut line.reached) {
+            pause = Duration::from_secs(1);
+        }
+        // Appena torna la rete si riparte, senza finire l'attesa.
+        tokio::select! {
+            _ = tokio::time::sleep(pause) => pause = (pause * 2).min(Duration::from_secs(30)),
+            _ = pulse.changed() => pause = Duration::from_secs(1),
+        }
     }
 }
 
-async fn connect(hub: &Arc<Hub>, account: &str, mut commands: mpsc::UnboundedReceiver<Command>) -> Result<()> {
+/// Un guasto di rete o dei server passa da solo; un accesso revocato no.
+fn passing(e: &anyhow::Error) -> bool {
+    match e.downcast_ref::<InvocationError>() {
+        Some(InvocationError::Rpc(rpc)) => rpc.code == 420 || rpc.code >= 500 || rpc.code < 0,
+        Some(InvocationError::Io(_) | InvocationError::Transport(_) | InvocationError::Dropped(_)) => true,
+        _ => false,
+    }
+}
+
+/// Su una linea morta una richiesta può restare in sospeso per minuti.
+async fn within<T>(limit: Duration, request: impl Future<Output = Result<T, InvocationError>>) -> Result<T, InvocationError> {
+    let late = |_| Err(InvocationError::Io(std::io::Error::from(std::io::ErrorKind::TimedOut)));
+    tokio::time::timeout(limit, request).await.unwrap_or_else(late)
+}
+
+async fn connect(
+    hub: &Arc<Hub>,
+    account: &str,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    line: &mut Line,
+    pulse: &mut tokio::sync::watch::Receiver<u64>,
+) -> Result<()> {
     let api_id: i32 = hub.store.setting("tg_api_id").context(t!("manca api_id", "api_id is missing"))?.parse()?;
     let api_hash = hub.store.setting("tg_api_hash").context(t!("manca api_hash", "api_hash is missing"))?;
     let path = hub.dir.join(format!("{account}.session.json"));
-    let session = Arc::new(load_session(&path)?);
+    let session = match &line.session {
+        Some(session) => session.clone(),
+        None => line.session.insert(Arc::new(load_session(&path)?)).clone(),
+    };
 
     let SenderPool { runner, mut updates, handle } = SenderPool::new(Arc::clone(&session), api_id);
     let client = Client::new(handle.clone());
     tokio::spawn(runner.run());
 
-    let authorized = match client.is_authorized().await {
+    let authorized = match within(ANSWER * 2, client.is_authorized()).await {
         // La chiave sbagliata si scopre già al primo contatto.
         Err(e) if e.is("*API_ID_INVALID") => bail!(bad_key()),
         other => other?,
     };
     if !authorized {
         let password = loop {
-            match scan(hub, account, &client, (api_id, &api_hash), &mut updates, &mut commands).await? {
+            match scan(hub, account, &client, (api_id, &api_hash), &mut updates, commands).await? {
                 Scan::Done(auth) => {
                     welcome(&client, session.as_ref(), *auth).await?;
                     break None;
@@ -103,20 +162,34 @@ async fn connect(hub: &Arc<Hub>, account: &str, mut commands: mpsc::UnboundedRec
                         _ => {}
                     }
                 }
-                Scan::Phone => break by_phone(hub, account, &client, &api_hash, &mut commands).await?,
+                Scan::Phone => break by_phone(hub, account, &client, &api_hash, commands).await?,
                 Scan::Shown(..) => {}
             }
         };
         if let Some(password) = password {
-            unlock(hub, account, &client, password, &mut commands).await?;
+            unlock(hub, account, &client, password, commands).await?;
         }
     }
     save_session(&path, session.as_ref()).await?;
 
-    hub.set_status(account, Status::Syncing(t!("Scarico le chat…", "Downloading chats…").into()));
-    let peers = load_dialogs(hub, account, &client).await?;
-    save_session(&path, session.as_ref()).await?;
+    if line.loaded.is_none_or(|at| at.elapsed().map_or(true, |age| age > FRESH)) {
+        if line.loaded.is_none() {
+            hub.set_status(account, Status::Syncing(t!("Scarico le chat…", "Downloading chats…").into()));
+        }
+        line.counted = load_dialogs(hub, account, &client, &line.peers).await?;
+        line.loaded = Some(SystemTime::now());
+        save_session(&path, session.as_ref()).await?;
+    }
+    let peers = line.peers.clone();
+    line.reached = true;
+    pulse.mark_unchanged();
     hub.set_status(account, Status::Online);
+    // La chat che si sta guardando si completa subito.
+    if let Some(chat) = line.open.clone()
+        && let Some(peer) = known(&peers, &chat)
+    {
+        refresh(hub, account, &client, &peers, &chat, peer).await?;
+    }
 
     let mut updates = client
         .stream_updates(updates, UpdatesConfiguration { catch_up: true })
@@ -134,9 +207,9 @@ async fn connect(hub: &Arc<Hub>, account: &str, mut commands: mpsc::UnboundedRec
         let _ = std::fs::remove_dir_all(dir.join(ADS));
     }
     let mut autosave = tokio::time::interval(Duration::from_secs(60));
-    loop {
+    let lost = loop {
         tokio::select! {
-            update = updates.next() => match update? {
+            update = updates.next() => match match update { Ok(update) => update, Err(e) => break e } {
                 update @ (Update::NewMessage(_) | Update::MessageEdited(_)) => {
                     let fresh = matches!(update, Update::NewMessage(_));
                     let (Update::NewMessage(message) | Update::MessageEdited(message)) = update else { continue };
@@ -157,9 +230,10 @@ async fn connect(hub: &Arc<Hub>, account: &str, mut commands: mpsc::UnboundedRec
                     if let Some(mut msg) = convert(&message) {
                         quoted(hub, account, &chat, &message, &mut msg);
                         learn_sender(&peers, &message).await;
+                        let new = line.counted.get(&chat).is_none_or(|last| message.id() > *last);
                         hub.save(account, hub.store.batch(|c| {
                             keep_sender(c, account, &message)?;
-                            store::put_message(c, account, &chat, &msg, true)?;
+                            store::put_message(c, account, &chat, &msg, new)?;
                             if msg.edited { store::edit(c, account, &chat, &msg.id, &msg.text) } else { Ok(()) }
                         }));
                         if fresh && !msg.from_me {
@@ -177,15 +251,13 @@ async fn connect(hub: &Arc<Hub>, account: &str, mut commands: mpsc::UnboundedRec
             },
             command = commands.recv() => match command {
                 Some(Command::OpenChat(chat)) => if let Some(peer) = known(&peers, &chat) {
+                    line.open = Some(chat.clone());
                     if hub.store.chat(account, &chat).is_some_and(|c| c.is_channel() || c.role == role::TELEGRAM_BOT) {
                         let work = Work { hub: hub.clone(), account: account.into(), client: client.clone(), peers: peers.clone() };
                         let chat = chat.clone();
                         tokio::spawn(async move { work.execute(Action::Ads { chat }).await });
                     }
-                    // Un errore su una chat non deve chiudere il collegamento.
-                    if let Err(e) = load_history(hub, account, &client, &peers, &chat, peer).await {
-                        eprintln!("telegram: cronologia non disponibile: {e:#}");
-                    }
+                    if let Err(e) = refresh(hub, account, &client, &peers, &chat, peer).await { break e }
                 },
                 Some(Command::Input(_) | Command::UsePhone) => {}
                 Some(Command::Act(action @ Action::Text { .. })) => drop(texts.send(action)),
@@ -199,9 +271,34 @@ async fn connect(hub: &Arc<Hub>, account: &str, mut commands: mpsc::UnboundedRec
             _ = autosave.tick() => {
                 updates.sync_update_state().await.map_err(|e| anyhow!("{e}"))?;
                 save_session(&path, session.as_ref()).await?;
+                // Una linea caduta senza preavviso si scopre solo chiedendo qualcosa.
+                if let Err(e) = alive(&client).await { break e }
+            }
+            beat = pulse.changed() => {
+                beat?;
+                if let Err(e) = alive(&client).await { break e }
             }
         }
-    }
+    };
+    // Si riparte dall'ultimo messaggio visto: il resto lo rimanda Telegram.
+    updates.sync_update_state().await.map_err(|e| anyhow!("{e}"))?;
+    save_session(&path, session.as_ref()).await?;
+    Err(lost.into())
+}
+
+/// Un errore su una chat non chiude il collegamento; il silenzio sì.
+async fn refresh(hub: &Hub, account: &str, client: &Client, peers: &Peers, chat: &str, peer: PeerRef) -> Result<(), InvocationError> {
+    within(ANSWER * 2, async {
+        if let Err(e) = load_history(hub, account, client, peers, chat, peer).await {
+            eprintln!("telegram: cronologia non disponibile: {e:#}");
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn alive(client: &Client) -> Result<(), InvocationError> {
+    within(ANSWER, client.invoke(&tl::functions::updates::GetState {})).await.map(drop)
 }
 
 /// Gli id crescono: a larghezza fissa restano ordinati anche come testo.
@@ -373,12 +470,12 @@ async fn unlock(
     }
 }
 
-async fn load_dialogs(hub: &Hub, account: &str, client: &Client) -> Result<Peers> {
-    let peers = Peers::default();
+async fn load_dialogs(hub: &Hub, account: &str, client: &Client, peers: &Peers) -> Result<HashMap<String, i32>> {
+    let mut counted = HashMap::new();
     let mut dialogs = client.iter_dialogs().limit(DIALOGS);
-    while let Some(dialog) = dialogs.next().await? {
+    while let Some(dialog) = within(ANSWER * 6, dialogs.next()).await? {
         let id = dialog.peer_id().to_string();
-        learn(&peers, id.clone(), dialog.peer_ref());
+        learn(peers, id.clone(), dialog.peer_ref());
         let mut unread = None;
         let mut read = 0;
         let (mut pinned, mut archived, mut muted) = (false, false, 0);
@@ -393,6 +490,10 @@ async fn load_dialogs(hub: &Hub, account: &str, client: &Client) -> Result<Peers
         let role = role_of(dialog.peer());
         let title = dialog.peer().name().unwrap_or_default().to_string();
         let last = dialog.last_message.as_ref().and_then(convert);
+        if let Some(message) = &dialog.last_message {
+            counted.insert(id.clone(), message.id());
+        }
+        let new = hub.store.chat(account, &id).is_none();
         let saved = hub.store.batch(|c| {
             if let Some(message) = &dialog.last_message {
                 keep_sender(c, account, message)?;
@@ -405,11 +506,14 @@ async fn load_dialogs(hub: &Hub, account: &str, client: &Client) -> Result<Peers
         });
         hub.save(account, saved);
         hub.save(account, hub.store.read_up_to(account, &id, &number(read)));
-        hub.save(account, hub.store.set_pinned(account, &id, pinned));
+        // Le chat in alto le decide Piuma: da Telegram si prende solo il punto di partenza.
+        if new && pinned {
+            hub.save(account, hub.store.set_pinned(account, &id, true));
+        }
         hub.save(account, hub.store.set_archived(account, &id, archived));
         hub.save(account, hub.store.set_muted(account, &id, muted));
     }
-    Ok(peers)
+    Ok(counted)
 }
 
 async fn load_history(hub: &Hub, account: &str, client: &Client, peers: &Peers, chat: &str, peer: PeerRef) -> Result<()> {
@@ -724,11 +828,7 @@ impl Work {
                 client.invoke(&tl::functions::account::UpdateNotifySettings { peer, settings: settings.into() }).await?;
                 store.set_muted(account, &chat, muted_until(until))?;
             }
-            Action::PinChat { chat, on } => {
-                let peer = tl::enums::InputDialogPeer::Peer(tl::types::InputDialogPeer { peer: (&self.peer(&chat)?).into() });
-                client.invoke(&tl::functions::messages::ToggleDialogPin { pinned: on, peer }).await?;
-                store.set_pinned(account, &chat, on)?;
-            }
+            Action::PinChat { chat, on } => store.set_pinned(account, &chat, on)?,
             Action::Archive { chat, on } => {
                 let folder = tl::types::InputFolderPeer { peer: (&self.peer(&chat)?).into(), folder_id: i32::from(on) };
                 client.invoke(&tl::functions::folders::EditPeerFolders { folder_peers: vec![folder.into()] }).await?;
@@ -1225,6 +1325,23 @@ mod tests {
         assert!(!scanned(&UpdatesLike::Updates(tl::enums::Updates::TooLong)));
         let moved = tl::types::auth::LoginTokenMigrateTo { dc_id: 4, token: vec![7] };
         assert!(matches!(entered(Ok(tl::enums::auth::LoginToken::MigrateTo(moved))), Ok(Scan::Elsewhere((4, token))) if token == [7]));
+    }
+
+    #[test]
+    fn un_guasto_di_rete_passa_un_accesso_revocato_no() {
+        let rpc = |code| InvocationError::Rpc(grammers_mtsender::RpcError { code, name: "PROVA".into(), value: None, caused_by: None });
+        for e in [InvocationError::Dropped("x"), InvocationError::Io(std::io::ErrorKind::NetworkUnreachable.into()), rpc(500), rpc(-503), rpc(420)] {
+            assert!(passing(&e.into()));
+        }
+        assert!(!passing(&rpc(401).into()));
+        assert!(!passing(&anyhow!("archivio pieno")));
+    }
+
+    #[tokio::test]
+    async fn una_linea_muta_si_abbandona() {
+        let silent = std::future::pending::<Result<(), InvocationError>>();
+        let e = within(Duration::from_millis(20), silent).await.unwrap_err();
+        assert!(passing(&e.into()));
     }
 
     /// Parla davvero con Telegram, con una chiave finta: si lancia a mano.

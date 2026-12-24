@@ -18,6 +18,8 @@ Un'app leggera per macOS, Windows e Linux che tiene più account WhatsApp e Tele
 - Dettagli dei gruppi: persone, permessi, media, community, chi ha letto (WhatsApp)
 - Chiamate WhatsApp con cancellazione dell’eco e videochiamate sperimentali
 - Lettore interno per video H.264 in file MP4, MOV e M4V su Windows e Linux
+- Quante chat vuoi fissate in alto, solo in Piuma
+- Aggiornamenti dall'app, con un clic
 - Uno sfondo per tutte le chat, o uno diverso per ognuna
 - Trascrizione dei vocali e dettatura, fatte sul tuo computer con [Whisper](https://github.com/ggml-org/whisper.cpp)
 - Server MCP facoltativo: un'AI può leggere le chat WhatsApp e preparare bozze. È spento finché non lo accendi e non può inviare nulla
@@ -43,6 +45,8 @@ I file non sono firmati con un certificato da sviluppatore a pagamento, quindi l
 - **Linux:** installa il pacchetto con `sudo apt install ./Piuma-linux-x64.deb`, oppure estrai l'archivio e avvia `./piuma`.
 
 Se non ti fidi di un file scaricato, confrontalo con `SHA256SUMS.txt` nella [pagina della versione](https://github.com/FlamelP/piuma/releases/latest) o compila Piuma da te.
+
+Dalla 0.4.2 Piuma si aggiorna da sola: due volte al giorno chiede a GitHub se c'è una versione nuova, e la installa quando premi Aggiorna. Prima controlla ogni file con `SHA256SUMS.txt`. Su Debian e Ubuntu il sistema chiede la tua password. Il controllo si spegne dalle impostazioni.
 
 ### Aggiunte facoltative
 
@@ -100,6 +104,7 @@ Altri siti vengono contattati solo per queste funzioni:
 | Anteprima dei link che ricevi | solo YouTube e Vimeo |
 | Ricerca di GIF | GIPHY, con la tua chiave |
 | Modello di Whisper | Hugging Face |
+| Ricerca e scaricamento degli aggiornamenti | GitHub |
 
 ## Rischi
 
@@ -121,6 +126,8 @@ Altri siti vengono contattati solo per queste funzioni:
 ```sh
 cargo test
 ```
+
+Per pubblicare una versione cambia `version` in `Cargo.toml` e le note in `pacchetti/note.md`, poi avvia il workflow `eseguibili` su `main` con `pubblica` selezionato. Prepara una bozza: le copie installate la vedono solo quando la pubblichi.
 
 Commenti e nomi dei test sono in italiano. Ogni testo dell'interfaccia sta accanto alla sua traduzione nelle macro `t!` e `tf!`, definite in `src/lang.rs`.
 

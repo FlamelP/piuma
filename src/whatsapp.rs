@@ -15,6 +15,7 @@ use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 
 use crate::actions::{self, Action};
 use crate::hub::{Hub, Status};
+use crate::pulse;
 use crate::store::{self, Kind, ME, Msg, PollOption, STATUS_CHAT, delivery, once};
 
 pub async fn run(hub: Arc<Hub>, account: String, actions: mpsc::UnboundedReceiver<Action>) {
@@ -39,12 +40,39 @@ async fn connect(hub: Arc<Hub>, account: String, actions: mpsc::UnboundedReceive
         .build()
         .await?;
     let worker = tokio::spawn(actions::run(hub.clone(), account.clone(), bot.client(), actions));
+    let revival = tokio::spawn(revive(hub.clone(), account.clone(), bot.client()));
     let reason = bot.run().await;
     worker.abort();
+    revival.abort();
     if !matches!(hub.status(&account), Some(Status::Error(_) | Status::LoggedOut)) {
         hub.set_status(&account, Status::Error(tf!("Collegamento chiuso: {reason:?}", "Connection closed: {reason:?}")));
     }
     Ok(())
+}
+
+/// La libreria si ricollega da sola, ma aspetta sempre di più, fino a un quarto d'ora, e mentre il computer dorme
+/// quell'attesa non scorre. Qui la si interrompe quando la rete c'è.
+async fn revive(hub: Arc<Hub>, account: String, client: Arc<Client>) {
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(45);
+    let mut pulse = pulse::listen();
+    let mut down = false;
+    loop {
+        tokio::select! {
+            beat = pulse.changed() => if beat.is_err() { return },
+            _ = tokio::time::sleep(PATIENCE) => {
+                // Un giro intero scollegati: un tentativo appena partito non va interrotto.
+                let before = std::mem::replace(&mut down, matches!(hub.status(&account), Some(Status::Connecting)));
+                if !(before && down && pulse::online()) {
+                    continue;
+                }
+            }
+        }
+        down = false;
+        // Mentre si inquadra il codice QR non c'è niente da ricollegare.
+        if matches!(hub.status(&account), Some(Status::Online | Status::Connecting | Status::Syncing(_))) {
+            client.reconnect_immediately().await;
+        }
+    }
 }
 
 async fn handle(hub: &Arc<Hub>, account: &str, event: &Event, client: Arc<Client>) {
@@ -204,10 +232,6 @@ async fn handle(hub: &Arc<Hub>, account: &str, event: &Event, client: Arc<Client
             let on = u.action.archived.unwrap_or(false);
             hub.save(account, hub.store.set_archived(account, &known(hub, account, &u.jid), on));
         }
-        Event::PinUpdate(u) => {
-            let on = u.action.pinned.unwrap_or(false);
-            hub.save(account, hub.store.set_pinned(account, &known(hub, account, &u.jid), on));
-        }
         Event::MuteUpdate(u) => {
             let until = if u.action.muted.unwrap_or(false) { mute_end(u.action.mute_end_timestamp.filter(|t| *t != 0).unwrap_or(-1)) } else { 0 };
             hub.save(account, hub.store.set_muted(account, &known(hub, account, &u.jid), until));
@@ -269,6 +293,8 @@ fn import_history(hub: &Hub, account: &str, history: &whatsapp_rust::types::even
             let chat = store::canonical(c, account, &chat);
             let title = conv.name.as_deref().or(conv.display_name.as_deref());
             let ts = conv.conversation_timestamp.unwrap_or(0) as i64;
+            // Le chat in alto le decide Piuma: dal telefono si prende solo il punto di partenza.
+            let new = !c.prepare_cached("SELECT 1 FROM chats WHERE account=?1 AND id=?2")?.exists((account, &chat))?;
             store::put_chat(c, account, &chat, title, ts, conv.unread_count.map(i64::from))?;
             c.execute(
                 // La cronologia può essere più vecchia di quanto già si sa: aggiunge, ma non azzera.
@@ -278,7 +304,7 @@ fn import_history(hub: &Hub, account: &str, history: &whatsapp_rust::types::even
                     account,
                     &chat,
                     conv.archived.unwrap_or(false),
-                    conv.pinned.unwrap_or(0) > 0,
+                    new && conv.pinned.unwrap_or(0) > 0,
                     mute_end(conv.mute_end_time.unwrap_or(0) as i64),
                     conv.ephemeral_expiration.unwrap_or(0),
                 ),

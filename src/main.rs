@@ -39,11 +39,13 @@ mod mcp;
 #[cfg_attr(not(target_os = "macos"), path = "altrove/notify.rs")]
 mod notify;
 mod preview;
+mod pulse;
 mod scribe;
 mod store;
 mod system;
 mod telegram;
 mod ui;
+mod update;
 #[cfg_attr(not(target_os = "macos"), path = "altrove/video.rs")]
 mod video;
 mod whatsapp;
@@ -110,6 +112,7 @@ fn main() -> Result<()> {
             let mut app = ui::App::new(&cc.egui_ctx, hub.clone(), handle, demo);
             if !demo {
                 notify::start(&hub);
+                update::start(&hub);
             }
             if demo {
                 demo::animate(&hub);

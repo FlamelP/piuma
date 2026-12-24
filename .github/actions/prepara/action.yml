@@ -1,0 +1,38 @@
+name: prepara
+description: Rust, librerie di sistema e librerie già compilate la volta prima.
+inputs:
+  nome:
+    description: Una cache per ogni lavoro, così non si sovrascrivono
+    required: true
+  bersaglio:
+    description: Architettura, se diversa da quella del computer
+    default: ""
+outputs:
+  chiave:
+    description: Chiave con cui salvare la cache
+    value: ${{ steps.chiave.outputs.chiave }}
+  trovata:
+    description: Vero se le librerie erano già compilate tutte
+    value: ${{ steps.cache.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        rustup toolchain install stable --profile minimal --no-self-update
+        rustup default stable
+        if [ -n "${{ inputs.bersaglio }}" ]; then rustup target add "${{ inputs.bersaglio }}"; fi
+    - id: chiave
+      shell: bash
+      # La versione di Piuma cambia a ogni pubblicazione, le librerie no: non deve contare.
+      run: |
+        librerie=$(tr -d '\r' < Cargo.lock | sed '/^name = "piuma"$/{n;d;}' | git hash-object --stdin)
+        echo "chiave=${{ inputs.nome }}-$(rustc -V | cut -d' ' -f2)-$librerie" >> "$GITHUB_OUTPUT"
+    - id: cache
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          target
+        key: ${{ steps.chiave.outputs.chiave }}
+        restore-keys: ${{ inputs.nome }}-
