@@ -20,6 +20,8 @@ const FILES: &str = "https://github.com/FlamelP/piuma/releases/download/";
 pub const PAGE: &str = "https://github.com/FlamelP/piuma/releases/latest";
 const SUMS: &str = "SHA256SUMS.txt";
 const EVERY: Duration = Duration::from_secs(12 * 3600);
+/// Se GitHub non ha risposto si riprova prima.
+const AGAIN: Duration = Duration::from_secs(15 * 60);
 const HEAVIEST: u64 = 400 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -310,25 +312,31 @@ fn here() -> Place {
 
 /// Cerca subito. `asked`: lo ha chiesto la persona, quindi vuole sapere anche se va storto.
 pub fn check(hub: &Arc<Hub>, asked: bool) {
+    let hub = hub.clone();
+    std::thread::spawn(move || look(&hub, asked));
+}
+
+/// Falso se non si è potuto sapere.
+fn look(hub: &Hub, asked: bool) -> bool {
     if hub.update.busy() {
-        return;
+        return true;
     }
     let before = hub.update.state();
     hub.update.set(State::Checking);
     hub.changed();
-    let hub = hub.clone();
-    std::thread::spawn(move || {
-        hub.update.set(match latest(CURRENT, &here()) {
-            Ok(Some(release)) => State::Ready(release),
-            Ok(None) => State::Latest,
-            Err(e) if asked => State::Failed(format!("{e:#}")),
-            Err(e) => {
-                eprintln!("aggiornamento: {e:#}");
-                before
-            }
-        });
-        hub.changed();
+    let answer = latest(CURRENT, &here());
+    let known = answer.is_ok();
+    hub.update.set(match answer {
+        Ok(Some(release)) => State::Ready(release),
+        Ok(None) => State::Latest,
+        Err(e) if asked => State::Failed(format!("{e:#}")),
+        Err(e) => {
+            eprintln!("aggiornamento: {e:#}");
+            before
+        }
     });
+    hub.changed();
+    known
 }
 
 /// All'avvio toglie gli avanzi dell'ultimo aggiornamento, poi cerca ogni mezza giornata.
@@ -339,14 +347,14 @@ pub fn start(hub: &Arc<Hub>) {
     }
     let hub = hub.clone();
     std::thread::spawn(move || {
-        let mut last: Option<SystemTime> = None;
+        let mut last: Option<(SystemTime, Duration)> = None;
         // L'attesa non scorre mentre il computer dorme: si guarda spesso l'orologio.
         loop {
             std::thread::sleep(Duration::from_secs(20));
-            let due = last.is_none_or(|at| at.elapsed().map_or(true, |gone| gone > EVERY));
+            let due = last.is_none_or(|(at, wait)| at.elapsed().map_or(true, |gone| gone > wait));
             if due && crate::pulse::online() && hub.store.setting(SETTING).as_deref() != Some("0") {
-                last = Some(SystemTime::now());
-                check(&hub, false);
+                let wait = if look(&hub, false) { EVERY } else { AGAIN };
+                last = Some((SystemTime::now(), wait));
             }
         }
     });
