@@ -17,6 +17,7 @@ A lightweight desktop app for macOS, Windows and Linux that keeps several WhatsA
 - Reconnects by itself after sleep or a lost connection, and fetches the messages you missed
 - Reactions, with who sent each one and an alert when someone reacts to your message
 - Replies, edits, mentions, polls, stickers, GIFs, voice messages, photos and videos
+- Search across all of Telegram, and link previews for every site
 - Group details: people, permissions, shared media, communities, who read your message (WhatsApp)
 - WhatsApp voice calls with echo cancellation and experimental video calls
 - Built-in video player for H.264 video in MP4, MOV and M4V files on Windows and Linux
@@ -27,7 +28,7 @@ A lightweight desktop app for macOS, Windows and Linux that keeps several WhatsA
 - Optional MCP server that lets an AI read your WhatsApp chats and prepare drafts. It's off by default and can't send anything
 - Interface in English and Italian, light and dark
 
-With real accounts linked it uses roughly 110 to 270 MB of memory on macOS, measured on one Apple silicon Mac. It hasn't been measured on Windows or Linux.
+With real accounts linked it uses roughly 110 to 310 MB of memory on macOS, measured on one Apple silicon Mac. It hasn't been measured on Windows or Linux.
 
 ## Install
 
@@ -48,7 +49,7 @@ The files aren't signed with a paid developer certificate, so the system warns y
 
 If you'd rather not trust a download, compare it with `SHA256SUMS.txt` on the [release page](https://github.com/FlamelP/piuma/releases/latest) or build it yourself.
 
-From 0.4.3 on, Piuma updates itself: it asks GitHub twice a day whether a new version is out, and installs it when you press Update. It checks each file against `SHA256SUMS.txt` first. On Debian and Ubuntu the system asks for your password. You can turn the check off in Settings.
+From 0.4.2 on, Piuma updates itself: it asks GitHub twice a day whether a new version is out, and installs it when you press Update. It checks each file against `SHA256SUMS.txt` first. On Debian and Ubuntu the system asks for your password. You can turn the check off in Settings.
 
 ### Optional extras
 
@@ -120,6 +121,7 @@ Other sites are contacted only for these features:
 
 - Telegram calls
 - WhatsApp group calls on accounts where WhatsApp hasn't enabled them for computers
+- Telegram Premium's custom emoji in reactions: ✨ appears in their place
 - Signed and notarised builds
 - On Windows and Linux: replying from a notification
 

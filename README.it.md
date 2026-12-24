@@ -17,6 +17,7 @@ Un'app leggera per macOS, Windows e Linux che tiene più account WhatsApp e Tele
 - Si ricollega da sola dopo una sospensione o una caduta di rete, e recupera i messaggi persi
 - Reazioni, con chi le ha messe e un avviso quando qualcuno reagisce a un tuo messaggio
 - Risposte, modifiche, menzioni, sondaggi, sticker, GIF, vocali, foto e video
+- Ricerca in tutto Telegram, e anteprima dei link di ogni sito
 - Dettagli dei gruppi: persone, permessi, media, community, chi ha letto (WhatsApp)
 - Chiamate WhatsApp con cancellazione dell’eco e videochiamate sperimentali
 - Lettore interno per video H.264 in file MP4, MOV e M4V su Windows e Linux
@@ -27,7 +28,7 @@ Un'app leggera per macOS, Windows e Linux che tiene più account WhatsApp e Tele
 - Server MCP facoltativo: un'AI può leggere le chat WhatsApp e preparare bozze. È spento finché non lo accendi e non può inviare nulla
 - Interfaccia in italiano e inglese, chiara e scura
 
-Con account veri collegati usa all'incirca da 110 a 270 MB di memoria su macOS, misurati su un solo Mac Apple silicon. Su Windows e Linux non è stata misurata.
+Con account veri collegati usa all'incirca da 110 a 310 MB di memoria su macOS, misurati su un solo Mac Apple silicon. Su Windows e Linux non è stata misurata.
 
 ## Installazione
 
@@ -48,7 +49,7 @@ I file non sono firmati con un certificato da sviluppatore a pagamento, quindi l
 
 Se non ti fidi di un file scaricato, confrontalo con `SHA256SUMS.txt` nella [pagina della versione](https://github.com/FlamelP/piuma/releases/latest) o compila Piuma da te.
 
-Dalla 0.4.3 Piuma si aggiorna da sola: due volte al giorno chiede a GitHub se c'è una versione nuova, e la installa quando premi Aggiorna. Prima controlla ogni file con `SHA256SUMS.txt`. Su Debian e Ubuntu il sistema chiede la tua password. Il controllo si spegne dalle impostazioni.
+Dalla 0.4.2 Piuma si aggiorna da sola: due volte al giorno chiede a GitHub se c'è una versione nuova, e la installa quando premi Aggiorna. Prima controlla ogni file con `SHA256SUMS.txt`. Su Debian e Ubuntu il sistema chiede la tua password. Il controllo si spegne dalle impostazioni.
 
 ### Aggiunte facoltative
 
@@ -120,6 +121,7 @@ Altri siti vengono contattati solo per queste funzioni:
 
 - Chiamate Telegram
 - Chiamate di gruppo WhatsApp sugli account per cui WhatsApp non le ha attivate dai computer
+- Emoji personalizzate di Telegram Premium nelle reazioni: al loro posto compare ✨
 - Versioni firmate e autenticate
 - Su Windows e Linux: risposta dagli avvisi
 
