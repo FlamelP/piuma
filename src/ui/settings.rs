@@ -409,7 +409,10 @@ impl App {
                 self.act(&other.id, Action::ShowOnline { on });
             }
         }
-        self.switch(ui, "link_previews", true, t!("Mostra l'anteprima dei link", "Show link previews"), t!("Titolo e immagine si chiedono al sito dei link che scrivi. Per quelli che ricevi, solo a YouTube e Vimeo.", "Title and image are requested from the site of the links you write. For the ones you receive, only from YouTube and Vimeo."));
+        self.switch(ui, "link_previews", true, t!("Mostra l'anteprima dei link", "Show link previews"), t!("Titolo e immagine si chiedono al sito del link.", "Title and image are requested from the link's site."));
+        if self.setting("link_previews", true) {
+            self.switch(ui, "link_previews_received", true, t!("Anche dei link che ricevi", "Also for links you receive"), t!("Il sito vede il tuo indirizzo di rete anche se non apri il link. Se la togli, resta solo per YouTube e Vimeo.", "The site sees your network address even if you don't open the link. If you turn this off, only YouTube and Vimeo keep it."));
+        }
         ui.add_space(14.0);
         ui.label(bold(t!("Avvisi", "Alerts"), 16.0));
         self.switch(ui, "notifications", true, t!("Avvisami dei messaggi nuovi", "Alert me to new messages"), t!("Le chat silenziate e archiviate non avvisano mai.", "Muted and archived chats never alert you."));

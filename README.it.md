@@ -102,7 +102,7 @@ Altri siti vengono contattati solo per queste funzioni:
 | Funzione | Sito |
 | --- | --- |
 | Anteprima dei link che scrivi | il sito del link |
-| Anteprima dei link che ricevi | solo YouTube e Vimeo |
+| Anteprima dei link che ricevi | il sito del link, se dalle impostazioni non la limiti a YouTube e Vimeo. I link che sembrano personali, come conferme e inviti, non vengono mai aperti |
 | Ricerca di GIF | GIPHY, con la tua chiave |
 | Modello di Whisper | Hugging Face |
 | Ricerca e scaricamento degli aggiornamenti | GitHub |

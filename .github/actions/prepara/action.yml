@@ -29,7 +29,7 @@ runs:
         librerie=$(tr -d '\r' < Cargo.lock | sed '/^name = "piuma"$/{n;d;}' | git hash-object --stdin)
         echo "chiave=${{ inputs.nome }}-$(rustc -V | cut -d' ' -f2)-$librerie" >> "$GITHUB_OUTPUT"
     - id: cache
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: |
           ~/.cargo/registry

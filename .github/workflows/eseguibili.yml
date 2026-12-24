@@ -24,7 +24,7 @@ jobs:
   avvio:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: La versione dev'essere nuova
         if: inputs.pubblica
         env:
@@ -34,7 +34,7 @@ jobs:
           if gh release view "v$versione" > /dev/null 2>&1; then echo "La $versione esiste già"; exit 1; fi
       # Il carattere delle emoji da mettere accanto a Piuma su Windows.
       - run: sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 update && sudo apt-get install -y fonts-noto-color-emoji
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: emoji
           path: |
@@ -46,7 +46,7 @@ jobs:
     needs: avvio
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: |
           sudo rm -f /var/lib/man-db/auto-update
           sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 update
@@ -56,7 +56,7 @@ jobs:
         with: { nome: prove-linux }
       - run: cargo test --release --no-run
       - if: steps.prepara.outputs.trovata != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             ~/.cargo/registry
@@ -75,7 +75,7 @@ jobs:
     needs: avvio
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: |
           sudo rm -f /var/lib/man-db/auto-update
           sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 update
@@ -85,14 +85,14 @@ jobs:
         with: { nome: linux }
       - run: cargo build --release
       - if: steps.prepara.outputs.trovata != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             ~/.cargo/registry
             target
           key: ${{ steps.prepara.outputs.chiave }}
       - run: pacchetti/linux.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: linux, path: "target/pacchetti/Piuma-linux-x64.*", if-no-files-found: error }
       - name: Prova del pacchetto
         run: |
@@ -103,14 +103,14 @@ jobs:
             timeout 90 xvfb-run -a -s "-screen 0 1280x900x24" piuma --demo --scena $scena --tema scuro --lingua en --cattura "$PWD/linux-$scena.png"
             test -s "linux-$scena.png"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: prove-linux, path: "linux-*.png", if-no-files-found: error }
 
   prove-windows:
     needs: avvio
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: choco install nasm ffmpeg --no-progress -y
       - run: ffmpeg -version
       - id: prepara
@@ -118,7 +118,7 @@ jobs:
         with: { nome: prove-windows }
       - run: cargo test --release --no-run
       - if: steps.prepara.outputs.trovata != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             ~/.cargo/registry
@@ -130,20 +130,20 @@ jobs:
     needs: avvio
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: choco install nasm --no-progress -y
       - id: prepara
         uses: ./.github/actions/prepara
         with: { nome: windows }
       - run: cargo build --release
       - if: steps.prepara.outputs.trovata != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             ~/.cargo/registry
             target
           key: ${{ steps.prepara.outputs.chiave }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with: { name: emoji, path: emoji }
       - name: Pacchetto
         shell: bash
@@ -154,7 +154,7 @@ jobs:
           cp "$(find emoji -name NotoColorEmoji.ttf)" fuori/Piuma/
           cp "$(find emoji -name copyright)" fuori/Piuma/LICENSE.NotoColorEmoji
           cd fuori && 7z a -tzip Piuma-windows-x64.zip Piuma
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: windows, path: fuori/Piuma-windows-x64.zip, if-no-files-found: error }
       - name: Prova del pacchetto
         # I computer di GitHub non hanno una scheda grafica: per la prova si usa Mesa, che non finisce nel pacchetto.
@@ -170,7 +170,7 @@ jobs:
             timeout 90 ./Piuma/Piuma.exe --demo --scena "$scena" --tema scuro --lingua en --cattura "$(cygpath -w "$PWD/windows-$scena.png")"
             test -s "windows-$scena.png"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: prove-windows, path: prova/windows-*.png }
 
   # Le due metà dell'app per Mac si compilano insieme, poi si uniscono.
@@ -183,27 +183,27 @@ jobs:
         bersaglio: [aarch64-apple-darwin, x86_64-apple-darwin]
     runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: prepara
         uses: ./.github/actions/prepara
         with: { nome: "mac-${{ matrix.bersaglio }}", bersaglio: "${{ matrix.bersaglio }}" }
       - run: cargo build --release --target ${{ matrix.bersaglio }}
       - if: steps.prepara.outputs.trovata != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             ~/.cargo/registry
             target
           key: ${{ steps.prepara.outputs.chiave }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: "meta-${{ matrix.bersaglio }}", path: "target/${{ matrix.bersaglio }}/release/piuma", if-no-files-found: error }
 
   mac:
     needs: mac-meta
     runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with: { pattern: "meta-*", path: target/meta }
       - run: |
           mkdir -p target/release
@@ -216,7 +216,7 @@ jobs:
           mv target/nuova/Piuma.app target/dmg/
           ln -s /Applications target/dmg/Applications
           hdiutil create -volname Piuma -srcfolder target/dmg -format UDZO -ov target/Piuma-mac.dmg
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: mac, path: target/Piuma-mac.dmg, if-no-files-found: error }
 
   pubblica:
@@ -226,8 +226,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with: { pattern: "{linux,windows,mac}", path: fuori, merge-multiple: true }
       # Resta una bozza finché non la si pubblica a mano: solo allora le Piuma già installate la vedono.
       - run: |

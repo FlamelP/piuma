@@ -1,8 +1,9 @@
-//! Anteprime dei link. Si chiede al sito solo per i link che si scrivono; per quelli ricevuti, solo a YouTube e Vimeo:
-//! altrimenti chiunque, mandando un link, saprebbe da dove e quando lo si legge.
+//! Anteprime dei link, chieste al sito. Per quelli ricevuti si può limitarle a YouTube e Vimeo: chi manda un link
+//! a un sito suo potrebbe sapere da dove e quando lo si legge. I link personali non si aprono mai da soli.
 
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -19,6 +20,8 @@ use crate::whatsapp::LinkCard;
 
 const PAGE: u64 = 768 * 1024;
 const PICTURE: u64 = 5 * 1024 * 1024;
+/// Richieste insieme: scorrendo una chat piena di link non devono partire tutte.
+const TOGETHER: usize = 4;
 
 type Answer = (String, Option<LinkCard>);
 
@@ -42,6 +45,9 @@ impl Previews {
         }
         if let Some(state) = self.known.get(url) {
             return state.clone().flatten();
+        }
+        if self.known.values().filter(|state| state.is_none()).count() >= TOGETHER {
+            return None;
         }
         if self.known.len() > 300 {
             self.known.clear();
@@ -100,15 +106,74 @@ fn is_public(url: &str) -> bool {
         && !["local", "localhost", "internal", "lan", "home"].contains(&last)
 }
 
+/// Un link che riguarda solo chi lo riceve, come "conferma l'indirizzo" o un invito: aprirlo potrebbe usarlo.
+pub fn is_personal(url: &str) -> bool {
+    const WORDS: [&str; 26] = [
+        "token", "confirm", "conferma", "verify", "verif", "reset", "password", "unsubscribe", "disiscri", "invite", "invito", "login", "signin", "auth",
+        "oauth", "magic", "otp", "code", "key", "secret", "session", "activate", "attiva", "sign", "signature", "pay",
+    ];
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let Some(at) = rest.find(['/', '?', '#']) else { return false };
+    rest[at..].split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_').any(|part| {
+        let word = part.to_ascii_lowercase();
+        // Una sigla lunga e senza senso è quasi sempre una chiave; un titolo ha i trattini.
+        let longest = part.split(['-', '_']).max_by_key(|p| p.len()).unwrap_or_default();
+        let mixed = longest.bytes().any(|b| b.is_ascii_digit()) && longest.bytes().any(|b| b.is_ascii_alphabetic());
+        (longest.len() >= 20 && mixed) || word.split(['-', '_']).any(|w| WORDS.contains(&w))
+    })
+}
+
+/// Falso per la rete di casa, questo computer e gli indirizzi riservati.
+fn is_outside(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_broadcast()
+                || ip.is_documentation()
+                || ip.is_multicast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 198 && (18..20).contains(&b))
+                || (a, b, c) == (192, 0, 0))
+        }
+        IpAddr::V6(ip) => {
+            let first = ip.segments()[0];
+            // Gli indirizzi pubblici stanno tutti in 2000::/3; alcuni ne nascondono uno IPv4 dentro.
+            let hidden = first == 0x2002 || ip.segments()[..2] == [0x2001, 0];
+            ip != Ipv6Addr::UNSPECIFIED && first & 0xE000 == 0x2000 && !hidden && ip.segments()[..2] != [0x2001, 0x0db8]
+        }
+    }
+}
+
+/// Un nome pubblico può puntare al router di casa, e un sito può rimandare lì: si guarda l'indirizzo vero, a ogni passaggio.
+#[derive(Debug, Default)]
+struct Outside(ureq::unversioned::resolver::DefaultResolver);
+
+impl ureq::unversioned::resolver::Resolver for Outside {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let found = self.0.resolve(uri, config, timeout)?;
+        if found.iter().any(|a| !is_outside(a.ip())) { Err(ureq::Error::HostNotFound) } else { Ok(found) }
+    }
+}
+
 fn get(url: &str, limit: u64) -> Result<Vec<u8>> {
     if !url.starts_with("https://") || !is_public(url) {
         bail!(t!("indirizzo non adatto", "unsuitable address"));
     }
-    let mut answer = ureq::get(url)
-        .config()
-        .https_only(true)
-        .timeout_global(Some(Duration::from_secs(8)))
-        .build()
+    // Con un proxy il nome lo risolverebbe lui, e il controllo qui sopra non varrebbe.
+    let config = ureq::Agent::config_builder().https_only(true).proxy(None).timeout_global(Some(Duration::from_secs(8))).build();
+    let agent = ureq::Agent::with_parts(config, ureq::unversioned::transport::DefaultConnector::default(), Outside::default());
+    let mut answer = agent
+        .get(url)
         .header("User-Agent", "Mozilla/5.0 (compatible; LinkPreview/1.0)")
         .header("Accept-Language", "it,en;q=0.7")
         .call()?;
@@ -254,6 +319,40 @@ mod tests {
     }
 
     #[test]
+    fn nemmeno_se_il_nome_e_pubblico() {
+        for ip in ["127.0.0.1", "10.0.0.1", "192.168.1.1", "172.16.3.4", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fe80::1", "fd00::1", "::ffff:192.168.1.1", "2002:c0a8:0101::1"] {
+            assert!(!is_outside(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["1.1.1.1", "93.184.216.34", "2606:4700:4700::1111", "2a00:1450:4002:402::200e"] {
+            assert!(is_outside(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn i_link_personali_non_si_aprono_da_soli() {
+        for url in [
+            "https://a.it/verify?x=1",
+            "https://a.it/reset-password/abc",
+            "https://a.it/p?token=abc",
+            "https://a.it/unsubscribe",
+            "https://a.it/s/8f3k2j5h6g7d8s9a0q1w2e3r",
+            "https://meet.a.it/invite/xyz",
+        ] {
+            assert!(is_personal(url), "{url}");
+        }
+        for url in [
+            "https://www.repubblica.it",
+            "https://www.ilpost.it/2026/12/24/una-notizia-molto-lunga-di-natale-2026/",
+            "https://it.wikipedia.org/wiki/Natale",
+            "https://github.com/FlamelP/piuma",
+            "https://www.amazon.it/dp/B0C1234567",
+            "https://login.it/notizie",
+        ] {
+            assert!(!is_personal(url), "{url}");
+        }
+    }
+
+    #[test]
     fn l_anteprima_viaggia_con_il_messaggio() {
         use whatsapp_rust::prelude::*;
         let card = LinkCard { title: "Titolo".into(), about: "Chi".into(), image: Some(Arc::new(vec![1, 2, 3])), ..Default::default() };
@@ -267,9 +366,11 @@ mod tests {
     #[test]
     #[ignore]
     fn anteprima_vera() {
-        for url in ["https://youtu.be/dQw4w9WgXcQ", "https://www.rust-lang.org/"] {
+        for url in ["https://youtu.be/dQw4w9WgXcQ", "https://www.rust-lang.org/", "https://it.wikipedia.org/wiki/Natale", "https://github.com/FlamelP/piuma", "https://www.ilpost.it/"] {
             let card = ask(url).unwrap();
             println!("{} | {} | {:?}", card.title, card.about, card.image.map(|b| b.len()));
         }
+        // Un nome pubblico che punta a questo computer.
+        assert!(get("https://localtest.me/", PAGE).is_err());
     }
 }

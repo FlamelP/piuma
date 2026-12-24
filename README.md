@@ -102,7 +102,7 @@ Other sites are contacted only for these features:
 | Feature | Site |
 | --- | --- |
 | Previews of links you write | the linked site |
-| Previews of links you receive | YouTube and Vimeo only |
+| Previews of links you receive | the linked site, unless you limit it to YouTube and Vimeo in Settings. Links that look personal, such as confirmations and invites, are never opened |
 | GIF search | GIPHY, with your own key |
 | Whisper model download | Hugging Face |
 | Checking for and downloading updates | GitHub |

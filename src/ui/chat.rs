@@ -853,9 +853,10 @@ impl App {
         card
     }
 
-    /// L'anteprima chiesta al sito. Per i link ricevuti (`mine` falso) solo a YouTube e Vimeo.
+    /// L'anteprima chiesta al sito. Per i link ricevuti (`mine` falso) decide la persona, e quelli personali restano chiusi.
     fn site_card(&mut self, ctx: &egui::Context, url: &str, mine: bool) -> Option<Rc<LinkCard>> {
-        let allowed = !self.demo && self.setting("link_previews", true) && (mine || crate::preview::is_video_site(url));
+        let allowed = !self.demo && self.setting("link_previews", true)
+            && (mine || crate::preview::is_video_site(url) || (self.setting("link_previews_received", true) && !crate::preview::is_personal(url)));
         if !allowed {
             return None;
         }
