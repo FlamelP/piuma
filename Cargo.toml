@@ -1,6 +1,6 @@
 [package]
 name = "piuma"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 description = "Lightweight native desktop client for multiple WhatsApp and Telegram accounts"
 license = "MIT"

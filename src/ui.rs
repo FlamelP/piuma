@@ -1176,6 +1176,8 @@ impl App {
         self.clips.retain(|_, clip| std::mem::take(&mut clip.used));
         self.keyboard(ui);
         self.presence(ui.ctx(), focused);
+        let viewing = self.open.as_ref().filter(|_| self.view == View::Chat).map(|c| (c.account.as_str(), c.id.as_str()));
+        self.hub.set_viewing(viewing);
         // Leggere vuol dire averla davanti: con la finestra in secondo piano resta da leggere.
         if focused
             && self.view == View::Chat

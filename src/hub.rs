@@ -160,6 +160,8 @@ pub struct Hub {
     revision: AtomicU64,
     live: Mutex<HashMap<(String, String), Live>>,
     found: Mutex<HashMap<String, Found>>,
+    /// La chat aperta nella finestra: account e identificativo.
+    viewing: Mutex<Option<(String, String)>>,
     notices: Mutex<Vec<Notice>>,
     /// File che i server non hanno più: inutile riprovare o mostrarne il posto vuoto.
     missing: Mutex<HashSet<String>>,
@@ -179,6 +181,7 @@ impl Hub {
             revision: AtomicU64::new(1),
             live: Mutex::default(),
             found: Mutex::default(),
+            viewing: Mutex::default(),
             notices: Mutex::default(),
             missing: Mutex::default(),
             outbox: Mutex::default(),
@@ -283,9 +286,20 @@ impl Hub {
         self.store.setting("notifications").as_deref() != Some("0")
     }
 
-    /// Un messaggio nuovo: si avvisa solo se Piuma non è davanti, e mai per arretrati, chat silenziate o archiviate.
+    pub fn set_viewing(&self, chat: Option<(&str, &str)>) {
+        let mut viewing = self.viewing.lock().unwrap_or_else(|p| p.into_inner());
+        if viewing.as_ref().map(|(a, c)| (a.as_str(), c.as_str())) != chat {
+            *viewing = chat.map(|(a, c)| (a.into(), c.into()));
+        }
+    }
+
+    fn reading(&self, active: bool, account: &str, chat: &str) -> bool {
+        active && self.viewing.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|(a, c)| a == account && c == chat)
+    }
+
+    /// Un messaggio nuovo: si avvisa se non lo si sta già leggendo, e mai per arretrati, chat silenziate o archiviate.
     pub fn incoming(&self, account: &str, chat: &str, id: &str, ts: i64, sender: &str, text: &str) {
-        if !self.alerts() || jiff::Timestamp::now().as_second() - ts > 120 || notify::active() {
+        if !self.alerts() || jiff::Timestamp::now().as_second() - ts > 120 || self.reading(notify::active(), account, chat) {
             return;
         }
         let Some(row) = self.store.chat(account, chat) else { return };
@@ -332,5 +346,22 @@ impl Hub {
         let dir = self.dir.join("media").join(account);
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tace_solo_per_la_chat_che_si_sta_leggendo() {
+        let hub = Hub::new(Store::in_memory().unwrap(), std::env::temp_dir(), Default::default());
+        assert!(!hub.reading(true, "tg-1", "7"));
+        hub.set_viewing(Some(("tg-1", "7")));
+        assert!(hub.reading(true, "tg-1", "7"));
+        // Un'altra chat, un altro account con lo stesso numero, o Piuma dietro alle altre finestre.
+        assert!(!hub.reading(true, "tg-1", "8") && !hub.reading(true, "tg-2", "7") && !hub.reading(false, "tg-1", "7"));
+        hub.set_viewing(None);
+        assert!(!hub.reading(true, "tg-1", "7"));
     }
 }

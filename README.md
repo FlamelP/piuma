@@ -47,7 +47,7 @@ The files aren't signed with a paid developer certificate, so the system warns y
 
 If you'd rather not trust a download, compare it with `SHA256SUMS.txt` on the [release page](https://github.com/FlamelP/piuma/releases/latest) or build it yourself.
 
-From 0.4.2 on, Piuma updates itself: it asks GitHub twice a day whether a new version is out, and installs it when you press Update. It checks each file against `SHA256SUMS.txt` first. On Debian and Ubuntu the system asks for your password. You can turn the check off in Settings.
+From 0.4.3 on, Piuma updates itself: it asks GitHub twice a day whether a new version is out, and installs it when you press Update. It checks each file against `SHA256SUMS.txt` first. On Debian and Ubuntu the system asks for your password. You can turn the check off in Settings.
 
 ### Optional extras
 

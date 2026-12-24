@@ -47,7 +47,7 @@ I file non sono firmati con un certificato da sviluppatore a pagamento, quindi l
 
 Se non ti fidi di un file scaricato, confrontalo con `SHA256SUMS.txt` nella [pagina della versione](https://github.com/FlamelP/piuma/releases/latest) o compila Piuma da te.
 
-Dalla 0.4.2 Piuma si aggiorna da sola: due volte al giorno chiede a GitHub se c'è una versione nuova, e la installa quando premi Aggiorna. Prima controlla ogni file con `SHA256SUMS.txt`. Su Debian e Ubuntu il sistema chiede la tua password. Il controllo si spegne dalle impostazioni.
+Dalla 0.4.3 Piuma si aggiorna da sola: due volte al giorno chiede a GitHub se c'è una versione nuova, e la installa quando premi Aggiorna. Prima controlla ogni file con `SHA256SUMS.txt`. Su Debian e Ubuntu il sistema chiede la tua password. Il controllo si spegne dalle impostazioni.
 
 ### Aggiunte facoltative
 

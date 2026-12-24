@@ -308,7 +308,7 @@ fn number(id: i32) -> String {
     format!("{id:010}")
 }
 
-/// Fin dove hanno letto gli altri, e fin dove si è letto da un altro dispositivo.
+/// Fin dove hanno letto gli altri, e che cosa si è letto o silenziato da un altro dispositivo.
 fn progress(hub: &Hub, account: &str, update: &tl::enums::Update) {
     use tl::enums::Update as U;
     let channel = |id| PeerId::channel(id).map(|p| p.to_string()).unwrap_or_default();
@@ -318,6 +318,11 @@ fn progress(hub: &Hub, account: &str, update: &tl::enums::Update) {
         U::ReadChannelOutbox(u) => hub.store.read_up_to(account, &channel(u.channel_id), &number(u.max_id)),
         U::ReadHistoryInbox(u) => hub.store.set_unread(account, &peer(&u.peer), u.still_unread_count.into()),
         U::ReadChannelInbox(u) => hub.store.set_unread(account, &channel(u.channel_id), u.still_unread_count.into()),
+        // Silenziata o riattivata da un altro dispositivo.
+        U::NotifySettings(tl::types::UpdateNotifySettings { peer: tl::enums::NotifyPeer::Peer(who), notify_settings }) => {
+            let tl::enums::PeerNotifySettings::Settings(notify) = notify_settings;
+            hub.store.set_muted(account, &peer(&who.peer), muted_until(notify.mute_until.unwrap_or(0)))
+        }
         _ => return,
     };
     hub.save(account, saved);

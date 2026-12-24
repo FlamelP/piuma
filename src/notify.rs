@@ -100,6 +100,14 @@ define_class!(
             }
             done.call(());
         }
+
+        // Senza questo, con Piuma davanti il Mac non mostra niente. Le chiamate hanno già il loro riquadro.
+        #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+        fn arrived(&self, _center: &UNUserNotificationCenter, notification: &UNNotification, done: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>) {
+            type Show = UNNotificationPresentationOptions;
+            let message = origin(&notification.request().identifier().to_string()).is_some();
+            done.call((if message { Show::Banner | Show::List | Show::Sound } else { Show::empty() },));
+        }
     }
 );
 
