@@ -40,6 +40,7 @@ mod mcp;
 mod notify;
 mod preview;
 mod pulse;
+mod queue;
 mod scribe;
 mod store;
 mod system;

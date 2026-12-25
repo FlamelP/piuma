@@ -4231,7 +4231,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "piuma"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4267,6 +4267,7 @@ dependencies = [
  "re_mp4",
  "rfd",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2",
  "sonora",

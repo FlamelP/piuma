@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::actions::Action;
 use crate::calls::Calls;
@@ -166,6 +166,8 @@ pub struct Hub {
     /// File che i server non hanno più: inutile riprovare o mostrarne il posto vuoto.
     missing: Mutex<HashSet<String>>,
     outbox: Mutex<HashMap<String, mpsc::UnboundedSender<Action>>>,
+    /// Suona quando c'è qualcosa da inviare.
+    bell: watch::Sender<()>,
     pub calls: Calls,
     pub scribe: Scribe,
     pub update: Updater,
@@ -185,6 +187,7 @@ impl Hub {
             notices: Mutex::default(),
             missing: Mutex::default(),
             outbox: Mutex::default(),
+            bell: watch::Sender::new(()),
             calls: Calls::default(),
             scribe: Scribe::default(),
             update: Updater::default(),
@@ -357,7 +360,16 @@ impl Hub {
         self.outbox.lock().unwrap_or_else(|p| p.into_inner()).contains_key(account)
     }
 
+    pub fn bell(&self) -> watch::Receiver<()> {
+        self.bell.subscribe()
+    }
+
+    pub fn ring(&self) {
+        self.bell.send_replace(());
+    }
+
     pub fn act(&self, account: &str, action: Action) {
+        let Some(action) = crate::queue::accept(self, account, action) else { return };
         let sent = self.outbox.lock().unwrap_or_else(|p| p.into_inner()).get(account).is_some_and(|s| s.send(action).is_ok());
         if !sent {
             self.notify(Notice::Failed(t!("Questo account non è collegato", "This account isn't connected").into()));

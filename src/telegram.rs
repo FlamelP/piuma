@@ -22,9 +22,10 @@ use grammers_session::updates::UpdatesLike;
 use grammers_session::{Session, SessionData};
 use tokio::sync::mpsc;
 
-use crate::actions::{Action, kind_of, mime, picture_path, safe_name};
+use crate::actions::{Action, gone, kind_of, mime, picture_path, safe_name};
 use crate::hub::{Ad, FilmAds, Found, GroupInfo, Hit, Hub, Member, Notice, Status};
 use crate::pulse;
+use crate::queue::{self, Carried, Letter, Refused};
 use crate::store::{self, Kind, Msg, Shelf, delivery, role};
 
 pub enum Command {
@@ -195,14 +196,13 @@ async fn connect(
         .stream_updates(updates, UpdatesConfiguration { catch_up: true })
         .await
         .map_err(|e| anyhow!("{e}"))?;
-    // I testi partono nell'ordine in cui sono stati scritti, senza fermare quelli in arrivo.
-    let (texts, mut queue) = mpsc::unbounded_channel::<Action>();
-    let writer = Work { hub: hub.clone(), account: account.into(), client: client.clone(), peers: peers.clone() };
-    tokio::spawn(async move {
-        while let Some(action) = queue.recv().await {
-            writer.execute(action).await;
-        }
-    });
+    // Finiscono con questo collegamento: al prossimo la coda riparte da dove era rimasta.
+    let carrier = Arc::new(Work { hub: hub.clone(), account: account.into(), client: client.clone(), peers: peers.clone() });
+    let mut lines = tokio::task::JoinSet::new();
+    for bulky in [false, true] {
+        lines.spawn(queue::run(hub.clone(), account.to_string(), carrier.clone(), bulky));
+    }
+    queue::renew(hub, account);
     if let Ok(dir) = hub.media_dir(account) {
         let _ = std::fs::remove_dir_all(dir.join(ADS));
     }
@@ -283,7 +283,6 @@ async fn connect(
                     if let Err(e) = refresh(hub, account, &client, &peers, &chat, peer).await { break e }
                 },
                 Some(Command::Input(_) | Command::UsePhone) => {}
-                Some(Command::Act(action @ Action::Text { .. })) => drop(texts.send(action)),
                 Some(Command::Act(action)) => {
                     let work = Work { hub: hub.clone(), account: account.into(), client: client.clone(), peers: peers.clone() };
                     // Uno scaricamento lungo non deve fermare l'arrivo dei messaggi.
@@ -657,6 +656,52 @@ fn keep_sender(c: &rusqlite::Connection, account: &str, message: &Message) -> ru
     }
 }
 
+/// Il numero e l'ora che Telegram ha dato al messaggio appena inviato.
+fn numbered(updates: &tl::enums::Updates, random_id: i64) -> Option<(i32, i64)> {
+    use tl::enums::{Update as U, Updates};
+    let (list, date) = match updates {
+        Updates::UpdateShortSentMessage(sent) => return Some((sent.id, sent.date.into())),
+        Updates::Updates(all) => (&all.updates, all.date),
+        Updates::Combined(all) => (&all.updates, all.date),
+        _ => return None,
+    };
+    let id = list.iter().find_map(|u| match u {
+        U::MessageId(given) if given.random_id == random_id => Some(given.id),
+        _ => None,
+    })?;
+    Some((id, date.into()))
+}
+
+impl queue::Carrier for Work {
+    async fn carry(&self, letter: &Letter) -> Result<Carried> {
+        let (store, account, chat) = (&self.hub.store, self.account.as_str(), letter.chat.as_str());
+        let updates = match self.post(letter).await {
+            Ok(updates) => Some(updates),
+            // Era già arrivato, e si era persa la risposta: quello vero lo rimanda Telegram.
+            Err(e) if e.downcast_ref::<InvocationError>().is_some_and(|e| e.is("RANDOM_ID_DUPLICATE")) => None,
+            Err(e) => {
+                // Un guasto della rete o dei server passa; un rifiuto no, e insistere quando si è scritto troppo peggiora le cose.
+                let refusal = matches!(e.downcast_ref::<InvocationError>(), Some(InvocationError::Rpc(rpc)) if (0..500).contains(&rpc.code));
+                return Err(if refusal { Refused(human(&e)).into() } else { e });
+            }
+        };
+        let given = updates.and_then(|u| numbered(&u, queue::seal(&letter.id)?));
+        store.batch(|c| {
+            if let Some((id, date)) = given {
+                // Può essere già arrivato da solo, come succede dopo una riconnessione.
+                c.execute(
+                    "UPDATE OR IGNORE messages SET id=?4, ts=?5, status=1 WHERE account=?1 AND chat=?2 AND id=?3",
+                    (account, chat, &letter.id, number(id), date),
+                )?;
+            }
+            store::settle(c, account, chat)?;
+            c.execute("DELETE FROM messages WHERE account=?1 AND chat=?2 AND id=?3", [account, chat, &letter.id])?;
+            Ok(())
+        })?;
+        Ok(Carried::Sent)
+    }
+}
+
 fn role_of(peer: &Peer) -> i64 {
     match peer {
         Peer::Group(_) => role::TELEGRAM_GROUP,
@@ -694,64 +739,137 @@ impl Work {
         }
     }
 
-    /// Mostra subito il messaggio come in attesa; quando Telegram risponde prende il suo numero vero.
-    async fn deliver(&self, chat: &str, message: InputMessage, mut waiting: Msg, quote: Option<&str>) -> Result<()> {
-        let (store, account) = (&self.hub.store, self.account.as_str());
-        waiting.id = format!("in-attesa-{}", jiff::Timestamp::now().as_nanosecond());
-        waiting.ts = jiff::Timestamp::now().as_second();
-        waiting.from_me = true;
-        waiting.status = delivery::PENDING;
-        let original = quote.and_then(|id| store.message(account, chat, id));
-        if let Some(original) = original {
-            waiting.quote_text = original.summary();
-            waiting.quote_sender = if original.from_me { store::ME.into() } else { original.sender };
-            waiting.quote_id = original.id;
+    /// Il file caricato, pronto per Telegram.
+    async fn media(&self, path: &Path, as_document: bool, voice: Option<(u32, &[u8])>) -> Result<tl::enums::InputMedia> {
+        tokio::fs::metadata(path).await.map_err(gone)?;
+        let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let kind = if voice.is_some() { Kind::Voice } else if as_document { Kind::Document } else { kind_of(&extension) };
+        let file = self.client.upload_file(path).await.context(t!("file non caricato", "file not uploaded"))?.raw;
+        // Le GIF qui restano com'è il file: Telegram le anima da sé.
+        if kind == Kind::Image {
+            return Ok(tl::types::InputMediaUploadedPhoto { spoiler: false, live_photo: false, file, stickers: None, ttl_seconds: None, video: None }.into());
         }
-        store.put_message(account, chat, &waiting, false)?;
-        self.hub.changed();
-        let reply = quote.and_then(|id| id.parse().ok());
-        let sent = async { anyhow::Ok(self.client.send_message(self.peer(chat)?, message.reply_to(reply)).await?) }.await;
-        match sent {
-            Ok(message) => {
-                let place = waiting.id.clone();
-                (waiting.id, waiting.ts, waiting.status) = (number(message.id()), message.date().as_second(), delivery::SENT);
-                store.batch(|c| {
-                    store::put_message(c, account, chat, &waiting, false)?;
-                    store::settle(c, account, chat)?;
-                    c.execute("DELETE FROM messages WHERE account=?1 AND chat=?2 AND id=?3", [account, chat, &place])?;
-                    Ok(())
-                })
-            }
-            Err(e) => {
-                store.fail(account, chat, &waiting.id)?;
-                Err(e)
-            }
+        let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut attributes = vec![Attribute::FileName(file_name).into()];
+        if let Some((seconds, wave)) = voice {
+            attributes.push(Attribute::Voice { duration: Duration::from_secs(seconds.into()), waveform: Some(five_bits(wave)) }.into());
+        } else if kind == Kind::Video {
+            let source = path.to_path_buf();
+            let frame = tokio::task::spawn_blocking(move || crate::video::still(&source)).await?;
+            let (w, h) = frame.map_or((0, 0), |f| (f.width() as i32, f.height() as i32));
+            attributes.push(Attribute::Video { round_message: false, supports_streaming: true, duration: Duration::ZERO, w, h }.into());
         }
+        Ok(tl::types::InputMediaUploadedDocument {
+            nosound_video: false,
+            force_file: false,
+            spoiler: false,
+            file,
+            thumb: None,
+            mime_type: if voice.is_some() { "audio/ogg" } else { mime(&extension) }.into(),
+            attributes,
+            stickers: None,
+            video_cover: None,
+            video_timestamp: None,
+            ttl_seconds: None,
+        }
+        .into())
     }
 
-    async fn file(&self, path: &Path, caption: &str, as_document: bool) -> Result<(InputMessage, Kind)> {
-        let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let kind = if as_document { Kind::Document } else { kind_of(&extension) };
-        let uploaded = self.client.upload_file(path).await.context(t!("file non caricato", "file not uploaded"))?;
-        let message = InputMessage::new().text(caption);
-        let message = match kind {
-            // Le GIF qui restano com'è il file: Telegram le anima da sé.
-            Kind::Image if extension != "gif" => message.photo(uploaded),
-            Kind::Video => {
-                let source = path.to_path_buf();
-                let frame = tokio::task::spawn_blocking(move || crate::video::still(&source)).await?;
-                let (w, h) = frame.map_or((0, 0), |f| (f.width() as i32, f.height() as i32));
-                message.document(uploaded).mime_type(mime(&extension)).attribute(Attribute::Video {
-                    round_message: false,
-                    supports_streaming: true,
-                    duration: Duration::ZERO,
-                    w,
-                    h,
-                })
-            }
-            _ => message.document(uploaded).mime_type(mime(&extension)),
+    /// Le persone taggate, con la chiave che Telegram chiede per ciascuna.
+    fn tagged(&self, text: &str, mentions: &[String]) -> Option<Vec<tl::enums::MessageEntity>> {
+        let known = |tag| {
+            let tl::enums::MessageEntity::MentionName(tag) = tag else { return None };
+            let user_id = (&known(&self.peers, &tag.user_id.to_string())?).into();
+            Some(tl::types::InputMessageEntityMentionName { offset: tag.offset, length: tag.length, user_id }.into())
         };
-        Ok((message, kind))
+        let found: Vec<_> = tags(text, mentions).into_iter().filter_map(known).collect();
+        (!found.is_empty()).then_some(found)
+    }
+
+    /// Invia con un numero scelto da qui: se la risposta si perde e si riprova, Telegram riconosce il doppione.
+    async fn post(&self, letter: &Letter) -> Result<tl::enums::Updates> {
+        let (text, quote, mentions, media): (_, _, &[String], _) = match &letter.action {
+            Action::Text { text, quote, mentions, .. } => (text.clone(), quote, mentions, None),
+            Action::File { path, caption, as_document, quote, mentions, .. } => (caption.clone(), quote, mentions, Some(self.media(path, *as_document, None).await?)),
+            Action::Voice { path, seconds, waveform, .. } => (String::new(), &None, &[], Some(self.media(path, false, Some((*seconds, waveform))).await?)),
+            _ => bail!(Refused(t!("questo su Telegram non si può inviare", "this can't be sent on Telegram").into())),
+        };
+        let peer = (&self.peer(&letter.chat)?).into();
+        let random_id = queue::seal(&letter.id).context("numero")?;
+        let entities = self.tagged(&text, mentions);
+        let reply_to = quote.as_ref().and_then(|id| id.parse().ok()).map(|reply_to_msg_id| {
+            tl::types::InputReplyToMessage {
+                reply_to_msg_id,
+                top_msg_id: None,
+                reply_to_peer_id: None,
+                quote_text: None,
+                quote_entities: None,
+                quote_offset: None,
+                monoforum_peer_id: None,
+                todo_item_id: None,
+                poll_option: None,
+                quote_rich: None,
+            }
+            .into()
+        });
+        if !queue::wanted(&self.hub.store, &self.account, letter) {
+            bail!(Refused(t!("eliminato prima di partire", "deleted before it was sent").into()));
+        }
+        Ok(match media {
+            None => {
+                let request = tl::functions::messages::SendMessage {
+                    no_webpage: true,
+                    silent: false,
+                    background: false,
+                    clear_draft: false,
+                    noforwards: false,
+                    update_stickersets_order: false,
+                    invert_media: false,
+                    allow_paid_floodskip: false,
+                    peer,
+                    reply_to,
+                    message: text,
+                    random_id,
+                    reply_markup: None,
+                    entities,
+                    schedule_date: None,
+                    schedule_repeat_period: None,
+                    send_as: None,
+                    quick_reply_shortcut: None,
+                    effect: None,
+                    allow_paid_stars: None,
+                    suggested_post: None,
+                    rich_message: None,
+                };
+                within(ANSWER * 2, self.client.invoke(&request)).await?
+            }
+            Some(media) => {
+                let request = tl::functions::messages::SendMedia {
+                    silent: false,
+                    background: false,
+                    clear_draft: false,
+                    noforwards: false,
+                    update_stickersets_order: false,
+                    invert_media: false,
+                    allow_paid_floodskip: false,
+                    peer,
+                    reply_to,
+                    media,
+                    message: text,
+                    random_id,
+                    reply_markup: None,
+                    entities,
+                    schedule_date: None,
+                    schedule_repeat_period: None,
+                    send_as: None,
+                    quick_reply_shortcut: None,
+                    effect: None,
+                    allow_paid_stars: None,
+                    suggested_post: None,
+                };
+                within(ANSWER * 4, self.client.invoke(&request)).await?
+            }
+        })
     }
 
     fn peer(&self, id: &str) -> Result<PeerRef> {
@@ -763,24 +881,6 @@ impl Work {
         match action {
             Action::Info { chat } => self.info(&chat).await?,
             Action::Open { .. } => {}
-            Action::Text { chat, text, quote, mentions, .. } => {
-                let message = InputMessage::new().text(text.as_str()).fmt_entities(tags(&text, &mentions));
-                self.deliver(&chat, message, Msg { text, ..Default::default() }, quote.as_deref()).await?;
-            }
-            Action::File { chat, path, caption, as_document, quote, mentions, .. } => {
-                let (message, kind) = self.file(&path, &caption, as_document).await?;
-                let message = message.fmt_entities(tags(&caption, &mentions));
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let text = if caption.is_empty() && kind == Kind::Document { name } else { caption };
-                self.deliver(&chat, message, Msg { text, kind, file: path.to_string_lossy().into(), ..Default::default() }, quote.as_deref()).await?;
-            }
-            Action::Voice { chat, path, seconds, waveform } => {
-                let uploaded = client.upload_file(&path).await.context(t!("vocale non caricato", "voice message not uploaded"))?;
-                let voice = Attribute::Voice { duration: Duration::from_secs(seconds.into()), waveform: Some(five_bits(&waveform)) };
-                let message = InputMessage::new().document(uploaded).mime_type("audio/ogg").attribute(voice);
-                let text = format!("{}:{:02}", seconds / 60, seconds % 60);
-                self.deliver(&chat, message, Msg { text, kind: Kind::Voice, file: path.to_string_lossy().into(), ..Default::default() }, None).await?;
-            }
             Action::Edit { chat, id, text } => {
                 client.edit_message(self.peer(&chat)?, id.parse()?, InputMessage::new().text(text.as_str())).await?;
                 store.edit(account, &chat, &id, &text)?;

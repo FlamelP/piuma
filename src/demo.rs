@@ -211,6 +211,7 @@ pub fn simulate(hub: &Hub, account: &str, action: Action) {
             let msg = Msg { id: format!("io-{}", now.as_millisecond()), ts: now.as_second(), from_me: true, text, status: delivery::SENT, ..Default::default() };
             store.put_message(account, &chat, &msg, false)
         }
+        Action::Retry { chat, id } => store.advance_status(account, &chat, &id, delivery::SENT),
         Action::Edit { chat, id, text } => store.edit(account, &chat, &id, &text),
         Action::Revoke { chat, id } => store.mark_deleted(account, &chat, &id),
         Action::DeleteForMe { chat, id } => store.forget_message(account, &chat, &id),

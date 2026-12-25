@@ -15,6 +15,8 @@ Un'app leggera per macOS, Windows e Linux che tiene più account WhatsApp e Tele
 - Più account WhatsApp e Telegram insieme, ognuno con il suo colore: sai sempre da quale scrivi
 - Accesso a entrambi con il codice QR
 - Si ricollega da sola dopo una sospensione o una caduta di rete, e recupera i messaggi persi
+- I messaggi scritti senza rete aspettano e partono da soli quando torna. Dopo un giorno, o se vengono rifiutati, decidi tu se riprovare
+- Emoji per nome: scrivi `:triste` o `:pizza` e scegli dall'elenco
 - Reazioni, con chi le ha messe e un avviso quando qualcuno reagisce a un tuo messaggio
 - Risposte, modifiche, menzioni, sondaggi, sticker, GIF, vocali, foto e video
 - Ricerca in tutto Telegram, e anteprima dei link di ogni sito

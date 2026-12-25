@@ -16,6 +16,7 @@ use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use crate::actions::{self, Action};
 use crate::hub::{Hub, Status};
 use crate::pulse;
+use crate::queue;
 use crate::store::{self, Kind, ME, Msg, PollOption, STATUS_CHAT, delivery, once};
 
 pub async fn run(hub: Arc<Hub>, account: String, actions: mpsc::UnboundedReceiver<Action>) {
@@ -90,6 +91,7 @@ async fn handle(hub: &Arc<Hub>, account: &str, event: &Event, client: Arc<Client
         }
         Event::Connected(_) => {
             hub.set_status(account, Status::Online);
+            queue::renew(hub, account);
             if let Some(me) = client.pn() {
                 hub.save(account, hub.store.set_setting(&format!("me {account}"), &me.to_non_ad().to_string()));
             }
@@ -183,6 +185,7 @@ async fn handle(hub: &Arc<Hub>, account: &str, event: &Event, client: Arc<Client
             };
             hub.save(account, hub.store.put_message(account, &hub.store.canonical(account, &chat_id(source)), &msg, true));
         }
+        Event::ServerAck(ack) if ack.class.as_deref() == Some("message") => queue::heard(hub, account, &ack.id, ack.error.as_deref()),
         Event::Receipt(receipt) => {
             let status = match receipt.r#type {
                 ReceiptType::Delivered => delivery::DELIVERED,
@@ -477,7 +480,7 @@ async fn load_group_names(hub: &Hub, account: &str, client: &Client) {
 
 /// Le coppie codice anonimo e numero le raccoglie già la libreria, nel suo archivio.
 /// Titolo e immagine di un collegamento: li manda chi scrive, senza che Piuma contatti il sito.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct LinkCard {
     pub title: String,
     pub about: String,

@@ -15,6 +15,8 @@ A lightweight desktop app for macOS, Windows and Linux that keeps several WhatsA
 - Several WhatsApp and Telegram accounts at once, each with its own colour, so you always know which one you're writing from
 - Sign in to both by scanning a QR code
 - Reconnects by itself after sleep or a lost connection, and fetches the messages you missed
+- Messages written offline wait and go out by themselves when you're back online. After a day, or if they're rejected, you decide whether to try again
+- Emoji by name: type `:sad` or `:pizza` and pick from the list
 - Reactions, with who sent each one and an alert when someone reacts to your message
 - Replies, edits, mentions, polls, stickers, GIFs, voice messages, photos and videos
 - Search across all of Telegram, and link previews for every site

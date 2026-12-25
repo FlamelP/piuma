@@ -17,18 +17,25 @@ use whatsapp_rust::{
 };
 
 use crate::hub::{EVERYONE, GroupInfo, Hub, Member, Notice, Status, Subgroup};
+use crate::queue::{self, Carried, Letter, Refused};
 use crate::store::{self, Kind, ME, Msg, PollOption, STATUS_CHAT, Shelf, Store, delivery, once};
 use crate::whatsapp::{Content, LinkCard, interpret, phone_first};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Action {
-    // messaggi
+    // messaggi. I primi sei passano dalla coda: vedi `queue`.
     /// `card` è l'anteprima del link, con il suo indirizzo.
     Text { chat: String, text: String, quote: Option<String>, mentions: Vec<String>, card: Option<(String, LinkCard)> },
     File { chat: String, path: PathBuf, caption: String, as_document: bool, once: bool, quote: Option<String>, mentions: Vec<String> },
     Voice { chat: String, path: PathBuf, seconds: u32, waveform: Vec<u8> },
-    Poll { chat: String, question: String, options: Vec<String>, multiple: bool },
+    /// `raw` è il riferimento di WhatsApp; con il file sul Mac si ricarica, così non è mai scaduto.
+    Sticker { chat: String, raw: Vec<u8>, file: String, quote: Option<String> },
+    /// Un'immagine del Mac che diventa un adesivo.
+    NewSticker { chat: String, path: PathBuf, quote: Option<String> },
     Contact { chat: String, id: String },
+    Poll { chat: String, question: String, options: Vec<String>, multiple: bool },
+    /// Riprova un messaggio non inviato.
+    Retry { chat: String, id: String },
     Edit { chat: String, id: String, text: String },
     Revoke { chat: String, id: String },
     DeleteForMe { chat: String, id: String },
@@ -45,10 +52,6 @@ pub enum Action {
     Download { chat: String, id: String, auto: bool },
     /// Apre un messaggio da vedere una volta.
     ViewOnce { chat: String, id: String },
-    /// `raw` è il riferimento di WhatsApp; con il file sul Mac si ricarica, così non è mai scaduto.
-    Sticker { chat: String, raw: Vec<u8>, file: String, quote: Option<String> },
-    /// Un'immagine del Mac che diventa un adesivo.
-    NewSticker { chat: String, path: PathBuf, quote: Option<String> },
     StickerFile { hash: String, raw: Vec<u8> },
     /// Foto del profilo di una chat.
     Picture { chat: String },
@@ -116,14 +119,15 @@ pub enum Action {
 const MAX_FILE: u64 = 2 * 1024 * 1024 * 1024;
 
 pub async fn run(hub: Arc<Hub>, account: String, client: Arc<Client>, mut actions: mpsc::UnboundedReceiver<Action>) {
+    let worker = Arc::new(Worker { hub: hub.clone(), account: account.clone(), client });
+    // Si chiudono insieme a questa funzione.
+    let mut lines = tokio::task::JoinSet::new();
+    for bulky in [false, true] {
+        lines.spawn(queue::run(hub.clone(), account.clone(), worker.clone(), bulky));
+    }
     while let Some(action) = actions.recv().await {
-        let worker = Worker { hub: hub.clone(), account: account.clone(), client: client.clone() };
-        // I testi partono nell'ordine in cui sono stati scritti; il resto non deve bloccarli.
-        if matches!(action, Action::Text { .. }) {
-            worker.execute(action).await;
-        } else {
-            tokio::spawn(async move { worker.execute(action).await });
-        }
+        let worker = worker.clone();
+        tokio::spawn(async move { worker.execute(action).await });
     }
 }
 
@@ -164,6 +168,30 @@ fn jid(id: &str) -> Result<Jid> {
 
 fn jids(ids: &[String]) -> Result<Vec<Jid>> {
     ids.iter().map(|id| jid(id)).collect()
+}
+
+/// Il file da inviare è stato spostato o eliminato.
+pub fn gone(e: std::io::Error) -> Refused {
+    Refused(tf!("file non leggibile: {e}", "couldn't read the file: {e}"))
+}
+
+impl queue::Carrier for Worker {
+    async fn carry(&self, letter: &Letter) -> Result<Carried> {
+        // Da un tentativo precedente il messaggio può essere già pronto, con i file caricati.
+        let message = match self.original(&letter.chat, &letter.id) {
+            Ok(ready) => ready,
+            Err(_) => {
+                let (message, file) = self.compose(&letter.action).await?;
+                if !queue::wanted(&self.hub.store, &self.account, letter) {
+                    return Ok(Carried::Sent);
+                }
+                self.record(&letter.chat, &message, &letter.id, &file)?;
+                message
+            }
+        };
+        self.launch(&letter.chat, message, MessageId::new(&letter.id)?).await?;
+        Ok(Carried::Handed)
+    }
 }
 
 fn is_group(to: &Jid) -> bool {
@@ -233,27 +261,22 @@ impl Worker {
         Ok((chat, sender.to_non_ad()))
     }
 
-    /// Registra il messaggio come "in attesa", lo invia e ne aggiorna lo stato.
-    async fn send(&self, chat: &str, message: wa::Message, quote: Option<&str>, file: &str) -> Result<()> {
-        self.send_with(chat, message, quote, file, Vec::new()).await
+    /// Registra il messaggio inoltrato come "in attesa", lo invia e ne aggiorna lo stato.
+    async fn forward(&self, chat: &str, message: wa::Message, file: &str) -> Result<()> {
+        let id = self.client.generate_message_id();
+        self.record(chat, &message, id.as_str(), file)?;
+        if let Err(e) = self.launch(chat, message, id.clone()).await {
+            self.hub.store.fail(&self.account, chat, id.as_str())?;
+            return Err(anyhow!(tf!("Messaggio non inviato: {e}", "Message not sent: {e}")));
+        }
+        self.hub.store.advance_status(&self.account, chat, id.as_str(), delivery::SENT)?;
+        self.hub.changed();
+        Ok(())
     }
 
-    async fn send_with(&self, chat: &str, mut message: wa::Message, quote: Option<&str>, file: &str, mut mentions: Vec<String>) -> Result<()> {
-        if quote.is_some() || !mentions.is_empty() {
-            let mut context = quote.map(|id| self.quote(chat, id)).transpose()?.unwrap_or_default();
-            // Il segnale per tutti, più l'elenco delle persone per chi ha un WhatsApp non aggiornato.
-            if mentions.iter().any(|m| m == EVERYONE) {
-                let group = self.hub.live(&self.account, chat).group.context(t!("Le persone del gruppo non sono ancora caricate: riprova", "The group's people aren't loaded yet: try again"))?;
-                mentions = group.members.iter().filter(|m| !m.me).map(|m| m.address.clone()).collect();
-                context.non_jid_mentions = Some(1);
-            }
-            context.mentioned_jid = mentions;
-            message.set_context_info(context);
-        }
-        let ephemeral = self.hub.store.chat(&self.account, chat).map_or(0, |c| c.ephemeral);
-        let id = self.client.generate_message_id();
-        let Some(Content::Message(mut msg)) = interpret(&message) else { bail!(t!("messaggio vuoto", "empty message")) };
-        msg.id = id.to_string();
+    fn record(&self, chat: &str, message: &wa::Message, id: &str, file: &str) -> Result<()> {
+        let Some(Content::Message(mut msg)) = interpret(message) else { bail!(Refused(t!("messaggio vuoto", "empty message").into())) };
+        msg.id = id.into();
         msg.ts = now();
         msg.from_me = true;
         msg.sender = ME.into();
@@ -265,23 +288,37 @@ impl Worker {
         }
         self.hub.store.put_message(&self.account, chat, &msg, false)?;
         self.hub.changed();
+        Ok(())
+    }
 
+    async fn launch(&self, chat: &str, message: wa::Message, id: MessageId) -> Result<()> {
+        // Su una linea morta l'invio può restare in sospeso.
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+        let ephemeral = self.hub.store.chat(&self.account, chat).map_or(0, |c| c.ephemeral);
         let mut options = SendOptions::default().with_message_id(id);
         if ephemeral > 0 {
             options = options.with_ephemeral_expiration(ephemeral);
         }
-        let sent = self.client.send(SendRequest::new(&jid(chat)?, message).with_options(options)).await;
-        match sent {
-            Ok(_) => {
-                self.hub.store.advance_status(&self.account, chat, &msg.id, delivery::SENT)?;
-                self.hub.changed();
-                Ok(())
-            }
-            Err(e) => {
-                self.hub.store.fail(&self.account, chat, &msg.id)?;
-                Err(anyhow!(tf!("Messaggio non inviato: {e}", "Message not sent: {e}")))
-            }
+        let request = SendRequest::new(&jid(chat)?, message).with_options(options);
+        tokio::time::timeout(PATIENCE, self.client.send(request)).await.context(t!("WhatsApp non risponde", "WhatsApp isn't answering"))??;
+        Ok(())
+    }
+
+    /// Aggiunge al messaggio la citazione e le persone taggate.
+    fn address(&self, chat: &str, message: &mut wa::Message, quote: Option<&str>, mut mentions: Vec<String>) -> Result<()> {
+        if quote.is_none() && mentions.is_empty() {
+            return Ok(());
         }
+        let mut context = quote.map(|id| self.quote(chat, id)).transpose()?.unwrap_or_default();
+        // Il segnale per tutti, più l'elenco delle persone per chi ha un WhatsApp non aggiornato.
+        if mentions.iter().any(|m| m == EVERYONE) {
+            let group = self.hub.live(&self.account, chat).group.context(t!("Le persone del gruppo non sono ancora caricate: riprova", "The group's people aren't loaded yet: try again"))?;
+            mentions = group.members.iter().filter(|m| !m.me).map(|m| m.address.clone()).collect();
+            context.non_jid_mentions = Some(1);
+        }
+        context.mentioned_jid = mentions;
+        message.set_context_info(context);
+        Ok(())
     }
 
     fn quote(&self, chat: &str, id: &str) -> Result<wa::ContextInfo> {
@@ -298,11 +335,11 @@ impl Worker {
     }
 
     async fn upload(&self, path: &Path, caption: &str, as_document: bool) -> Result<wa::Message> {
-        let size = tokio::fs::metadata(path).await.context(t!("file non leggibile", "couldn't read the file"))?.len();
+        let size = tokio::fs::metadata(path).await.map_err(gone)?.len();
         if size > 100 * 1024 * 1024 {
-            bail!(t!("Il file supera 100 MB", "The file is larger than 100 MB"));
+            bail!(Refused(t!("il file supera 100 MB", "the file is larger than 100 MB").into()));
         }
-        let data = tokio::fs::read(path).await.context(t!("file non leggibile", "couldn't read the file"))?;
+        let data = tokio::fs::read(path).await.map_err(gone)?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let kind = if as_document { Kind::Document } else { kind_of(&extension) };
@@ -369,43 +406,81 @@ impl Worker {
         Ok(target)
     }
 
-    async fn perform(&self, action: Action) -> Result<()> {
-        let (store, account, client) = (&self.hub.store, self.account.as_str(), &self.client);
+    /// Costruisce il messaggio e carica i file. Restituisce anche il file sul Mac da mostrare.
+    async fn compose(&self, action: &Action) -> Result<(wa::Message, String)> {
+        let mut message = wa::Message::default();
         match action {
             Action::Text { chat, text, quote, mentions, card } => {
-                let message = match card {
-                    Some((url, card)) => crate::preview::attach(&url, &card, text),
-                    None => wa::Message::text(text),
+                message = match card {
+                    Some((url, card)) => crate::preview::attach(url, card, text.clone()),
+                    None => wa::Message::text(text.as_str()),
                 };
-                self.send_with(&chat, message, quote.as_deref(), "", mentions).await?;
+                self.address(chat, &mut message, quote.as_deref(), mentions.clone())?;
+                Ok((message, String::new()))
             }
             Action::File { chat, path, caption, as_document, once, quote, mentions } => {
-                let path = if as_document { path } else { self.moving(path).await? };
-                let message = self.upload(&path, &caption, as_document).await?;
-                let message = if once { seal(message)? } else { message };
-                self.send_with(&chat, message, quote.as_deref(), &path.to_string_lossy(), mentions).await?;
+                let path = if *as_document { path.clone() } else { self.moving(path.clone()).await? };
+                message = self.upload(&path, caption, *as_document).await?;
+                if *once {
+                    message = seal(message)?;
+                }
+                self.address(chat, &mut message, quote.as_deref(), mentions.clone())?;
+                Ok((message, path.to_string_lossy().into()))
             }
             Action::Sticker { chat, raw, file, quote } => {
-                let mut sticker = wa::message::StickerMessage::decode_from_slice(&raw).context(t!("adesivo illeggibile", "couldn't read the sticker"))?;
+                let mut sticker = wa::message::StickerMessage::decode_from_slice(raw).context(t!("adesivo illeggibile", "couldn't read the sticker"))?;
                 sticker.context_info = Default::default();
-                if let Ok(data) = tokio::fs::read(&file).await {
+                if let Ok(data) = tokio::fs::read(file).await {
                     self.upload_sticker(&mut sticker, data).await?;
                 }
-                let mut message = wa::Message::default();
                 message.sticker_message = MessageField::some(sticker);
-                self.send(&chat, message, quote.as_deref(), &file).await?;
+                self.address(chat, &mut message, quote.as_deref(), Vec::new())?;
+                Ok((message, file.clone()))
             }
             Action::NewSticker { chat, path, quote } => {
-                let data = tokio::task::spawn_blocking(move || make_sticker(&path)).await??;
-                let target = self.hub.media_dir(account)?.join(format!("adesivo-{}.webp", jiff::Timestamp::now().as_millisecond()));
+                let source = path.clone();
+                let data = tokio::task::spawn_blocking(move || make_sticker(&source)).await??;
+                let target = self.hub.media_dir(&self.account)?.join(format!("adesivo-{}.webp", jiff::Timestamp::now().as_millisecond()));
                 tokio::fs::write(&target, &data).await?;
                 let mut sticker = wa::message::StickerMessage::default();
                 (sticker.width, sticker.height) = (Some(512), Some(512));
                 sticker.mimetype = Some("image/webp".into());
                 self.upload_sticker(&mut sticker, data).await?;
-                let mut message = wa::Message::default();
                 message.sticker_message = MessageField::some(sticker);
-                self.send(&chat, message, quote.as_deref(), &target.to_string_lossy()).await?;
+                self.address(chat, &mut message, quote.as_deref(), Vec::new())?;
+                Ok((message, target.to_string_lossy().into()))
+            }
+            Action::Voice { path, seconds, waveform, .. } => {
+                let data = tokio::fs::read(path).await.map_err(gone)?;
+                let upload = self.client.upload(data, MediaType::Ptt, Default::default()).await?;
+                let options = AudioOptions::default()
+                    .with_mimetype("audio/ogg; codecs=opus")
+                    .with_duration_seconds(*seconds)
+                    .with_ptt(true)
+                    .with_waveform(waveform.clone());
+                Ok((media::audio_message(upload, options), path.to_string_lossy().into()))
+            }
+            Action::Contact { id, .. } => {
+                let name = self.hub.store.name(&self.account, id);
+                let phone = id.split('@').next().unwrap_or_default();
+                let clean = name.replace(['\n', '\r', ';'], " ");
+                let mut contact = wa::message::ContactMessage::default();
+                contact.vcard = Some(format!(
+                    "BEGIN:VCARD\nVERSION:3.0\nFN:{clean}\nTEL;type=CELL;waid={phone}:+{phone}\nEND:VCARD"
+                ));
+                contact.display_name = Some(name);
+                message.contact_message = MessageField::some(contact);
+                Ok((message, String::new()))
+            }
+            _ => bail!("non è un messaggio"),
+        }
+    }
+
+    async fn perform(&self, action: Action) -> Result<()> {
+        let (store, account, client) = (&self.hub.store, self.account.as_str(), &self.client);
+        match action {
+            Action::Text { .. } | Action::File { .. } | Action::Voice { .. } | Action::Sticker { .. } | Action::NewSticker { .. } | Action::Contact { .. } | Action::Retry { .. } => {
+                bail!("i messaggi passano dalla coda")
             }
             Action::StickerFile { hash, raw } => {
                 let sticker = wa::message::StickerMessage::decode_from_slice(&raw).context(t!("adesivo illeggibile", "couldn't read the sticker"))?;
@@ -417,16 +492,6 @@ impl Worker {
                     bail!(tf!("adesivo non scaricato: {e}", "sticker not downloaded: {e}"));
                 }
                 std::fs::rename(&partial, &path)?;
-            }
-            Action::Voice { chat, path, seconds, waveform } => {
-                let data = tokio::fs::read(&path).await?;
-                let upload = client.upload(data, MediaType::Ptt, Default::default()).await?;
-                let options = AudioOptions::default()
-                    .with_mimetype("audio/ogg; codecs=opus")
-                    .with_duration_seconds(seconds)
-                    .with_ptt(true)
-                    .with_waveform(waveform);
-                self.send(&chat, media::audio_message(upload, options), None, &path.to_string_lossy()).await?;
             }
             Action::Poll { chat, question, options, multiple } => {
                 let limit = if multiple { 0 } else { 1 };
@@ -449,19 +514,6 @@ impl Worker {
                     ..Default::default()
                 };
                 store.put_message(account, &chat, &msg, false)?;
-            }
-            Action::Contact { chat, id } => {
-                let name = store.name(account, &id);
-                let phone = id.split('@').next().unwrap_or_default();
-                let clean = name.replace(['\n', '\r', ';'], " ");
-                let mut contact = wa::message::ContactMessage::default();
-                contact.vcard = Some(format!(
-                    "BEGIN:VCARD\nVERSION:3.0\nFN:{clean}\nTEL;type=CELL;waid={phone}:+{phone}\nEND:VCARD"
-                ));
-                contact.display_name = Some(name);
-                let mut message = wa::Message::default();
-                message.contact_message = MessageField::some(contact);
-                self.send(&chat, message, None, "").await?;
             }
             Action::Edit { chat, id, text } => {
                 let msg = self.message(&chat, &id)?;
@@ -521,7 +573,7 @@ impl Worker {
                 let message = self.original(&chat, &id)?.prepare_for_forward();
                 let file = self.message(&chat, &id)?.file;
                 for target in &to {
-                    self.send(target, message.clone(), None, &file).await?;
+                    self.forward(target, message.clone(), &file).await?;
                 }
                 self.done(t!("Messaggio inoltrato", "Message forwarded"));
             }

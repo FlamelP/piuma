@@ -180,6 +180,12 @@ pub struct App {
     /// Persone taggate nel testo che si sta scrivendo: nome mostrato e indirizzo.
     mentions: Vec<(String, String)>,
     mention_index: usize,
+    emoji_index: usize,
+    /// Ciò che si è scritto dopo i due punti, e le emoji trovate.
+    emoji_guess: (String, Vec<&'static emojis::Emoji>),
+    /// Dove comincia la parola per cui l'elenco è aperto, e quella per cui è stato chiuso con Esc.
+    emoji_list: Option<usize>,
+    emoji_closed: Option<usize>,
     /// Media, documenti e link già letti, con la revisione dell'archivio e la chat.
     shelves: HashMap<Shelf, (u64, String, Vec<Msg>)>,
 
@@ -282,6 +288,10 @@ impl App {
             photo: None,
             mentions: Vec::new(),
             mention_index: 0,
+            emoji_index: 0,
+            emoji_guess: Default::default(),
+            emoji_list: None,
+            emoji_closed: None,
             shelves: HashMap::new(),
             input: String::new(),
             focus_input: false,
@@ -407,6 +417,18 @@ impl App {
             "una-volta" => {
                 self.attachments = vec![(std::env::temp_dir().join("piuma-demo.jpg"), false)];
                 self.once_mode = true;
+            }
+            "invio" => {
+                if let Some(chat) = self.open.clone() {
+                    for (index, (text, status)) in [("Arrivo con dieci minuti di ritardo", -1), ("ok", -1), ("Scritto senza rete, parte da solo", 0)].into_iter().enumerate() {
+                        let ts = jiff::Timestamp::now().as_second() - 3 + index as i64;
+                        let msg = crate::store::Msg { id: format!("fermo-{index}"), ts, from_me: true, sender: crate::store::ME.into(), text: text.into(), status, ..Default::default() };
+                        let _ = self.hub.store.put_message(&chat.account, &chat.id, &msg, false);
+                    }
+                    self.reload_messages();
+                }
+                self.input = "Che peccato :sad".into();
+                self.focus_input = true;
             }
             "risposta" => {
                 self.reply = self.messages.iter().rev().find(|m| !m.from_me).cloned();
@@ -586,6 +608,7 @@ impl App {
         if matches!(action, Action::PinChat { .. }) {
             return;
         }
+        let Some(action) = crate::queue::accept(&self.hub, account, action) else { return };
         let Some(link) = self.links.get(account) else { return };
         let sent = match (&link.actions, &link.commands) {
             (Some(sender), _) => sender.send(action).is_ok(),
@@ -891,6 +914,12 @@ impl App {
         if key(ui, Modifiers::NONE, Key::Escape) {
             if self.once.is_some() || self.photo.is_some() {
                 self.close_viewer();
+            } else if let Some(start) = self.emoji_list.take() {
+                self.emoji_closed = Some(start);
+                // Esc toglie il cursore dal campo: lo si rimette, perché si sta ancora scrivendo.
+                if let Some(chat) = &self.open {
+                    ui.memory_mut(|m| m.request_focus(chat::field_id(chat)));
+                }
             } else if self.editing.take().is_some() {
                 self.input.clear();
             } else if self.reply.take().is_none() && self.panel.take().is_none() {
@@ -1419,6 +1448,34 @@ mod tests {
     }
 
     #[test]
+    fn i_due_punti_scelgono_un_emoji_e_invio_non_spedisce() {
+        let mut bench = Bench::new();
+        bench.app.input.clear();
+        bench.app.focus_input = true;
+        bench.frames(3);
+        let before = bench.app.messages.len();
+        bench.text("uffa :sad");
+        bench.frames(2);
+        assert!(bench.app.emoji_list.is_some());
+        bench.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(bench.app.input, "uffa 😢 ");
+        assert_eq!(bench.app.messages.len(), before, "Invio sceglie, non spedisce");
+        // Si continua a scrivere dopo l'emoji, e con i due punti finali si mette da sola.
+        bench.text("e :pizza:");
+        bench.frames(2);
+        assert_eq!(bench.app.input, "uffa 😢 e 🍕 ");
+        // Con Esc l'elenco si chiude, e Invio torna a spedire.
+        bench.text(":sad");
+        bench.frames(2);
+        bench.key(Key::Escape, Modifiers::NONE);
+        assert!(bench.app.emoji_list.is_none());
+        bench.key(Key::Enter, Modifiers::NONE);
+        bench.frames(3);
+        assert_eq!(bench.app.input, "", "ora Invio spedisce");
+        assert!(bench.app.messages.iter().any(|m| m.text == "uffa 😢 e 🍕 :sad"));
+    }
+
+    #[test]
     fn doppio_clic_sulla_riga_risponde() {
         let mut bench = Bench::new();
         bench.app.stage("sopra", None);
@@ -1666,7 +1723,7 @@ mod tests {
     #[test]
     fn ogni_schermata_si_disegna_e_a_riposo_non_si_ridisegna() {
         let mut b = Bench::new();
-        for scene in ["", "info", "gruppo", "reazioni", "risposta", "nuovo", "sondaggio", "stati", "account", "vuoto", "telegram", "community", "tggruppo", "media", "gif", "audio", "allegato"] {
+        for scene in ["", "info", "gruppo", "reazioni", "invio", "risposta", "nuovo", "sondaggio", "stati", "account", "vuoto", "telegram", "community", "tggruppo", "media", "gif", "audio", "allegato"] {
             b.app.stage(scene, None);
             b.time += 5.0;
             let mut delay = b.frames(6);

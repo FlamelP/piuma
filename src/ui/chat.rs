@@ -1036,7 +1036,7 @@ impl App {
         let shows = ends || msg.status <= delivery::PENDING;
         let status = (msg.from_me && shows && !msg.deleted).then_some(match msg.status {
             delivery::FAILED => (icon::WARNING, ink, t!("Non inviato", "Not sent")),
-            delivery::PENDING => (icon::CLOCK, soft, t!("In attesa", "Waiting")),
+            delivery::PENDING => (icon::CLOCK, soft, t!("In attesa: parte da solo appena c'è rete", "Waiting: it goes out as soon as you're online")),
             delivery::SENT => (icon::CHECK, soft, t!("Inviato", "Sent")),
             delivery::DELIVERED => (icon::CHECKS, soft, t!("Consegnato", "Delivered")),
             _ if loose => (icon::CHECKS, t.accent(), t!("Letto", "Read")),
@@ -1209,11 +1209,23 @@ impl App {
                 Some(label) => response.union(label),
                 None => response,
             };
-            if response.double_clicked() {
+            if response.double_clicked() && !(msg.from_me && msg.status <= delivery::PENDING) {
                 wishes.push(Wish::Reply(msg.clone()));
             }
             response.context_menu(|ui| message_menu(ui, chat, msg, wishes));
-            self.quick_actions(ui, msg, rect, area, wishes);
+            if msg.from_me && msg.status == delivery::FAILED {
+                // Il pulsante sta sotto la bolla: quelle corte non lo conterrebbero.
+                let place = Rect::from_min_size(pos2(area.left(), rect.bottom() + 4.0), vec2(area.width(), 28.0));
+                ui.scope_builder(UiBuilder::new().id_salt(("riprova", &msg.id)).max_rect(place).layout(Layout::right_to_left(Align::Center)), |ui| {
+                    let text = RichText::new(format!("{}  {}", icon::ARROW_CLOCKWISE, t!("Non inviato, riprova", "Not sent, try again"))).size(13.0).color(t.danger);
+                    let button = egui::Button::new(text).fill(if self.walled { t.page } else { t.incoming }).corner_radius(14).min_size(vec2(0.0, 28.0));
+                    if ui.add(button).clicked() {
+                        wishes.push(Wish::Act(Action::Retry { chat: chat.id.clone(), id: msg.id.clone() }));
+                    }
+                });
+            } else if msg.status > delivery::PENDING || !msg.from_me {
+                self.quick_actions(ui, msg, rect, area, wishes);
+            }
         }
         rect
     }
@@ -1501,9 +1513,7 @@ impl App {
         if !chat.is_group() || !ui.memory(|m| m.has_focus(field)) {
             return;
         }
-        let cursor = egui::text_edit::TextEditState::load(ui.ctx(), field)
-            .and_then(|s| s.cursor.char_range())
-            .map_or(self.input.chars().count(), |r| r.primary.index.0);
+        let cursor = self.cursor(ui, field);
         let Some((start, wanted)) = mention_at(&self.input, cursor) else {
             self.mention_index = 0;
             return;
@@ -1521,11 +1531,8 @@ impl App {
         if found.is_empty() {
             return;
         }
-        let (down, up, pick) = ui.input_mut(|i| {
-            let none = Modifiers::NONE;
-            (i.consume_key(none, Key::ArrowDown), i.consume_key(none, Key::ArrowUp), i.consume_key(none, Key::Enter) || i.consume_key(none, Key::Tab))
-        });
-        self.mention_index = (self.mention_index + down as usize + if up { found.len() - 1 } else { 0 }) % found.len();
+        let (index, pick) = choose(ui, self.mention_index, found.len());
+        self.mention_index = index;
         let mut chosen = pick.then_some(self.mention_index);
         let t = Theme::of(ui);
         Frame::new().fill(t.incoming).corner_radius(14).inner_margin(6).show(ui, |ui| {
@@ -1552,18 +1559,31 @@ impl App {
             }
         });
         if let Some(member) = chosen.and_then(|index| found.get(index)) {
-            let before: String = self.input.chars().take(start).collect();
-            let after: String = self.input.chars().skip(cursor).collect();
-            let at = start + member.name.chars().count() + 2;
-            self.input = format!("{before}@{} {after}", member.name);
             self.mentions.push((member.name.clone(), member.address.clone()));
             self.mention_index = 0;
-            if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), field) {
-                state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
-                state.store(ui.ctx(), field);
-            }
-            ui.memory_mut(|m| m.request_focus(field));
+            self.replace_typed(ui, field, start..cursor, &format!("@{}", member.name));
         }
+    }
+
+    /// Dove sta il cursore nel campo, in caratteri.
+    pub(super) fn cursor(&self, ui: &Ui, field: Id) -> usize {
+        egui::text_edit::TextEditState::load(ui.ctx(), field)
+            .and_then(|s| s.cursor.char_range())
+            .map_or(self.input.chars().count(), |r| r.primary.index.0)
+    }
+
+    /// Al posto di ciò che si è cominciato a scrivere mette la voce scelta, e il cursore subito dopo.
+    pub(super) fn replace_typed(&mut self, ui: &Ui, field: Id, typed: std::ops::Range<usize>, chosen: &str) {
+        let before: String = self.input.chars().take(typed.start).collect();
+        let after: String = self.input.chars().skip(typed.end).collect();
+        let space = if after.starts_with(' ') { "" } else { " " };
+        let at = typed.start + chosen.chars().count() + 1;
+        self.input = format!("{before}{chosen}{space}{after}");
+        if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), field) {
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
+            state.store(ui.ctx(), field);
+        }
+        ui.memory_mut(|m| m.request_focus(field));
     }
 
     /// File trascinati sulla finestra.
@@ -1669,7 +1689,10 @@ impl App {
             return;
         }
 
-        self.suggest(ui, chat, Id::unique(("campo", &chat.account, &chat.id)));
+        let field = field_id(chat);
+        if !self.suggest_emoji(ui, field) {
+            self.suggest(ui, chat, field);
+        }
         // I pulsanti restano in basso anche quando il campo cresce: l'altezza è quella del disegno precedente.
         let height_id = Id::unique("altezza-campo");
         let height = ui.data(|d| d.get_temp::<f32>(height_id)).unwrap_or(32.0).max(32.0);
@@ -1698,7 +1721,7 @@ impl App {
                     ui.close();
                 }
             });
-            let field_id = Id::unique(("campo", &chat.account, &chat.id));
+            let field_id = field_id(chat);
             // Il nome dell'account è sempre scritto dove si sta per scrivere.
             let mut title: String = chat.title.chars().take(28).collect();
             if title.len() < chat.title.len() {
@@ -1979,6 +2002,20 @@ impl App {
     }
 }
 
+/// Il campo in cui si scrive: uno per chat.
+pub fn field_id(chat: &ChatRow) -> Id {
+    Id::unique(("campo", &chat.account, &chat.id))
+}
+
+/// Frecce per spostarsi in un elenco sopra il campo, Invio o Tab per scegliere.
+pub fn choose(ui: &Ui, index: usize, count: usize) -> (usize, bool) {
+    let (down, up, pick) = ui.input_mut(|i| {
+        let none = Modifiers::NONE;
+        (i.consume_key(none, Key::ArrowDown), i.consume_key(none, Key::ArrowUp), i.consume_key(none, Key::Enter) || i.consume_key(none, Key::Tab))
+    });
+    ((index + down as usize + if up { count - 1 } else { 0 }) % count, pick)
+}
+
 /// La "@" appena scritta prima del cursore: dove comincia e che cosa la segue.
 fn mention_at(text: &str, cursor: usize) -> Option<(usize, String)> {
     let before: Vec<char> = text.chars().take(cursor).collect();
@@ -2079,6 +2116,17 @@ fn message_menu(ui: &mut Ui, chat: &ChatRow, msg: &Msg, wishes: &mut Vec<Wish>) 
             ui.close();
         }
     };
+    // Non è ancora partito: per gli altri non esiste, quindi non c'è altro da farci.
+    if msg.from_me && msg.status <= delivery::PENDING {
+        if msg.status == delivery::FAILED {
+            item(ui, t!("Riprova", "Try again"), Wish::Act(Action::Retry { chat: to(), id: id() }));
+        }
+        if !msg.text.is_empty() {
+            item(ui, t!("Copia", "Copy"), Wish::Copy(msg.text.clone()));
+        }
+        item(ui, t!("Elimina senza inviarlo", "Delete without sending"), Wish::Act(Action::DeleteForMe { chat: to(), id: id() }));
+        return;
+    }
     item(ui, t!("Rispondi", "Reply"), Wish::Reply(msg.clone()));
     if !msg.text.is_empty() && msg.once == 0 {
         item(ui, t!("Copia", "Copy"), Wish::Copy(msg.text.clone()));

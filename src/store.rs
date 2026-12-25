@@ -71,7 +71,7 @@ pub mod role {
 }
 
 /// Raccolte del pannello informazioni.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Shelf {
     Media,
     Documents,
@@ -274,7 +274,7 @@ CREATE TABLE IF NOT EXISTS names(
 ";
 
 /// Modifiche successive allo schema iniziale, una voce per versione.
-const MIGRATIONS: [&str; 7] = ["
+const MIGRATIONS: [&str; 8] = ["
 ALTER TABLE chats ADD COLUMN draft TEXT NOT NULL DEFAULT '';
 ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE chats ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
@@ -334,6 +334,12 @@ ALTER TABLE chats ADD COLUMN visiting INTEGER NOT NULL DEFAULT 0;
 ", "
 -- quante persone vale la riga: più di una quando Telegram dice solo il totale, e allora chi reagisce è '+' con l'emoji
 ALTER TABLE reactions ADD COLUMN people INTEGER NOT NULL DEFAULT 1;
+", "
+-- messaggi da inviare: due = da quando riprovare; state = in attesa, consegnato e non confermato, fermo
+CREATE TABLE queue(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, chat TEXT NOT NULL, msg TEXT NOT NULL,
+  action TEXT NOT NULL, born INTEGER NOT NULL, due INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0,
+  state INTEGER NOT NULL DEFAULT 0, UNIQUE(account, chat, msg));
 "];
 
 const MESSAGE_COLUMNS: &str = "m.id, m.ts, m.from_me, m.sender, COALESCE(n.name, m.sender), m.text, m.kind, m.status,
@@ -415,8 +421,12 @@ impl Store {
              DELETE FROM chats WHERE visiting=1 AND draft='';
              COMMIT;",
         )?;
-        // Ciò che era in attesa quando l'app si è chiusa non è partito.
-        conn.execute("UPDATE messages SET status=-1 WHERE status=0", [])?;
+        // Ciò che era in attesa quando l'app si è chiusa non è partito, a meno che sia ancora in coda.
+        conn.execute(
+            "UPDATE messages SET status=-1 WHERE status=0 AND NOT EXISTS
+             (SELECT 1 FROM queue q WHERE q.account=messages.account AND q.chat=messages.chat AND q.msg=messages.id AND q.state<2)",
+            [],
+        )?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 
@@ -976,7 +986,7 @@ impl Store {
 
     pub fn remove_account(&self, id: &str) -> Result<()> {
         self.batch(|c| {
-            for table in ["messages", "chats", "names", "reactions", "poll_options", "poll_votes"] {
+            for table in ["messages", "chats", "names", "reactions", "poll_options", "poll_votes", "queue"] {
                 c.execute(&format!("DELETE FROM {table} WHERE account=?1"), [id])?;
             }
             c.execute("DELETE FROM settings WHERE instr(key, 'wall:' || ?1 || ':')=1", [id])?;
@@ -1064,6 +1074,8 @@ pub fn put_message(
         "INSERT INTO messages(account,chat,id,ts,from_me,sender,text,kind,status,starred,quote_id,quote_sender,quote_text,file,raw,once)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
          ON CONFLICT DO UPDATE SET loose=0, status=MAX(status, excluded.status),
+           kind=CASE WHEN status<=0 THEN excluded.kind ELSE kind END,
+           file=CASE WHEN status<=0 AND excluded.file<>'' THEN excluded.file ELSE file END,
            text=CASE WHEN edited OR deleted OR once=2 THEN text ELSE excluded.text END,
            raw=CASE WHEN length(excluded.raw)>0 AND once<>2 AND NOT deleted THEN excluded.raw ELSE raw END",
     )?
@@ -1263,7 +1275,7 @@ pub fn link_people(c: &Connection, account: &str, pairs: &[(String, String)]) ->
             )?;
             c.execute("DELETE FROM chats WHERE account=?1 AND id=?2", [account, lid])?;
         }
-        for table in ["messages", "reactions", "poll_options", "poll_votes"] {
+        for table in ["messages", "reactions", "poll_options", "poll_votes", "queue"] {
             c.execute(&format!("UPDATE OR IGNORE {table} SET chat=?3 WHERE account=?1 AND chat=?2"), [account, lid, phone])?;
             c.execute(&format!("DELETE FROM {table} WHERE account=?1 AND chat=?2"), [account, lid])?;
         }
