@@ -6,6 +6,7 @@
 mod lang;
 
 mod actions;
+mod api;
 mod audio;
 mod calls;
 #[cfg_attr(not(target_os = "macos"), path = "altrove/camera.rs")]
@@ -114,6 +115,7 @@ fn main() -> Result<()> {
             if !demo {
                 notify::start(&hub);
                 update::start(&hub);
+                api::start(&hub);
             }
             if demo {
                 demo::animate(&hub);

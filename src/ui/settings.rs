@@ -338,7 +338,7 @@ impl App {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(super::theme::CHECK_INDENT);
-                ui.label(RichText::new(note).size(12.5).color(Theme::of(ui).soft));
+                ui.add(egui::Label::new(RichText::new(note).size(12.5).color(Theme::of(ui).soft)).wrap());
             });
         }
         ui.spacing_mut().interact_size.y = 28.0;
@@ -456,8 +456,17 @@ impl App {
             crate::mcp::ENABLED,
             false,
             t!("Permetti a un'AI di leggere le chat WhatsApp e preparare bozze", "Let an AI read your WhatsApp chats and prepare drafts"),
-            t!("Ciò che l'AI legge arriva al suo fornitore. Non può inviare: le bozze restano nel campo finché non le invii tu.", "What the AI reads reaches its provider. It can't send: drafts stay in the message field until you send them."),
+            t!("Ciò che l'AI legge arriva al suo fornitore. Le bozze restano nel campo finché non le invii tu.", "What the AI reads reaches its provider. Drafts stay in the message field until you send them."),
         );
+        if self.setting(crate::mcp::ENABLED, false) {
+            self.switch(
+                ui,
+                crate::mcp::WRITES,
+                false,
+                t!("Permettile anche di inviare messaggi", "Also let it send messages"),
+                t!("Può scrivere, reagire, modificare i tuoi messaggi e segnare le chat come lette. Un messaggio che ricevi può provare a ingannarla: fai in modo che ti chieda conferma prima di ogni invio.", "It can write, react, edit your messages and mark chats as read. A message you receive may try to trick it: have it ask you before every send."),
+            );
+        }
         if self.setting(crate::mcp::ENABLED, false)
             && let Ok(program) = std::env::current_exe()
         {
@@ -465,6 +474,86 @@ impl App {
             if ui.button(t!("Copia il comando", "Copy the command")).clicked() {
                 ui.ctx().copy_text(format!("claude mcp add --scope user piuma -- '{}' --mcp", program.display()));
             }
+        }
+        self.programs(ui);
+    }
+
+    /// L'API locale: l'interruttore, la chiave e gli indirizzi richiamati a ogni evento.
+    fn programs(&mut self, ui: &mut Ui) {
+        use crate::api;
+        let t = Theme::of(ui);
+        ui.add_space(14.0);
+        ui.label(bold(t!("API per altri programmi", "API for other programs"), 16.0));
+        self.switch(
+            ui,
+            api::ENABLED,
+            false,
+            t!("Permetti ad altri programmi di leggere e inviare messaggi", "Let other programs read and send messages"),
+            t!("Vale per tutti gli account. Risponde solo a questo computer e a chi ha la chiave.", "It covers every account. It only answers this computer, and only programs that have the key."),
+        );
+        if !self.setting(api::ENABLED, false) {
+            return;
+        }
+        let store = self.hub.store.clone();
+        let mut port = api::port(&store);
+        ui.horizontal(|ui| {
+            let name = ui.label(t!("Porta", "Port"));
+            let field = ui.add(egui::DragValue::new(&mut port).range(1024..=65535).speed(0.2).update_while_editing(false)).labelled_by(name.id);
+            if field.changed()
+                && let Err(e) = api::set_port(&store, port)
+            {
+                self.fail(tf!("Scelta non salvata: {e}", "Choice not saved: {e}"));
+            }
+            ui.label(RichText::new(format!("http://127.0.0.1:{port}/v1")).color(t.soft));
+        });
+        if let Some(problem) = api::problem() {
+            ui.label(RichText::new(problem).color(t.danger));
+        }
+        ui.horizontal(|ui| {
+            if ui.button(t!("Copia la chiave", "Copy the key")).clicked() {
+                match api::token(&store) {
+                    Ok(key) => ui.ctx().copy_text(key),
+                    Err(e) => self.fail(tf!("Chiave non creata: {e}", "Key not created: {e}")),
+                }
+            }
+            if ui.button(t!("Cambia la chiave", "Change the key")).on_hover_text(t!("Quella di prima smette subito di valere", "The old one stops working right away")).clicked()
+                && let Err(e) = api::new_token(&store)
+            {
+                self.fail(tf!("Chiave non creata: {e}", "Key not created: {e}"));
+            }
+            if ui.button(t!("Apri la guida", "Open the guide")).clicked() {
+                self.browse("https://github.com/FlamelP/piuma/blob/main/docs/api.md");
+            }
+        });
+        ui.label(t!("Indirizzi da chiamare quando succede qualcosa", "Addresses to call when something happens"));
+        for hook in api::hooks(&store) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(hook.url.as_str());
+                if ui.button(t!("Copia il segreto", "Copy the secret")).on_hover_text(t!("Serve a chi riceve per controllare la firma", "The receiver uses it to check the signature")).clicked() {
+                    ui.ctx().copy_text(hook.secret.clone());
+                }
+                if ui.button(t!("Togli", "Remove")).clicked()
+                    && let Err(e) = api::remove_hook(&store, &hook.id)
+                {
+                    self.fail(e.1);
+                }
+            });
+            if !hook.error.is_empty() {
+                ui.label(RichText::new(tf!("Non risponde, riprovo da sola: {}", "It isn't answering, Piuma will retry: {}", hook.error)).size(12.5).color(t.danger));
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.add(TextEdit::singleline(&mut self.form.hook).hint_text("https://").desired_width(300.0));
+            let ready = !self.form.hook.trim().is_empty();
+            if ui.add_enabled(ready, egui::Button::new(t!("Aggiungi", "Add"))).clicked() {
+                match api::add_hook(&store, &self.form.hook, &[]) {
+                    Ok(_) => self.form.hook.clear(),
+                    Err(e) => self.fail(e.1),
+                }
+            }
+        });
+        if self.shot.is_some() {
+            ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
         }
     }
 

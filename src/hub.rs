@@ -321,6 +321,9 @@ impl Hub {
 
     /// Qualcuno ha reagito: si avvisa solo se il messaggio è dell'utente.
     pub fn reacted(&self, account: &str, chat: &str, id: &str, ts: i64, sender: &str, emoji: &str) {
+        if let Err(e) = self.store.tell("reaction", account, chat, id, sender, emoji) {
+            eprintln!("api: {e:#}");
+        }
         if self.store.setting("notify_reactions").as_deref() == Some("0") {
             return;
         }

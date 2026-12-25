@@ -2034,7 +2034,7 @@ fn calls_everyone(text: &str) -> bool {
 }
 
 /// Al posto dei nomi taggati WhatsApp vuole gli indirizzi. Prima i nomi lunghi, che possono contenere i corti.
-fn address(mut text: String, tagged: &[(String, String)]) -> (String, Vec<String>) {
+pub fn address(mut text: String, tagged: &[(String, String)]) -> (String, Vec<String>) {
     let mut tagged: Vec<_> = tagged.iter().collect();
     tagged.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
     let mut out = Vec::new();
@@ -2056,7 +2056,7 @@ fn address(mut text: String, tagged: &[(String, String)]) -> (String, Vec<String
 }
 
 /// WhatsApp accetta modifiche ai propri testi entro 15 minuti.
-fn editable(msg: &Msg) -> bool {
+pub fn editable(msg: &Msg) -> bool {
     msg.from_me
         && msg.kind == Kind::Text
         && !msg.deleted

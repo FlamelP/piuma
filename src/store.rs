@@ -274,7 +274,7 @@ CREATE TABLE IF NOT EXISTS names(
 ";
 
 /// Modifiche successive allo schema iniziale, una voce per versione.
-const MIGRATIONS: [&str; 8] = ["
+const MIGRATIONS: [&str; 9] = ["
 ALTER TABLE chats ADD COLUMN draft TEXT NOT NULL DEFAULT '';
 ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE chats ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
@@ -340,6 +340,44 @@ CREATE TABLE queue(
   seq INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, chat TEXT NOT NULL, msg TEXT NOT NULL,
   action TEXT NOT NULL, born INTEGER NOT NULL, due INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0,
   state INTEGER NOT NULL DEFAULT 0, UNIQUE(account, chat, msg));
+", "
+-- ciò che l'API racconta agli altri programmi: si scrive solo se è accesa. detail = emoji, oppure il numero di prima
+CREATE TABLE events(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER)), kind TEXT NOT NULL,
+  account TEXT NOT NULL, chat TEXT NOT NULL, msg TEXT NOT NULL, sender TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '');
+-- indirizzi da chiamare a ogni evento; cursor = l'ultimo consegnato
+CREATE TABLE hooks(
+  id TEXT PRIMARY KEY, url TEXT NOT NULL, secret TEXT NOT NULL, kinds TEXT NOT NULL DEFAULT '', cursor INTEGER NOT NULL,
+  tries INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '') WITHOUT ROWID;
+-- ciò che un'AI collegata chiede di fare alla finestra aperta
+CREATE TABLE requests(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, born INTEGER NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL,
+  taken INTEGER NOT NULL DEFAULT 0, answer TEXT);
+CREATE TRIGGER event_new AFTER INSERT ON messages
+WHEN NEW.loose=0 AND NEW.chat<>'status@broadcast' AND (NEW.from_me=0 OR NEW.status>0)
+  AND NEW.ts>CAST(strftime('%s','now') AS INTEGER)-86400 AND (SELECT value FROM settings WHERE key='api')='1'
+BEGIN
+  INSERT INTO events(kind,account,chat,msg,sender)
+  VALUES(CASE WHEN NEW.from_me THEN 'message.sent' ELSE 'message.received' END, NEW.account, NEW.chat, NEW.id, NEW.sender);
+END;
+CREATE TRIGGER event_status AFTER UPDATE OF status ON messages
+WHEN NEW.from_me=1 AND NEW.status<>OLD.status AND NEW.status<>0 AND NEW.chat<>'status@broadcast'
+  AND (SELECT value FROM settings WHERE key='api')='1'
+BEGIN
+  INSERT INTO events(kind,account,chat,msg,detail)
+  VALUES(CASE NEW.status WHEN 1 THEN 'message.sent' WHEN 2 THEN 'message.delivered' WHEN 3 THEN 'message.read' ELSE 'message.failed' END,
+    NEW.account, NEW.chat, NEW.id, CASE WHEN OLD.id<>NEW.id THEN OLD.id ELSE '' END);
+END;
+CREATE TRIGGER event_edit AFTER UPDATE OF text ON messages
+WHEN NEW.edited=1 AND NEW.deleted=0 AND NEW.text<>OLD.text AND (SELECT value FROM settings WHERE key='api')='1'
+BEGIN
+  INSERT INTO events(kind,account,chat,msg,sender) VALUES('message.edited', NEW.account, NEW.chat, NEW.id, NEW.sender);
+END;
+CREATE TRIGGER event_deleted AFTER UPDATE OF deleted ON messages
+WHEN NEW.deleted=1 AND OLD.deleted=0 AND (SELECT value FROM settings WHERE key='api')='1'
+BEGIN
+  INSERT INTO events(kind,account,chat,msg,sender) VALUES('message.deleted', NEW.account, NEW.chat, NEW.id, NEW.sender);
+END;
 "];
 
 const MESSAGE_COLUMNS: &str = "m.id, m.ts, m.from_me, m.sender, COALESCE(n.name, m.sender), m.text, m.kind, m.status,
@@ -441,6 +479,21 @@ impl Store {
         work(&tx)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Un evento per chi usa l'API, se è accesa. I messaggi nuovi e i loro stati si raccontano da soli: vedi `event_new`.
+    pub fn tell(&self, kind: &str, account: &str, chat: &str, id: &str, sender: &str, detail: &str) -> Result<()> {
+        self.run(
+            "INSERT INTO events(kind,account,chat,msg,sender,detail) SELECT ?1,?2,?3,?4,?5,?6 WHERE (SELECT value FROM settings WHERE key='api')='1'",
+            [kind, account, chat, id, sender, detail],
+        )
+    }
+
+    /// Una lettura qualsiasi, per le tabelle che appartengono a un solo modulo.
+    pub fn read<T>(&self, sql: &str, values: impl rusqlite::Params, row: impl FnMut(&rusqlite::Row) -> rusqlite::Result<T>) -> Result<Vec<T>> {
+        let conn = self.db();
+        let mut stmt = conn.prepare_cached(sql)?;
+        Ok(stmt.query_map(values, row)?.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn setting(&self, key: &str) -> Option<String> {
@@ -854,7 +907,10 @@ impl Store {
             }
             found
         };
-        chats.iter().try_for_each(|(chat, id)| self.forget_message(account, chat, id))
+        chats.iter().try_for_each(|(chat, id)| {
+            self.tell("message.deleted", account, chat, id, "", "")?;
+            self.forget_message(account, chat, id)
+        })
     }
 
     pub fn set_quote(&self, account: &str, chat: &str, id: &str, quote: &Msg) -> Result<()> {
@@ -986,7 +1042,7 @@ impl Store {
 
     pub fn remove_account(&self, id: &str) -> Result<()> {
         self.batch(|c| {
-            for table in ["messages", "chats", "names", "reactions", "poll_options", "poll_votes", "queue"] {
+            for table in ["messages", "chats", "names", "reactions", "poll_options", "poll_votes", "queue", "events"] {
                 c.execute(&format!("DELETE FROM {table} WHERE account=?1"), [id])?;
             }
             c.execute("DELETE FROM settings WHERE instr(key, 'wall:' || ?1 || ':')=1", [id])?;

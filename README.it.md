@@ -27,7 +27,8 @@ Un'app leggera per macOS, Windows e Linux che tiene più account WhatsApp e Tele
 - Aggiornamenti dall'app, con un clic
 - Uno sfondo per tutte le chat, o uno diverso per ognuna
 - Trascrizione dei vocali e dettatura, fatte sul tuo computer con [Whisper](https://github.com/ggml-org/whisper.cpp)
-- Server MCP facoltativo: un'AI può leggere le chat WhatsApp e preparare bozze. È spento finché non lo accendi e non può inviare nulla
+- Server MCP facoltativo: un'AI può leggere le chat WhatsApp e preparare bozze. Con un permesso a parte può anche inviare, reagire e modificare. Sono tutti e due spenti finché non li accendi
+- [API locale](docs/api.md) per i tuoi programmi: leggere, inviare e farsi avvisare a ogni messaggio nuovo (guida in inglese). Spenta finché non la accendi
 - Interfaccia in italiano e inglese, chiara e scura
 
 Con account veri collegati usa all'incirca da 110 a 310 MB di memoria su macOS, misurati su un solo Mac Apple silicon. Su Windows e Linux non è stata misurata.

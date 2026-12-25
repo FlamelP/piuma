@@ -27,7 +27,8 @@ A lightweight desktop app for macOS, Windows and Linux that keeps several WhatsA
 - Updates from inside the app, with one click
 - A wallpaper for all chats, or a different one for each
 - Voice message transcription and dictation, done on your computer with [Whisper](https://github.com/ggml-org/whisper.cpp)
-- Optional MCP server that lets an AI read your WhatsApp chats and prepare drafts. It's off by default and can't send anything
+- Optional MCP server that lets an AI read your WhatsApp chats and prepare drafts. With a separate permission it can also send messages, react and edit. Both are off by default
+- [Local API](docs/api.md) for your own programs: read, send and get a webhook for every new message. Off by default
 - Interface in English and Italian, light and dark
 
 With real accounts linked it uses roughly 110 to 310 MB of memory on macOS, measured on one Apple silicon Mac. It hasn't been measured on Windows or Linux.

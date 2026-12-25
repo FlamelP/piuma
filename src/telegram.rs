@@ -689,10 +689,16 @@ impl queue::Carrier for Work {
         store.batch(|c| {
             if let Some((id, date)) = given {
                 // Può essere già arrivato da solo, come succede dopo una riconnessione.
-                c.execute(
+                let moved = c.execute(
                     "UPDATE OR IGNORE messages SET id=?4, ts=?5, status=1 WHERE account=?1 AND chat=?2 AND id=?3",
                     (account, chat, &letter.id, number(id), date),
                 )?;
+                if moved == 0 {
+                    c.execute(
+                        "UPDATE events SET detail=?3 WHERE account=?1 AND chat=?2 AND msg=?4 AND kind='message.sent'",
+                        (account, chat, &letter.id, number(id)),
+                    )?;
+                }
             }
             store::settle(c, account, chat)?;
             c.execute("DELETE FROM messages WHERE account=?1 AND chat=?2 AND id=?3", [account, chat, &letter.id])?;

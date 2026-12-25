@@ -69,12 +69,12 @@ fn telegram(account: &str) -> bool {
 /// I messaggi finiscono in coda e compaiono subito nella chat. Restituisce le azioni che non la riguardano.
 pub fn accept(hub: &Hub, account: &str, action: Action) -> Option<Action> {
     match put(&hub.store, account, &action) {
-        Ok(true) => {
+        Ok(Some(_)) => {
             hub.changed();
             hub.ring();
             None
         }
-        Ok(false) => Some(action),
+        Ok(None) => Some(action),
         Err(e) => {
             hub.notify(Notice::Failed(tf!("Messaggio non inviato: {e:#}", "Message not sent: {e:#}")));
             None
@@ -82,15 +82,28 @@ pub fn accept(hub: &Hub, account: &str, action: Action) -> Option<Action> {
     }
 }
 
-fn put(store: &Store, account: &str, action: &Action) -> Result<bool> {
-    match action {
-        Action::Retry { chat, id } => retry(store, account, chat, id)?,
+/// Come `accept`, per chi vuole sapere il numero del messaggio.
+pub fn send(hub: &Hub, account: &str, action: &Action) -> Result<String> {
+    let id = put(&hub.store, account, action)?.context(t!("non è un messaggio", "not a message"))?;
+    hub.changed();
+    hub.ring();
+    Ok(id)
+}
+
+/// Il numero del messaggio, oppure niente se l'azione non riguarda la coda.
+fn put(store: &Store, account: &str, action: &Action) -> Result<Option<String>> {
+    Ok(Some(match action {
+        Action::Retry { chat, id } => {
+            retry(store, account, chat, id)?;
+            id.clone()
+        }
         // Un messaggio mai partito esiste solo qui.
         Action::DeleteForMe { chat, id } if store.message(account, chat, id).is_some_and(|m| m.from_me && m.status <= delivery::PENDING) => {
-            store.forget_message(account, chat, id)?
+            store.forget_message(account, chat, id)?;
+            id.clone()
         }
         _ => {
-            let Some((chat, mut msg, quote)) = sketch(store, account, action) else { return Ok(false) };
+            let Some((chat, mut msg, quote)) = sketch(store, account, action) else { return Ok(None) };
             msg.id = if telegram(account) {
                 format!("{PLACE}{}", jiff::Timestamp::now().as_nanosecond())
             } else {
@@ -108,9 +121,9 @@ fn put(store: &Store, account: &str, action: &Action) -> Result<bool> {
                 store::put_message(c, account, &chat, &msg, false)?;
                 enqueue(c, account, &chat, &msg.id, &packed)
             })?;
+            msg.id
         }
-    }
-    Ok(true)
+    }))
 }
 
 /// Il posto provvisorio di un messaggio di Telegram, finché il server non gli dà il suo numero.

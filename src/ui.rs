@@ -17,6 +17,8 @@ pub mod theme;
 mod wall;
 mod wide;
 
+pub use chat::{address, editable};
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -93,6 +95,8 @@ struct Form {
     chosen: Vec<String>,
     editing: Option<(&'static str, String)>,
     confirm: Option<&'static str>,
+    /// L'indirizzo da aggiungere ai richiami dell'API.
+    hook: String,
     /// Sezioni aperte per intero nelle informazioni.
     wide: Vec<&'static str>,
 }
@@ -505,6 +509,15 @@ impl App {
             "stati" => self.view = View::Statuses(wa),
             "account" => self.view = View::Account(wa),
             "impostazioni" => self.view = View::General,
+            "api" => {
+                self.view = View::General;
+                for key in [crate::mcp::ENABLED, crate::mcp::WRITES, crate::api::ENABLED] {
+                    let _ = self.hub.store.set_setting(key, "1");
+                }
+                let _ = crate::api::add_hook(&self.hub.store, "http://localhost:3000/piuma", &[]);
+                let _ = crate::api::add_hook(&self.hub.store, "https://example.com/hooks/piuma", &[]);
+                let _ = self.hub.store.run("UPDATE hooks SET error='timeout: global' WHERE url LIKE 'https%'", []);
+            }
             "aggiornamento" => self.hub.update.set(update::State::Ready(update::Release::sample())),
             "aggiornamento-corso" => {
                 self.view = View::General;
