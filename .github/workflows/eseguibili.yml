@@ -215,7 +215,11 @@ jobs:
           mkdir -p target/dmg
           mv target/nuova/Piuma.app target/dmg/
           ln -s /Applications target/dmg/Applications
-          hdiutil create -volname Piuma -srcfolder target/dmg -format UDZO -ov target/Piuma-mac.dmg
+          # Da solo hdiutil a volte sceglie un disco troppo piccolo. Il margine è vuoto e si comprime.
+          df -h . | tail -1
+          spazio=$(( $(du -sm target/dmg | cut -f1) + 50 ))
+          hdiutil create -volname Piuma -srcfolder target/dmg -size "${spazio}m" -format UDZO -ov target/Piuma-mac.dmg
+          hdiutil verify target/Piuma-mac.dmg
       - uses: actions/upload-artifact@v7
         with: { name: mac, path: target/Piuma-mac.dmg, if-no-files-found: error }
 
