@@ -14,6 +14,7 @@ use super::theme::{Theme, bold, bold_font, icon_button, line, primary};
 use super::{App, PAGE, Panel, View, day, local, open_file, text};
 use crate::actions::Action;
 use crate::giphy;
+use crate::scribe::Work;
 use crate::audio::{Player, Recorder};
 use crate::hub::{EVERYONE, Live, Member};
 use crate::video::Clip;
@@ -166,6 +167,7 @@ impl App {
         // Foto e nome al centro, uno sotto l'altro; il nome apre le informazioni.
         let circle = Rect::from_center_size(pos2(area.center().x, area.top() + 20.0), vec2(40.0, 40.0));
         self.portrait(ui, circle, &chat.account, &chat.id, &chat.title);
+        self.enlargeable(ui, circle, Id::unique("foto-testata"), &chat.account, &chat.id, &chat.title);
         let one_line = |text: &str, font: FontId, color: Color32, width: f32| {
             let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
             job.wrap = egui::text::TextWrapping::truncate_at_width(width);
@@ -376,8 +378,9 @@ impl App {
             },
             Wish::Speed => self.next_speed(),
             Wish::Transcribe(msg) => {
-                if self.can_transcribe() {
-                    crate::scribe::message(self.hub.clone(), chat.account.clone(), chat.id.clone(), msg.id.clone(), PathBuf::from(&msg.file));
+                let work = Work::Message { account: chat.account.clone(), chat: chat.id.clone(), id: msg.id.clone(), file: PathBuf::from(&msg.file) };
+                if self.can_transcribe(Some(&work)) {
+                    crate::scribe::start(self.hub.clone(), work);
                 }
             }
             Wish::Save(msg) => self.save(&chat.account, &chat.id, &chat.title, &msg),
@@ -525,7 +528,11 @@ impl App {
             let place = Rect::from_min_max(pos2(time.right() + 8.0, rect.bottom() - 18.0), pos2(time.right() + 88.0, rect.bottom() + 2.0));
             let write = ui.interact(place, ui.scope_id().with("trascrivi"), if working { Sense::hover() } else { Sense::click() });
             let color = if write.hovered() || write.has_focus() { ink } else { soft };
-            let text = if working { t!("Trascrivo…", "Transcribing…") } else { t!("Trascrivi", "Transcribe") };
+            let text = match self.hub.scribe.downloading().filter(|_| working) {
+                Some(done) => tf!("Preparo: {done}%", "Setting up: {done}%"),
+                None if working => t!("Trascrivo…", "Transcribing…").into(),
+                None => t!("Trascrivi", "Transcribe").to_string(),
+            };
             let drawn = ui.painter().text(pos2(place.left(), rect.bottom()), egui::Align2::LEFT_BOTTOM, text, FontId::proportional(12.0), color);
             if !working {
                 ui.painter().hline(drawn.x_range(), drawn.bottom() - 1.0, egui::Stroke::new(1.0, color.gamma_multiply(0.6)));
@@ -1203,6 +1210,7 @@ impl App {
         if faces && !mine && ends {
             let face = Rect::from_min_size(pos2(area.left() - 38.0, rect.bottom() - 30.0), vec2(30.0, 30.0));
             self.face(ui, face, &chat.account, &msg.sender, &msg.sender_name);
+            self.enlargeable(ui, face, Id::unique(("foto-di", &msg.id)), &chat.account, &msg.sender, &msg.sender_name);
         }
         if !msg.deleted {
             let response = match inner_response {
@@ -1336,6 +1344,8 @@ impl App {
                 let (space, response) = ui.allocate_exact_size(vec2(width, height - 4.0 - if flush { 4.0 } else { 0.0 }), Sense::click());
                 let rect = Rect::from_min_max(pos2(space.left() - 9.0, space.top() - if flush { 4.0 } else { 0.0 }), pos2(space.right() + 9.0, space.bottom() + 4.0));
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, msg.kind.label()));
+                // L'immagine prende i clic al posto della bolla: il menu va messo anche qui, e così sotto.
+                response.context_menu(|ui| message_menu(ui, chat, msg, wishes));
                 match picture {
                     // Non ancora scaricata: si vede la miniatura arrivata con il messaggio.
                     Ok(Some(texture)) if !here => {
@@ -1375,10 +1385,11 @@ impl App {
                         let size = texture.resolution_vec2();
                         let scale = (width / size.x).min(340.0 / size.y).min(1.0);
                         let image = egui::Image::new(&texture).fit_to_exact_size(size * scale).corner_radius(9).sense(Sense::click());
-                        ui.add(image.alt_text(msg.kind.label()));
+                        ui.add(image.alt_text(msg.kind.label())).context_menu(|ui| message_menu(ui, chat, msg, wishes));
                     }
                     other => {
                         let (rect, response) = ui.allocate_exact_size(vec2(width, width), Sense::click());
+                        response.context_menu(|ui| message_menu(ui, chat, msg, wishes));
                         ui.painter().rect_filled(rect, 9.0, ink.gamma_multiply(0.07));
                         let text = match other {
                             Err(()) => t!("Immagine non leggibile", "Couldn't read the image"),
@@ -1401,6 +1412,7 @@ impl App {
                 let rect = Rect::from_min_max(space.min - vec2(9.0, 0.0), space.max + vec2(9.0, 4.0));
                 paint_cropped(ui, &texture, rect, 14);
                 badge(ui, rect, &response, if here { icon::PLAY } else { icon::DOWNLOAD_SIMPLE });
+                response.context_menu(|ui| message_menu(ui, chat, msg, wishes));
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, if here { t!("Guarda il video", "Watch the video") } else { t!("Scarica il video", "Download the video") }));
                 if response.clicked() {
                     if here {
@@ -1419,6 +1431,7 @@ impl App {
                 };
                 let name = if msg.kind == Kind::Document && !msg.text.is_empty() { msg.text.as_str() } else { msg.kind.label() };
                 let (rect, response) = ui.allocate_exact_size(vec2(width, 44.0), Sense::click());
+                response.context_menu(|ui| message_menu(ui, chat, msg, wishes));
                 let shade = if response.hovered() || response.has_focus() { 0.24 } else { 0.13 };
                 let at = pos2(rect.left() + 19.0, rect.center().y);
                 ui.painter().circle_filled(at, 19.0, ink.gamma_multiply(shade));
@@ -1974,13 +1987,17 @@ impl App {
 
     /// Dettato: la registrazione diventa testo nel campo, da rileggere prima di inviare.
     fn dictate(&mut self, chat: &ChatRow) {
-        if !self.can_transcribe() {
+        if !self.can_transcribe(None) {
             return;
         }
+        self.dictated(chat);
+    }
+
+    pub(super) fn dictated(&mut self, chat: &ChatRow) {
         let Some(recorder) = self.recorder.take() else { return };
         let path = std::env::temp_dir().join(format!("piuma-dettato-{}.ogg", jiff::Timestamp::now().as_millisecond()));
         match recorder.finish(path) {
-            Ok(voice) => crate::scribe::dictate(self.hub.clone(), chat.account.clone(), chat.id.clone(), voice.path),
+            Ok(voice) => crate::scribe::start(self.hub.clone(), Work::Dictation { account: chat.account.clone(), chat: chat.id.clone(), file: voice.path }),
             Err(e) => self.fail(format!("{e:#}")),
         }
     }

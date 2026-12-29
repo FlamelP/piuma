@@ -169,18 +169,27 @@ impl App {
                     }
                     return;
                 }
-                let title = match (&self.filter, self.section) {
+                let mut title = match (&self.filter, self.section) {
                     (Some(id), _) => self.label(id).to_string(),
                     (_, Section::Archived) => t!("Archivio", "Archive").into(),
                     (_, Section::Channels) => t!("Canali", "Channels").into(),
                     _ => t!("Tutte le chat", "All chats").into(),
                 };
-                let width = ui.available_width() - 72.0;
+                if self.only_unread {
+                    let everything = self.filter.is_none() && self.section == Section::Chats;
+                    title = if everything { t!("Da leggere", "Unread").into() } else { tf!("{title}, da leggere", "{title}, unread") };
+                }
+                let width = ui.available_width() - 108.0;
                 ui.allocate_ui_with_layout(vec2(width, 32.0), Layout::left_to_right(Align::Center), |ui| {
                     ui.set_width(width);
                     ui.add_space(4.0);
                     ui.add(egui::Label::new(bold(title, 15.0)).truncate());
                 });
+                let name = if self.only_unread { t!("Mostra tutte le chat", "Show all chats") } else { t!("Mostra solo quelle da leggere", "Show unread only") };
+                if theme::toggle_button(ui, icon::FUNNEL_SIMPLE, name, self.only_unread).clicked() {
+                    self.only_unread = !self.only_unread;
+                    dirty = true;
+                }
                 if icon_button(ui, icon::MAGNIFYING_GLASS, t!("Cerca (Cmd F)", "Search (Cmd F)")).clicked() {
                     self.searching = true;
                     ui.memory_mut(|m| m.request_focus(search_id()));
@@ -195,7 +204,14 @@ impl App {
         }
 
         if self.chats.is_empty() {
+            let mut everything = false;
             Frame::new().inner_margin(16).show(ui, |ui| {
+                if self.only_unread && self.search.is_empty() && !self.accounts.is_empty() {
+                    ui.weak(t!("Hai letto tutto.", "You're all caught up."));
+                    ui.add_space(6.0);
+                    everything = ui.button(t!("Mostra tutte le chat", "Show all chats")).clicked();
+                    return;
+                }
                 ui.weak(match (self.search.is_empty(), self.section) {
                     (false, _) => t!("Nessuna chat con questo nome. Per scrivere a un numero nuovo usa la matita.", "No chat with this name. To write to a new number, use the pencil."),
                     _ if self.accounts.is_empty() => t!("Aggiungi un account con il più, nella barra a sinistra.", "Add an account with the plus in the left bar."),
@@ -204,6 +220,10 @@ impl App {
                     _ => t!("Le chat compaiono appena arrivano dal telefono.", "Chats appear as soon as they arrive from your phone."),
                 });
             });
+            if everything {
+                self.only_unread = false;
+                self.reload();
+            }
             self.only_everywhere(ui);
             return;
         }
@@ -244,6 +264,8 @@ impl App {
         // L'archivio mette già in testa le chat fissate: qui diventano la griglia in alto.
         let grid = if self.search.is_empty() { chats.iter().take_while(|c| c.pinned).count() } else { 0 };
         let (pinned, rest) = chats.split_at(grid);
+        // Con l'elenco filtrato non si riordina: le fissate nascoste perderebbero il posto.
+        let movable = !self.only_unread;
         ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, viewport| {
             let width = ui.available_width();
             let origin = ui.max_rect().min;
@@ -252,14 +274,14 @@ impl App {
             ui.allocate_space(vec2(width, total));
             let mut show = |app: &mut Self, ui: &mut Ui, chat: &ChatRow, rect: Rect, small: bool, step: &mut i32| {
                 let id = Id::unique(("riga", &chat.account, &chat.id));
-                let response = ui.interact(rect, id, if small { Sense::click_and_drag() } else { Sense::click() });
+                let response = ui.interact(rect, id, if small && movable { Sense::click_and_drag() } else { Sense::click() });
                 app.paint_chat(ui, chat, rect, &response, small);
                 if response.clicked() {
                     open = Some(chat.clone());
                 }
                 response.context_menu(|ui| {
                     // Le stesse mosse del trascinamento, per chi usa la tastiera.
-                    if small {
+                    if small && movable {
                         for (text, by) in [(t!("Sposta prima", "Move left"), -1), (t!("Sposta dopo", "Move right"), 1)] {
                             if ui.button(text).clicked() {
                                 *step = by;
@@ -440,13 +462,29 @@ impl App {
         self.photo_or(ui, rect, account, person, name, Theme::face(if name.is_empty() { person } else { name }));
     }
 
+    /// Un clic sulla foto la apre grande. Dove ci sono solo le iniziali non succede niente.
+    pub(super) fn enlargeable(&mut self, ui: &Ui, rect: Rect, id: Id, account: &str, person: &str, name: &str) {
+        let Some(small) = actions::picture_path(&self.hub, account, person).ok().filter(|path| path.exists()) else { return };
+        let response = ui.interact(rect, id, Sense::click());
+        if response.hovered() || response.has_focus() {
+            ui.painter().circle_stroke(rect.center(), rect.height() / 2.0 + 2.0, egui::Stroke::new(2.0, Theme::of(ui).soft));
+        }
+        let label = t!("Ingrandisci la foto del profilo", "Enlarge the profile photo");
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        if response.on_hover_cursor(egui::CursorIcon::ZoomIn).on_hover_text(label).clicked() {
+            self.photo = Some(small.to_string_lossy().into_owned());
+            self.likeness = Some((account.into(), person.into(), name.into()));
+            self.act(account, Action::Picture { chat: person.into(), large: true });
+        }
+    }
+
     fn photo_or(&mut self, ui: &Ui, rect: Rect, account: &str, id: &str, name: &str, color: Color32) {
         let stored = actions::picture_path(&self.hub, account, id).ok().filter(|path| path.exists());
         // Le foto si chiedono una volta, e solo per chi compare davvero a schermo.
         let has_photo = id.ends_with("@s.whatsapp.net") || id.ends_with("@g.us") || id.parse::<i64>().is_ok();
         let online = matches!(self.hub.status(account), Some(Status::Online));
         if stored.is_none() && has_photo && online && self.requested.insert(format!("foto {account} {id}")) {
-            self.act(account, Action::Picture { chat: id.into() });
+            self.act(account, Action::Picture { chat: id.into(), large: false });
         }
         if let Some(path) = stored
             && let Ok(Some(texture)) = self.pictures.get(ui.ctx(), &path.to_string_lossy(), 128)

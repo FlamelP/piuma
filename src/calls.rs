@@ -284,6 +284,12 @@ fn explain(error: &str) -> String {
     if error.contains("error 427") {
         return t!("WhatsApp non ha ancora attivato le chiamate di gruppo dai computer per questo account. Prova \"Chiama con un link\", oppure parti dal telefono", "WhatsApp hasn't turned on group calls from computers for this account yet. Try \"Call with a link\", or start from your phone").into();
     }
+    if error.contains("no resolvable devices") || error.contains("no known LID") {
+        return t!("WhatsApp non ha dato i dispositivi di questa persona. Mandale un messaggio, poi richiama", "WhatsApp didn't share this person's devices. Send them a message, then call again").into();
+    }
+    if error.contains("463") {
+        return t!("WhatsApp non accetta ancora chiamate da qui verso questa persona. Mandale un messaggio o aspetta che ti scriva, poi richiama", "WhatsApp doesn't accept calls from here to this person yet. Send them a message or wait for one, then call again").into();
+    }
     error.into()
 }
 
@@ -396,7 +402,7 @@ async fn follow(hub: &Arc<Hub>, account: &str, number: u64, handle: CallHandle, 
             () = handle.wait_ended() => break,
             () = &mut deadline, if hub.calls.current().is_some_and(|c| c.number == number && c.since.is_none() && !c.link) => {
                 handle.terminate().await;
-                trouble = Some(t!("Nessuna risposta", "No answer"));
+                trouble = Some(t!("Nessuna risposta", "No answer").to_string());
                 break;
             }
             event = async {
@@ -459,9 +465,15 @@ async fn follow(hub: &Arc<Hub>, account: &str, number: u64, handle: CallHandle, 
                 hub.calls.change(number, |c| c.people = people);
                 hub.changed();
             }
-            Some(CallEvent::RelayAllocateFailed(_) | CallEvent::RelayAllocateTimedOut | CallEvent::MediaSetupFailed(_) | CallEvent::RelayReconnectTimedOut) => {
+            // Il motivo lo dice WhatsApp, per esempio che non accetta la chiamata: senza, non si capisce che cosa fare.
+            Some(CallEvent::MediaSetupFailed(reason)) => {
                 handle.terminate().await;
-                trouble = Some(t!("La chiamata è caduta: il collegamento non riesce", "The call dropped: couldn't connect"));
+                trouble = Some(tf!("Chiamata non riuscita: {}", "Call failed: {}", explain(&reason)));
+                break;
+            }
+            Some(CallEvent::RelayAllocateFailed(_) | CallEvent::RelayAllocateTimedOut | CallEvent::RelayReconnectTimedOut) => {
+                handle.terminate().await;
+                trouble = Some(t!("La chiamata è caduta: il collegamento non riesce", "The call dropped: couldn't connect").to_string());
                 break;
             }
             Some(_) => {}

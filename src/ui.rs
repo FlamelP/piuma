@@ -40,6 +40,7 @@ use crate::store::{Account, ChatRow, Kind, Msg, Network, Reader, Section, Shelf}
 use crate::telegram::{self, Command};
 use crate::update;
 use crate::film::Film;
+use crate::scribe::Work;
 use crate::preview::Previews;
 use crate::video::Clip;
 use crate::whatsapp::{self, LinkCard, Sticker};
@@ -148,6 +149,14 @@ pub struct App {
     emoji_search: String,
     /// Il video aperto a tutta finestra.
     film: Option<Film>,
+    /// Di chi è la foto del profilo aperta a tutta finestra: account, chat e nome.
+    likeness: Option<(String, String, String)>,
+    /// Quanto è ingrandita la foto aperta, e di quanto è spostata dal centro.
+    zoom: (f32, egui::Vec2),
+    /// Nell'elenco solo le chat con messaggi da leggere.
+    only_unread: bool,
+    /// Si è chiesta una trascrizione senza il modello: si propone di scaricarlo. `None` dentro vuol dire un dettato.
+    offer_whisper: Option<Option<Work>>,
     /// Il video che si sta scaricando per guardarlo.
     awaited: Option<String>,
     previews: Previews,
@@ -269,6 +278,10 @@ impl App {
             live: HashMap::new(),
             emoji_search: String::new(),
             film: None,
+            likeness: None,
+            zoom: NO_ZOOM,
+            only_unread: false,
+            offer_whisper: None,
             awaited: None,
             previews: Previews::default(),
             typed_link: None,
@@ -352,6 +365,23 @@ impl App {
                 if let Some(chat) = self.chats.iter().find(|c| c.is_group()).cloned() {
                     self.open_chat(chat);
                 }
+            }
+            "ritratto" | "da-leggere" | "whisper" => {
+                if let Some(chat) = self.chats.iter().find(|c| c.title == "Anna Rossi").cloned() {
+                    if let Ok(path) = actions::picture_path(&self.hub, &chat.account, &chat.id) {
+                        let _ = std::fs::copy(std::env::temp_dir().join("piuma-demo.jpg"), &path);
+                        if scene == "ritratto" {
+                            self.photo = Some(path.to_string_lossy().into_owned());
+                            self.likeness = Some((chat.account.clone(), chat.id.clone(), chat.title.clone()));
+                        }
+                    }
+                    self.open_chat(chat);
+                }
+                if scene == "whisper" {
+                    self.offer_whisper = Some(None);
+                }
+                self.only_unread = scene == "da-leggere";
+                self.reload();
             }
             "film" => {
                 let folder = std::env::temp_dir();
@@ -684,7 +714,13 @@ impl App {
     }
 
     fn reload(&mut self) {
-        match self.hub.store.chats(self.filter.as_deref(), self.search.trim(), self.section, 1000) {
+        let found = if self.only_unread && self.search.trim().is_empty() {
+            let open = self.open.as_ref().map(|o| (o.account.as_str(), o.id.as_str()));
+            self.hub.store.unread_chats(self.filter.as_deref(), self.section, 1000, open)
+        } else {
+            self.hub.store.chats(self.filter.as_deref(), self.search.trim(), self.section, 1000)
+        };
+        match found {
             Ok(chats) => self.chats = chats,
             Err(e) => self.fail(tf!("Archivio non leggibile: {e}", "Couldn't read the archive: {e}")),
         }
@@ -722,12 +758,18 @@ impl App {
         self.toast = Some(Toast { text: tf!("Un'AI ha preparato una bozza per {}", "An AI prepared a draft for {}", row.title), failed: false, since: Instant::now() });
     }
 
-    /// Whisper è pronto? Se no si va dove si può scaricare il modello.
-    fn can_transcribe(&mut self) -> bool {
-        let ready = crate::scribe::installed() && crate::scribe::ready(&self.hub.dir);
-        if !ready {
+    /// Whisper è pronto? Se manca solo il modello si propone di scaricarlo, e poi si continua da qui.
+    fn can_transcribe(&mut self, work: Option<&Work>) -> bool {
+        let installed = crate::scribe::installed();
+        let ready = installed && crate::scribe::ready(&self.hub.dir);
+        if !ready && self.hub.scribe.downloading().is_some() {
+            return true;
+        }
+        if !ready && installed {
+            self.offer_whisper = Some(work.cloned());
+        } else if !ready {
             self.view = View::General;
-            self.fail(t!("Prima serve il modello di Whisper: si scarica da qui, sotto Trascrizione", "Whisper's model is needed first: download it here, under Transcription").into());
+            self.fail(t!("In questa copia di Piuma manca whisper-cli: guarda qui, sotto Trascrizione", "This copy of Piuma is missing whisper-cli: see Transcription here").into());
         }
         ready
     }
@@ -817,7 +859,7 @@ impl App {
             self.act(&chat.account, Action::Open { chat: chat.id.clone() });
         }
         if self.requested.insert(format!("foto {} {}", chat.account, chat.id)) {
-            self.act(&chat.account, Action::Picture { chat: chat.id.clone() });
+            self.act(&chat.account, Action::Picture { chat: chat.id.clone(), large: false });
         }
         self.input = self.hub.store.chat(&chat.account, &chat.id).map(|c| c.draft).unwrap_or_default();
         self.open = Some(chat);
@@ -925,7 +967,9 @@ impl App {
             self.open_chat(self.chats[next].clone());
         }
         if key(ui, Modifiers::NONE, Key::Escape) {
-            if self.once.is_some() || self.photo.is_some() {
+            if self.offer_whisper.take().is_some() {
+                // Si è cambiata idea: la registrazione resta com'è.
+            } else if self.once.is_some() || self.photo.is_some() {
                 self.close_viewer();
             } else if let Some(start) = self.emoji_list.take() {
                 self.emoji_closed = Some(start);
@@ -941,9 +985,46 @@ impl App {
         }
     }
 
+    /// Un clic solo: scarica il modello e poi fa quello che si era chiesto.
+    fn whisper_offer(&mut self, ui: &mut Ui) {
+        let Some(work) = self.offer_whisper.clone() else { return };
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::unique("offerta-whisper")).show(ui.ctx(), |ui| {
+            ui.set_width(340.0);
+            ui.label(theme::bold(t!("Attivare la trascrizione?", "Turn on transcription?"), 16.0));
+            ui.add_space(6.0);
+            ui.label(crate::scribe::pitch());
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let go = if work.is_some() { t!("Scarica e trascrivi", "Download and transcribe") } else { t!("Scarica e scrivi il dettato", "Download and write it down") };
+                if ui.button(go).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button(t!("Non ora", "Not now")).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if answer.is_none() && modal.should_close() {
+            answer = Some(false);
+        }
+        let Some(yes) = answer else { return };
+        self.offer_whisper = None;
+        if yes {
+            crate::scribe::fetch(self.hub.clone());
+            match (work, self.open.clone()) {
+                (Some(work), _) => crate::scribe::start(self.hub.clone(), work),
+                (None, Some(chat)) => self.dictated(&chat),
+                _ => {}
+            }
+        }
+    }
+
     /// La chiusura cancella il file da vedere una volta.
     fn close_viewer(&mut self) {
         self.photo = None;
+        self.likeness = None;
+        self.zoom = NO_ZOOM;
         self.film = None;
         self.film_chat = None;
         if let Some((path, _)) = self.once.take() {
@@ -961,6 +1042,16 @@ impl App {
         }
     }
 
+    /// Le foto del profilo tengono lo stesso nome quando cambiano: conta anche quando sono state scritte.
+    fn look(&mut self, ctx: &egui::Context, path: &str, changing: bool) -> Option<egui::TextureHandle> {
+        if !changing {
+            return self.pictures.get(ctx, path, 1600).ok().flatten();
+        }
+        let written = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+        let file = path.to_string();
+        self.pictures.load(ctx, format!("{written:?} {path}"), move || pictures::decode(&file, 1600)).ok().flatten()
+    }
+
     fn viewer(&mut self, ui: &mut Ui) {
         let path = match (&self.once, &self.photo) {
             (Some((path, _)), _) => path.to_string_lossy().into_owned(),
@@ -971,44 +1062,100 @@ impl App {
             self.cinema(ui, &path);
             return;
         }
+        // Di un profilo si vede subito la foto piccola, poi quella grande appena arriva.
+        let likeness = self.likeness.clone().filter(|_| self.once.is_none());
+        let large = likeness.as_ref().and_then(|(account, id, _)| crate::actions::portrait_path(&self.hub, account, id).ok()).filter(|p| p.exists());
+        let small = path.clone();
+        let path = large.map_or(path, |p| p.to_string_lossy().into_owned());
         let screen = ui.ctx().content_rect();
         let response = egui::Area::new(egui::Id::unique("viewer")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ui.ctx(), |ui| {
-            let response = ui.allocate_rect(screen, egui::Sense::click());
+            let response = ui.allocate_rect(screen, egui::Sense::click_and_drag());
             ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(225));
-            if let Ok(Some(texture)) = self.pictures.get(ui.ctx(), &path, 1600) {
+            let mut inside = false;
+            let mut texture = self.look(ui.ctx(), &path, likeness.is_some());
+            // Da vicino serve l'immagine intera, non quella ridotta per lo schermo.
+            if self.zoom.0 > 1.1
+                && likeness.is_none()
+                && let Ok(Some(whole)) = self.pictures.get(ui.ctx(), &path, 4096)
+            {
+                texture = Some(whole);
+            }
+            if texture.is_none() && likeness.is_some() {
+                texture = self.look(ui.ctx(), &small, true);
+            }
+            if let Some(texture) = texture {
                 let room = screen.shrink(48.0).size();
                 let size = texture.resolution_vec2();
-                let scale = (room.x / size.x).min(room.y / size.y).min(1.0);
-                let rect = egui::Rect::from_center_size(screen.center(), size * scale);
+                // La foto piccola si allarga fin dove arriverà quella grande, così non salta.
+                let most = if likeness.is_some() { 640.0 / size.x.max(size.y) } else { 1.0 };
+                // Conta la grandezza a cui si vede ferma: l'immagine intera non deve cambiare misura.
+                let whole = if likeness.is_none() { (1600.0 / size.x.max(size.y)).min(1.0) } else { 1.0 };
+                let scale = (room.x / size.x).min(room.y / size.y).min(most).min(whole);
+                let still = size * scale;
+                let pointer = ui.input(|i| i.pointer.hover_pos());
+                inside = pointer.is_some_and(|p| egui::Rect::from_center_size(screen.center() + self.zoom.1, still * self.zoom.0).contains(p));
+                let at = pointer.unwrap_or(screen.center()) - screen.center();
+                let (pinch, wheel) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta().y));
+                let by = pinch * if pinch == 1.0 { (wheel * 0.004).exp() } else { 1.0 };
+                if response.contains_pointer() && by != 1.0 {
+                    self.zoom = closer(self.zoom, by, at);
+                }
+                if response.clicked() && inside {
+                    self.zoom = if self.zoom.0 > 1.01 { NO_ZOOM } else { closer(self.zoom, 2.5, at) };
+                }
+                if response.dragged() {
+                    self.zoom.1 += response.drag_delta();
+                }
+                // Trascinandola non si perde: un bordo arriva al massimo dove stava lo schermo.
+                let spare = ((still * self.zoom.0 - screen.size()) / 2.0).max(egui::Vec2::ZERO);
+                self.zoom.1 = self.zoom.1.clamp(-spare, spare);
+                if inside {
+                    ui.ctx().set_cursor_icon(match self.zoom.0 > 1.01 {
+                        true if response.dragged() => egui::CursorIcon::Grabbing,
+                        true => egui::CursorIcon::ZoomOut,
+                        false => egui::CursorIcon::ZoomIn,
+                    });
+                }
+                let rect = egui::Rect::from_center_size(screen.center() + self.zoom.1, still * self.zoom.0);
                 egui::Image::new(&texture).paint_at(ui, rect);
             }
-            let hint = if self.once.is_some() { t!("Clic per chiudere: poi non si potrà più riaprire", "Click to close: you won't be able to open it again") } else { t!("Clic per chiudere", "Click to close") };
+            if let Some((_, _, name)) = &likeness {
+                ui.painter().text(screen.center_top() + egui::vec2(0.0, 28.0), Align2::CENTER_CENTER, name, theme::bold_font(16.0), Color32::WHITE);
+            }
+            let hint = match self.once.is_some() {
+                _ if self.zoom.0 > 1.01 => "",
+                true => t!("Clic sulla foto per ingrandirla. Se la chiudi non potrai più riaprirla", "Click the photo to zoom in. Once closed, you can't open it again"),
+                false => t!("Clic sulla foto per ingrandirla, fuori per chiudere", "Click the photo to zoom in, outside to close"),
+            };
             let at = screen.center_bottom() - egui::vec2(0.0, 20.0);
             ui.painter().text(at, Align2::CENTER_CENTER, hint, egui::FontId::proportional(13.0), Color32::WHITE);
-            let mut asked = (false, false);
-            if self.once.is_none() {
+            let mut asked = (false, false, false);
+            {
                 let corner = egui::Rect::from_min_size(screen.right_top() + egui::vec2(-128.0, 12.0), egui::vec2(116.0, 32.0));
                 let mut tools = ui.new_child(egui::UiBuilder::new().max_rect(corner).layout(egui::Layout::right_to_left(egui::Align::Center)));
                 let shade = Some(Color32::from_white_alpha(40));
                 if theme::icon_button_on(&mut tools, icon::X, t!("Chiudi (Esc)", "Close (Esc)"), Color32::WHITE, shade).clicked() {
-                    self.photo = None;
+                    asked.2 = true;
+                }
+                if self.once.is_some() {
+                    return (response.clicked() && !inside, asked);
                 }
                 asked.0 = theme::icon_button_on(&mut tools, icon::DOWNLOAD_SIMPLE, t!("Salva in Download", "Save to Downloads"), Color32::WHITE, shade).clicked();
                 asked.1 = theme::icon_button_on(&mut tools, icon::COPY, t!("Copia l'immagine", "Copy image"), Color32::WHITE, shade).clicked();
             }
-            (response, asked)
+            (response.clicked() && !inside, asked)
         });
-        let (area, (save, copy)) = response.inner;
+        let (outside, (save, copy, close)) = response.inner;
         if save {
             let known = self.messages.iter().chain(self.shelves.values().flat_map(|s| &s.2)).find(|m| m.file == path);
-            let title = self.open.as_ref().map_or(t!("Foto", "Photo"), |c| &c.title);
+            let title = likeness.as_ref().map(|l| &*l.2).or(self.open.as_ref().map(|c| &*c.title)).unwrap_or(t!("Foto", "Photo"));
             let name = known.map_or_else(|| tf!("Foto {}", "Photo {}", local(Timestamp::now().as_second(), "%Y-%m-%d %H.%M")), |m| saved_name(title, m));
             self.save_file(PathBuf::from(&path), Kind::Image, name);
         }
         if copy {
             self.copy_image(ui.ctx(), &path);
         }
-        if area.clicked() {
+        if outside || close {
             self.close_viewer();
         }
     }
@@ -1276,10 +1423,20 @@ impl App {
             }
         });
         self.viewer(ui);
+        self.whisper_offer(ui);
         self.call_card(ui);
         self.toast(ui);
         self.capture(&ui.ctx().clone());
     }
+}
+
+/// Quanto è ingrandita una foto appena aperta: per niente, e al centro.
+const NO_ZOOM: (f32, egui::Vec2) = (1.0, egui::Vec2::ZERO);
+
+/// Ingrandisce tenendo fermo il punto sotto il puntatore. `at` è la sua distanza dal centro dello schermo.
+fn closer((zoom, shift): (f32, egui::Vec2), by: f32, at: egui::Vec2) -> (f32, egui::Vec2) {
+    let new = (zoom * by).clamp(1.0, 8.0);
+    (new, at - (at - shift) * (new / zoom))
 }
 
 impl eframe::App for App {
@@ -1635,6 +1792,82 @@ mod tests {
             assert!(place(&b).left() >= 0.0 && place(&b).top() >= 0.0, "{scene}: {:?}", place(&b));
             b.ctx.memory_mut(|m| m.reset_areas());
         }
+    }
+
+    #[test]
+    fn il_tasto_destro_su_una_foto_apre_il_menu() {
+        let mut b = Bench::new();
+        let account = b.app.open.clone().unwrap().account;
+        // Una chat con una foto e basta: se si apre un menu, l'ha aperto la foto.
+        let file = std::env::temp_dir().join("piuma-demo.jpg").to_string_lossy().into_owned();
+        let photo = Msg { id: "FOTO".into(), ts: 100, sender: "39000@s.whatsapp.net".into(), kind: Kind::Image, file, status: 2, ..Default::default() };
+        b.app.hub.store.put_message(&account, "39000@s.whatsapp.net", &photo, false).unwrap();
+        let chat = b.app.hub.store.chat(&account, "39000@s.whatsapp.net").unwrap();
+        b.app.open_chat(chat);
+        for _ in 0..30 {
+            // Le immagini si caricano in un altro thread.
+            std::thread::sleep(Duration::from_millis(15));
+            b.frames(1);
+        }
+        let screen = b.ctx.content_rect();
+        let mut opened = 0;
+        for step in 0..14 {
+            let pos = pos2(screen.left() + 480.0, screen.bottom() - 90.0 - 40.0 * step as f32);
+            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+            b.send(vec![Event::PointerMoved(pos)], Modifiers::NONE);
+            b.send(vec![button(true)], Modifiers::NONE);
+            b.send(vec![button(false)], Modifiers::NONE);
+            b.frames(2);
+            opened += i32::from(egui::Popup::is_any_open(&b.ctx));
+            egui::Popup::close_all(&b.ctx);
+            b.frames(1);
+        }
+        assert!(opened >= 3, "aperto {opened} volte");
+    }
+
+    #[test]
+    fn ingrandendo_resta_fermo_il_punto_sotto_il_puntatore() {
+        let at = vec2(100.0, -40.0);
+        let (zoom, shift) = closer(NO_ZOOM, 2.5, at);
+        assert_eq!(zoom, 2.5);
+        // Il punto della foto che stava sotto il puntatore ci sta ancora.
+        assert!((shift + at * zoom - at).length() < 0.01);
+        assert_eq!(closer((2.0, vec2(9.0, 9.0)), 0.01, vec2(0.0, 0.0)).0, 1.0);
+        assert_eq!(closer((6.0, vec2(0.0, 0.0)), 9.0, vec2(0.0, 0.0)).0, 8.0);
+    }
+
+    #[test]
+    fn un_clic_ingrandisce_la_foto_e_uno_fuori_la_chiude() {
+        let mut b = Bench::new();
+        // Un file suo: quello della dimostrazione lo riscrivono anche le altre prove.
+        let file = std::env::temp_dir().join(format!("piuma-zoom-{}.png", std::process::id()));
+        image::RgbImage::new(900, 600).save(&file).unwrap();
+        let path = file.to_string_lossy().into_owned();
+        b.app.photo = Some(path.clone());
+        for _ in 0..200 {
+            // Le immagini si caricano in un altro thread.
+            std::thread::sleep(Duration::from_millis(15));
+            b.frames(1);
+            if b.app.pictures.get(&b.ctx.clone(), &path, 1600).is_ok_and(|t| t.is_some()) {
+                break;
+            }
+        }
+        let click = |b: &mut Bench, pos| {
+            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            b.send(vec![Event::PointerMoved(pos)], Modifiers::NONE);
+            b.send(vec![button(true)], Modifiers::NONE);
+            b.send(vec![button(false)], Modifiers::NONE);
+            b.frames(2);
+        };
+        let middle = b.ctx.content_rect().center();
+        click(&mut b, middle);
+        assert_eq!(b.app.zoom.0, 2.5);
+        click(&mut b, middle);
+        assert_eq!(b.app.zoom, NO_ZOOM);
+        assert!(b.app.photo.is_some());
+        click(&mut b, pos2(4.0, 4.0));
+        assert!(b.app.photo.is_none());
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]

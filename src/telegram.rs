@@ -22,7 +22,7 @@ use grammers_session::updates::UpdatesLike;
 use grammers_session::{Session, SessionData};
 use tokio::sync::mpsc;
 
-use crate::actions::{Action, gone, kind_of, mime, picture_path, safe_name};
+use crate::actions::{Action, gone, kind_of, mime, picture_path, portrait_path, safe_name};
 use crate::hub::{Ad, FilmAds, Found, GroupInfo, Hit, Hub, Member, Notice, Status};
 use crate::pulse;
 use crate::queue::{self, Carried, Letter, Refused};
@@ -969,10 +969,11 @@ impl Work {
                 }
                 self.hub.update_live(account, &chat, |live| live.blocked = on);
             }
-            Action::Picture { chat } => {
+            Action::Picture { chat, large } => {
                 let peer = client.resolve_peer(self.peer(&chat)?).await?;
-                if let Some(photo) = peer.photo(false).await? {
-                    self.fetch(&photo, picture_path(&self.hub, account, &chat)?).await?;
+                if let Some(photo) = peer.photo(large).await? {
+                    let path = if large { portrait_path(&self.hub, account, &chat)? } else { picture_path(&self.hub, account, &chat)? };
+                    self.fetch(&photo, path).await?;
                 }
             }
             Action::Download { chat, id, .. } => {

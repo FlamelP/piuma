@@ -5,11 +5,16 @@ cd "$(dirname "$0")/.."
 VERSIONE=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 FUORI=target/pacchetti
 NOTO=/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf
+WHISPER=target/whisper/qui
+pacchetti/whisper.sh
 rm -rf $FUORI
 mkdir -p $FUORI
 
 DEB=$FUORI/deb
 install -Dm755 target/release/piuma $DEB/usr/bin/piuma
+# Non in /usr/bin: lì potrebbe esserci il whisper-cli di un altro pacchetto.
+install -Dm755 $WHISPER/whisper-cli $DEB/usr/lib/piuma/whisper-cli
+install -Dm644 $WHISPER/LICENSE.whisper.cpp $DEB/usr/share/doc/piuma/copyright.whisper.cpp
 install -Dm644 pacchetti/piuma.desktop $DEB/usr/share/applications/piuma.desktop
 install -Dm644 docs/icon.png $DEB/usr/share/icons/hicolor/256x256/apps/piuma.png
 install -Dm644 $NOTO $DEB/usr/share/piuma/NotoColorEmoji.ttf
@@ -34,6 +39,8 @@ dpkg-deb --build --root-owner-group $DEB $FUORI/Piuma-linux-x64.deb
 
 TAR=$FUORI/Piuma
 install -Dm755 target/release/piuma $TAR/piuma
+install -m755 $WHISPER/whisper-cli $TAR/whisper-cli
+cp $WHISPER/LICENSE.whisper.cpp $TAR/
 cp $NOTO LICENSE README.md README.it.md pacchetti/piuma.desktop $TAR/
 cp docs/icon.png $TAR/piuma.png
 cp /usr/share/doc/fonts-noto-color-emoji/copyright $TAR/LICENSE.NotoColorEmoji

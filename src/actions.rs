@@ -53,8 +53,8 @@ pub enum Action {
     /// Apre un messaggio da vedere una volta.
     ViewOnce { chat: String, id: String },
     StickerFile { hash: String, raw: Vec<u8> },
-    /// Foto del profilo di una chat.
-    Picture { chat: String },
+    /// Foto del profilo di una chat: piccola per gli elenchi, oppure grande da guardare.
+    Picture { chat: String, large: bool },
     // chat
     Open { chat: String },
     Read { chat: String },
@@ -588,7 +588,13 @@ impl Worker {
                 if self.message(&chat, &id)?.once > 0 {
                     bail!(t!("I messaggi da vedere una volta non si possono salvare", "View once messages can't be saved"));
                 }
-                let path = self.download(&chat, &id, "", !auto).await?;
+                let raw = |id: &str| self.original(&chat, id).map(|m| m.encode_to_vec());
+                let before = raw(&id)?;
+                let mut path = self.download(&chat, &id, "", !auto).await?;
+                // Nel frattempo può essere arrivata la copia in HD.
+                if raw(&id)? != before {
+                    path = self.download(&chat, &id, "", !auto).await.unwrap_or(path);
+                }
                 store.set_file(account, &chat, &id, &path.to_string_lossy())?;
             }
             Action::LinkPicture { chat, id } => {
@@ -630,12 +636,12 @@ impl Worker {
                 let author = is_group(&to).then_some(&sender);
                 client.mark_as_played(&to, author, &[&id]).await?;
             }
-            Action::Picture { chat } => {
+            Action::Picture { chat, large } => {
                 let to = jid(&chat)?;
                 let target = if is_group(&to) { ProfilePictureTarget::Group(&to) } else { ProfilePictureTarget::Contact(&to) };
-                let request = ProfilePictureRequest::new(target, ProfilePictureType::Preview);
+                let request = ProfilePictureRequest::new(target, if large { ProfilePictureType::Full } else { ProfilePictureType::Preview });
                 if let ProfilePictureLookup::Found(picture) = client.pictures().lookup(request).await? {
-                    let path = picture_path(&self.hub, account, &chat)?;
+                    let path = if large { portrait_path(&self.hub, account, &chat)? } else { picture_path(&self.hub, account, &chat)? };
                     tokio::task::spawn_blocking(move || fetch(&picture.url, &path)).await??;
                 }
             }
@@ -1068,7 +1074,10 @@ impl Worker {
         } else {
             bail!(t!("Questo messaggio non contiene file", "This message has no file"));
         };
-        let path = self.hub.media_dir(&self.account)?.join(format!("{prefix}{gif}{}.{}", safe_name(id), safe_name(&extension)));
+        // La stessa foto può arrivare normale e poi in HD: due file diversi, che non si sovrascrivono.
+        let version: String = item.file_sha256().unwrap_or_default().iter().take(4).map(|b| format!("{b:02x}")).collect();
+        let version = if version.is_empty() { version } else { format!("-{version}") };
+        let path = self.hub.media_dir(&self.account)?.join(format!("{prefix}{gif}{}{version}.{}", safe_name(id), safe_name(&extension)));
         let partial = path.with_extension("part");
         // Direttamente su disco: un video non passa dalla memoria.
         let file = std::fs::File::create(&partial)?;
@@ -1197,6 +1206,11 @@ pub fn link_path(hub: &Hub, account: &str, id: &str) -> Result<PathBuf> {
 
 pub fn picture_path(hub: &Hub, account: &str, chat: &str) -> Result<PathBuf> {
     Ok(hub.media_dir(account)?.join(format!("avatar-{}.jpg", safe_name(chat))))
+}
+
+/// La stessa foto, grande.
+pub fn portrait_path(hub: &Hub, account: &str, chat: &str) -> Result<PathBuf> {
+    Ok(hub.media_dir(account)?.join(format!("ritratto-{}.jpg", safe_name(chat))))
 }
 
 pub fn sticker_path(hub: &Hub, account: &str, hash: &str) -> Result<PathBuf> {

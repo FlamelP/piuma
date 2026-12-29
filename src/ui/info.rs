@@ -87,6 +87,7 @@ impl App {
         ui.vertical_centered(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(76.0, 76.0), Sense::hover());
             self.portrait(ui, rect, &chat.account, &chat.id, &chat.title);
+            self.enlargeable(ui, rect, egui::Id::unique("foto-info"), &chat.account, &chat.id, &chat.title);
             ui.spacing_mut().item_spacing.y = 3.0;
             if matches!(self.form.editing, Some(("nome", _))) {
                 self.editor(ui, chat, 1);

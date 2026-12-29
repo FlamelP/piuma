@@ -1,5 +1,8 @@
-- Local API for your own programs, on WhatsApp and Telegram: read chats, send messages and files, react, edit and delete. Off by default, only on this computer and only with a key. See the [guide](https://github.com/FlamelP/piuma/blob/main/docs/api.md).
-- Webhooks: Piuma calls the address you choose for new messages, delivery, reads, edits, deletions and reactions. Calls are signed and retried for up to a day.
-- The MCP server can now send WhatsApp messages, reply, tag people, react, edit and mark as read. It needs its own permission in Settings, off by default.
+- Click any photo or profile picture to enlarge it, then click, scroll or pinch to zoom in.
+- A new button above the chat list shows only unread chats.
+- Transcription now takes one button. Whisper comes with Piuma, so there is nothing else to install; the model (574 MB) is downloaded once, when you ask for it.
+- WhatsApp photos and videos sent in HD no longer show up twice. Pairs already in your archive are joined, and the better copy is kept.
+- Right-clicking a photo, video, sticker or file now opens the message menu, so you can forward it.
+- When a WhatsApp call can't start, Piuma now says why.
 
 From 0.4.2 on, Piuma can install this update by itself: open Settings and choose "Check now". For a first install, see the [installation instructions](https://github.com/FlamelP/piuma#install).

@@ -225,6 +225,18 @@ pub fn icon_button_on(ui: &mut Ui, glyph: &str, name: &str, color: Color32, hove
     response.on_hover_text(name)
 }
 
+/// Pulsante con sola icona che resta acceso.
+pub fn toggle_button(ui: &mut Ui, glyph: &str, name: &str, on: bool) -> Response {
+    let t = Theme::of(ui);
+    if on {
+        let rect = egui::Rect::from_min_size(ui.cursor().min, Vec2::splat(32.0));
+        ui.painter().rect_filled(rect, 16.0, t.wash(true));
+    }
+    let response = icon_button_on(ui, glyph, name, if on { t.ink } else { t.soft }, None);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
+    response
+}
+
 /// Casella di spunta: piena quando è attiva, con il bordo ben visibile quando non lo è.
 pub fn check(ui: &mut Ui, on: &mut bool, text: &str) -> bool {
     const SIDE: f32 = 18.0;

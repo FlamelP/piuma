@@ -100,6 +100,7 @@ async fn handle(hub: &Arc<Hub>, account: &str, event: &Event, client: Arc<Client
             }
             learn_people(hub, account);
             mark_gifs(hub, account);
+            merge_copies(hub, account);
             load_group_names(hub, account, &client).await;
             learn_people(hub, account);
             load_favorites(hub.clone(), account.to_string(), client.clone());
@@ -112,6 +113,7 @@ async fn handle(hub: &Arc<Hub>, account: &str, event: &Event, client: Arc<Client
             let mut incoming = Vec::new();
             let mut votes = Vec::new();
             let mut reacted = Vec::new();
+            let mut better = Vec::new();
             let saved = hub.store.batch(|c| {
                 for item in batch.iter() {
                     let source = &item.info.source;
@@ -131,14 +133,20 @@ async fn handle(hub: &Arc<Hub>, account: &str, event: &Event, client: Arc<Client
                             msg.from_me = source.is_from_me;
                             msg.sender = sender;
                             msg.status = delivery::SENT;
-                            if !msg.from_me {
+                            msg.quote_id = store::whole(c, account, &chat, &msg.quote_id);
+                            // Della seconda copia di una foto non si avvisa: l'ha già fatto la prima.
+                            if let Some((parent, true)) = &msg.copy_of {
+                                better.push((chat.clone(), parent.clone()));
+                            }
+                            if !msg.from_me && msg.copy_of.is_none() {
                                 incoming.push((chat.clone(), msg.id.clone(), msg.ts, msg.sender.clone(), msg.summary()));
                             }
                             store::put_message(c, account, &chat, &msg, true)?;
                         }
-                        Some(Content::Edit { id, text }) => store::edit(c, account, &chat, &id, &text)?,
-                        Some(Content::Revoke { id }) => store::mark_deleted(c, account, &chat, &id)?,
+                        Some(Content::Edit { id, text }) => store::edit(c, account, &chat, &store::whole(c, account, &chat, &id), &text)?,
+                        Some(Content::Revoke { id }) => store::mark_deleted(c, account, &chat, &store::whole(c, account, &chat, &id))?,
                         Some(Content::Reaction { id, emoji }) => {
+                            let id = store::whole(c, account, &chat, &id);
                             if store::react(c, account, &chat, &id, author, &emoji)? && !source.is_from_me {
                                 reacted.push((chat, id, item.info.timestamp.as_secs(), sender, emoji));
                             }
@@ -164,6 +172,12 @@ async fn handle(hub: &Arc<Hub>, account: &str, event: &Event, client: Arc<Client
             }
             for (chat, id, author, voter, payload, iv) in votes {
                 actions::receive_vote(hub, account, &client, &chat, &id, &author, &voter, &payload, &iv).await;
+            }
+            // La foto normale è già a schermo: la si cambia con quella in HD.
+            for (chat, id) in better {
+                if hub.store.message(account, &chat, &id).is_some_and(|m| !m.file.is_empty()) {
+                    hub.act(account, actions::Action::Download { chat, id, auto: true });
+                }
             }
             for (chat, id, ts, sender, text) in incoming {
                 hub.incoming(account, &chat, &id, ts, &hub.store.name(account, &sender), &text);
@@ -558,6 +572,32 @@ fn mark_gifs(hub: &Hub, account: &str) {
     hub.save(account, hub.store.mark_gifs(account, is_gif).and_then(|_| hub.store.set_setting(&done, "1")));
 }
 
+/// Le foto in HD ricevute prima che Piuma unisse le due copie: si sistemano una volta.
+fn merge_copies(hub: &Hub, account: &str) {
+    let done = format!("copie {account}");
+    if hub.store.setting(&done).is_some() {
+        return;
+    }
+    let read = |raw: &[u8]| {
+        let Some(Content::Message(msg)) = interpret(&wa::Message::decode_from_slice(raw).ok()?) else { return None };
+        msg.copy_of.map(|(parent, better)| (parent, better, msg.raw))
+    };
+    hub.save(account, hub.store.merge_copies(account, read).and_then(|_| hub.store.set_setting(&done, "1")));
+}
+
+/// Certe foto e certi video arrivano due volte: di quale messaggio è copia questo, e se è la copia migliore.
+fn copy_of(message: &wa::Message) -> Option<(String, bool)> {
+    use wa::message_association::AssociationType as Kind;
+    let link = message.message_context_info.as_option()?.message_association.as_option()?;
+    let better = match link.association_type? {
+        Kind::HD_IMAGE_DUAL_UPLOAD | Kind::HD_VIDEO_DUAL_UPLOAD | Kind::STREAMED_HD_VIDEO_DUAL_UPLOAD => true,
+        // Stesso contenuto in un formato che non tutti sanno aprire, oppure il file originale, molto pesante.
+        Kind::HEVC_VIDEO_DUAL_UPLOAD | Kind::AV1_VIDEO_DUAL_UPLOAD | Kind::ORIGINAL_VIDEO_DUAL_UPLOAD | Kind::ORIGINAL_IMAGE_DUAL_UPLOAD => false,
+        _ => return None,
+    };
+    Some((link.parent_message_key.as_option()?.id.clone().filter(|id| !id.is_empty())?, better))
+}
+
 fn learn_people(hub: &Hub, account: &str) {
     let read = || -> rusqlite::Result<Vec<(String, String)>> {
         let path = hub.dir.join(format!("{account}.db"));
@@ -692,7 +732,9 @@ pub fn interpret(original: &wa::Message) -> Option<Content> {
     if original.is_view_once() || message.is_view_once() {
         msg.once = once::SEALED;
     }
-    msg.raw = original.encode_to_vec();
+    msg.copy_of = copy_of(original);
+    // Di una copia si tiene solo il contenuto: il legame con l'altro messaggio non va inoltrato.
+    msg.raw = if msg.copy_of.is_some() { message.encode_to_vec() } else { original.encode_to_vec() };
     Some(Content::Message(msg))
 }
 
@@ -743,6 +785,28 @@ mod tests {
             assert!(is_visible(id), "{id}");
         }
         assert!(!is_visible("123@broadcast"));
+    }
+
+    #[test]
+    fn la_copia_in_hd_si_riconosce_e_perde_il_legame() {
+        let mut photo = wa::Message::default();
+        photo.image_message.get_or_insert_default().width = Some(4000);
+        let mut link = wa::MessageAssociation::default();
+        link.association_type = Some(wa::message_association::AssociationType::HD_IMAGE_DUAL_UPLOAD);
+        link.parent_message_key.get_or_insert_default().id = Some("PRIMA".into());
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = photo.clone().into();
+        let mut large = wa::Message::default();
+        large.associated_child_message = wrapper.into();
+        let mut context = wa::MessageContextInfo::default();
+        context.message_association = link.into();
+        large.message_context_info = context.into();
+        let Some(Content::Message(msg)) = interpret(&large) else { panic!() };
+        assert_eq!((msg.kind, msg.copy_of), (Kind::Image, Some(("PRIMA".to_string(), true))));
+        assert_eq!(wa::Message::decode_from_slice(&msg.raw).unwrap(), photo);
+        // Le foto di un album sono messaggi veri, non copie.
+        let Some(Content::Message(alone)) = interpret(&photo) else { panic!() };
+        assert_eq!(alone.copy_of, None);
     }
 
     #[test]

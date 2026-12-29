@@ -84,6 +84,7 @@ jobs:
         uses: ./.github/actions/prepara
         with: { nome: linux }
       - run: cargo build --release
+      - run: pacchetti/whisper.sh
       - if: steps.prepara.outputs.trovata != 'true'
         uses: actions/cache/save@v6
         with:
@@ -97,6 +98,7 @@ jobs:
       - name: Prova del pacchetto
         run: |
           sudo apt-get install -y ffmpeg xvfb libgl1-mesa-dri libegl1 ./target/pacchetti/Piuma-linux-x64.deb
+          /usr/lib/piuma/whisper-cli --help > /dev/null
           ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=640x360:rate=15 -t 5 \
             -c:v libx264 -pix_fmt yuv420p -y "${TMPDIR:-/tmp}/piuma-demo-film.mp4"
           for scena in vario annuncio film emoji aggiornamento; do
@@ -136,6 +138,8 @@ jobs:
         uses: ./.github/actions/prepara
         with: { nome: windows }
       - run: cargo build --release
+      - shell: bash
+        run: pacchetti/whisper.sh
       - if: steps.prepara.outputs.trovata != 'true'
         uses: actions/cache/save@v6
         with:
@@ -150,6 +154,7 @@ jobs:
         run: |
           mkdir -p fuori/Piuma
           cp target/release/piuma.exe fuori/Piuma/Piuma.exe
+          cp target/whisper/qui/whisper-cli.exe target/whisper/qui/LICENSE.whisper.cpp fuori/Piuma/
           cp LICENSE README.md README.it.md fuori/Piuma/
           cp "$(find emoji -name NotoColorEmoji.ttf)" fuori/Piuma/
           cp "$(find emoji -name copyright)" fuori/Piuma/LICENSE.NotoColorEmoji
@@ -164,6 +169,7 @@ jobs:
           GALLIUM_DRIVER: llvmpipe
         run: |
           mkdir prova && cd prova && 7z x ../fuori/Piuma-windows-x64.zip > /dev/null
+          ./Piuma/whisper-cli.exe --help > /dev/null
           gh release download -R pal1000/mesa-dist-win -p '*release-msvc.7z' -O mesa.7z
           7z e mesa.7z -oPiuma x64/opengl32.dll x64/libgallium_wgl.dll > /dev/null
           for scena in vario emoji aggiornamento; do
@@ -188,6 +194,7 @@ jobs:
         uses: ./.github/actions/prepara
         with: { nome: "mac-${{ matrix.bersaglio }}", bersaglio: "${{ matrix.bersaglio }}" }
       - run: cargo build --release --target ${{ matrix.bersaglio }}
+      - run: pacchetti/whisper.sh ${{ matrix.bersaglio }}
       - if: steps.prepara.outputs.trovata != 'true'
         uses: actions/cache/save@v6
         with:
@@ -195,8 +202,11 @@ jobs:
             ~/.cargo/registry
             target
           key: ${{ steps.prepara.outputs.chiave }}
+      - run: |
+          mkdir meta
+          cp target/${{ matrix.bersaglio }}/release/piuma target/whisper/${{ matrix.bersaglio }}/{whisper-cli,LICENSE.whisper.cpp} meta/
       - uses: actions/upload-artifact@v7
-        with: { name: "meta-${{ matrix.bersaglio }}", path: "target/${{ matrix.bersaglio }}/release/piuma", if-no-files-found: error }
+        with: { name: "meta-${{ matrix.bersaglio }}", path: meta, if-no-files-found: error }
 
   mac:
     needs: mac-meta
@@ -206,12 +216,16 @@ jobs:
       - uses: actions/download-artifact@v8
         with: { pattern: "meta-*", path: target/meta }
       - run: |
-          mkdir -p target/release
+          mkdir -p target/release target/whisper/mac
           lipo -create -output target/release/piuma target/meta/*/piuma
-          chmod +x target/release/piuma
+          lipo -create -output target/whisper/mac/whisper-cli target/meta/*/whisper-cli
+          chmod +x target/release/piuma target/whisper/mac/whisper-cli
+          cp target/meta/meta-aarch64-apple-darwin/LICENSE.whisper.cpp target/whisper/mac/
           ./crea-app.sh --solo-app --pronto
           codesign --verify --strict target/nuova/Piuma.app
           lipo -info target/nuova/Piuma.app/Contents/MacOS/piuma
+          lipo target/nuova/Piuma.app/Contents/MacOS/whisper-cli -verify_arch arm64 x86_64
+          target/nuova/Piuma.app/Contents/MacOS/whisper-cli --help > /dev/null
           mkdir -p target/dmg
           mv target/nuova/Piuma.app target/dmg/
           ln -s /Applications target/dmg/Applications

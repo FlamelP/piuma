@@ -23,6 +23,8 @@ Un'app leggera per macOS, Windows e Linux che tiene più account WhatsApp e Tele
 - Dettagli dei gruppi: persone, permessi, media, community, chi ha letto (WhatsApp)
 - Chiamate WhatsApp con cancellazione dell’eco e videochiamate sperimentali
 - Lettore interno per video H.264 in file MP4, MOV e M4V su Windows e Linux
+- Foto dei messaggi e del profilo da ingrandire con un clic
+- Un filtro per vedere solo le chat da leggere
 - Quante chat vuoi fissate in alto, solo in Piuma
 - Aggiornamenti dall'app, con un clic
 - Uno sfondo per tutte le chat, o uno diverso per ognuna
@@ -56,14 +58,14 @@ Dalla 0.4.2 Piuma si aggiorna da sola: due volte al giorno chiede a GitHub se c'
 
 ### Aggiunte facoltative
 
-- **Trascrizione:** serve [whisper.cpp](https://github.com/ggml-org/whisper.cpp). Su macOS esegui `brew install whisper-cpp`; altrove `whisper-cli` deve essere nel PATH. Poi scarica il modello dalle impostazioni di Piuma (574 MB).
+- **Trascrizione:** premi "Attiva la trascrizione" nelle impostazioni, oppure "Trascrivi" su un vocale. Piuma scarica il modello una volta sola (574 MB). [whisper.cpp](https://github.com/ggml-org/whisper.cpp) è già nei file da scaricare. Su Windows, Linux e Mac Intel serve un processore con AVX2: quasi tutti dal 2015 in poi.
 - **Su Windows e Linux**, Piuma riproduce direttamente le GIF di WhatsApp. Aggiungi FFmpeg al PATH per ascoltare musica in formati diversi da M4A, inviare file GIF o salvare i vocali in M4A. Esegui `ffmpeg -version` nel terminale per verificare l’installazione. [Scarica FFmpeg](https://ffmpeg.org/download.html)
 
 Su Windows e Linux, chiudere la finestra chiude Piuma. Riducila a icona per continuare a ricevere.
 
 ### Compilarla da te
 
-Serve una versione recente di [Rust](https://rustup.rs). Su macOS `./crea-app.sh` compila Piuma e la mette in `/Applications`. Su Windows e Linux:
+Serve una versione recente di [Rust](https://rustup.rs). Su macOS `./crea-app.sh` compila Piuma e la mette in `/Applications`; se c'è `cmake`, compila anche Whisper. Altrove Whisper si compila con `pacchetti/whisper.sh`, e `whisper-cli` va accanto a Piuma o nel PATH. Su Windows e Linux:
 
 ```sh
 git clone https://github.com/FlamelP/piuma.git

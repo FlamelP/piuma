@@ -1,4 +1,4 @@
-//! Dalla voce al testo con Whisper, tutto sul Mac. Gira in un processo a parte che poi si chiude:
+//! Dalla voce al testo con Whisper, tutto sul computer. whisper-cli sta accanto a Piuma: manca solo il modello. Gira in un processo a parte che poi si chiude:
 //! la memoria del modello si occupa solo mentre lavora.
 
 use std::collections::HashSet;
@@ -22,8 +22,27 @@ const PROGRAM: &str = "whisper-cli";
 struct State {
     working: HashSet<String>,
     downloading: Option<u64>,
+    /// Lavori chiesti mentre il modello si scarica: partono appena c'è.
+    waiting: Vec<Work>,
     /// Testo dettato, da mettere nel campo della sua chat.
     dictated: Vec<(String, String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Work {
+    /// Un messaggio vocale: il testo si conserva accanto al messaggio.
+    Message { account: String, chat: String, id: String, file: PathBuf },
+    /// Una registrazione appena fatta, che diventa testo nel campo e poi si butta.
+    Dictation { account: String, chat: String, file: PathBuf },
+}
+
+impl Work {
+    fn key(&self) -> String {
+        match self {
+            Work::Message { id, .. } => id.clone(),
+            Work::Dictation { account, chat, .. } => format!("dettato {account} {chat}"),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -60,6 +79,14 @@ pub fn ready(dir: &Path) -> bool {
     model(dir).exists()
 }
 
+/// Che cosa si scarica e perché, prima di chiedere.
+pub fn pitch() -> &'static str {
+    t!(
+        "I vocali diventano testo e puoi dettare i messaggi. Tutto succede su questo computer. Si scaricano 574 MB da Hugging Face, una volta sola.",
+        "Voice messages become text and you can dictate messages. Everything happens on this computer. It downloads 574 MB from Hugging Face, just once."
+    )
+}
+
 pub fn installed() -> bool {
     crate::system::find(PROGRAM).is_some()
 }
@@ -75,9 +102,23 @@ pub fn fetch(hub: Arc<Hub>) {
     }
     std::thread::spawn(move || {
         let result = download(&hub);
-        hub.scribe.state().downloading = None;
+        let waiting = {
+            let mut state = hub.scribe.state();
+            state.downloading = None;
+            for work in &state.waiting.clone() {
+                state.working.remove(&work.key());
+            }
+            std::mem::take(&mut state.waiting)
+        };
+        for work in waiting {
+            match (&result, work) {
+                (Ok(()), work) => start(hub.clone(), work),
+                (Err(_), Work::Dictation { file, .. }) => drop(std::fs::remove_file(file)),
+                _ => {}
+            }
+        }
         hub.notify(match result {
-            Ok(()) => Notice::Done(t!("Trascrizione pronta", "Transcript ready").into()),
+            Ok(()) => Notice::Done(t!("Trascrizione attivata", "Transcription is on").into()),
             Err(e) => Notice::Failed(tf!("Modello non scaricato: {e:#}", "Model not downloaded: {e:#}")),
         });
     });
@@ -143,45 +184,48 @@ fn tidy(text: &str) -> String {
     lines.collect::<Vec<_>>().join(" ")
 }
 
-/// Trascrive un messaggio vocale e conserva il testo accanto al messaggio.
-pub fn message(hub: Arc<Hub>, account: String, chat: String, id: String, file: PathBuf) {
-    if !hub.scribe.state().working.insert(id.clone()) {
-        return;
-    }
-    std::thread::spawn(move || {
-        let turn = hub.scribe.turn.lock().unwrap_or_else(|p| p.into_inner());
-        let result = transcribe(&hub.dir, &file).and_then(|text| hub.store.set_transcript(&account, &chat, &id, &text));
-        drop(turn);
-        hub.scribe.state().working.remove(&id);
-        match result {
-            Ok(()) => hub.changed(),
-            Err(e) => hub.notify(Notice::Failed(tf!("Vocale non trascritto: {e:#}", "Voice message not transcribed: {e:#}"))),
-        }
-    });
-}
-
-/// Trasforma in testo una registrazione appena fatta, che poi si butta.
-pub fn dictate(hub: Arc<Hub>, account: String, chat: String, file: PathBuf) {
-    let key = format!("dettato {account} {chat}");
-    if !hub.scribe.state().working.insert(key.clone()) {
-        return;
-    }
-    std::thread::spawn(move || {
-        let turn = hub.scribe.turn.lock().unwrap_or_else(|p| p.into_inner());
-        let result = transcribe(&hub.dir, &file);
-        drop(turn);
-        let _ = std::fs::remove_file(&file);
+/// Comincia un lavoro, oppure lo mette in attesa se il modello si sta ancora scaricando.
+pub fn start(hub: Arc<Hub>, work: Work) {
+    {
         let mut state = hub.scribe.state();
-        state.working.remove(&key);
-        match result {
-            Ok(text) => {
-                state.dictated.push((account, chat, text));
-                drop(state);
-                hub.changed();
+        if !state.working.insert(work.key()) {
+            return;
+        }
+        if state.downloading.is_some() {
+            state.waiting.push(work);
+            return;
+        }
+    }
+    std::thread::spawn(move || {
+        let (Work::Message { file, .. } | Work::Dictation { file, .. }) = &work;
+        let turn = hub.scribe.turn.lock().unwrap_or_else(|p| p.into_inner());
+        let result = transcribe(&hub.dir, file);
+        drop(turn);
+        let key = work.key();
+        match work {
+            Work::Message { account, chat, id, .. } => {
+                let result = result.and_then(|text| hub.store.set_transcript(&account, &chat, &id, &text));
+                hub.scribe.state().working.remove(&key);
+                match result {
+                    Ok(()) => hub.changed(),
+                    Err(e) => hub.notify(Notice::Failed(tf!("Vocale non trascritto: {e:#}", "Voice message not transcribed: {e:#}"))),
+                }
             }
-            Err(e) => {
-                drop(state);
-                hub.notify(Notice::Failed(tf!("Dettato non riuscito: {e:#}", "Dictation failed: {e:#}")));
+            Work::Dictation { account, chat, file } => {
+                let _ = std::fs::remove_file(&file);
+                let mut state = hub.scribe.state();
+                state.working.remove(&key);
+                match result {
+                    Ok(text) => {
+                        state.dictated.push((account, chat, text));
+                        drop(state);
+                        hub.changed();
+                    }
+                    Err(e) => {
+                        drop(state);
+                        hub.notify(Notice::Failed(tf!("Dettato non riuscito: {e:#}", "Dictation failed: {e:#}")));
+                    }
+                }
             }
         }
     });
@@ -190,6 +234,19 @@ pub fn dictate(hub: Arc<Hub>, account: String, chat: String, file: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cio_che_si_chiede_durante_lo_scaricamento_aspetta() {
+        let hub = Hub::new(crate::store::Store::in_memory().unwrap(), std::env::temp_dir(), Default::default());
+        hub.scribe.state().downloading = Some(SIZE / 2);
+        let work = Work::Message { account: "wa-1".into(), chat: "1".into(), id: "A".into(), file: "/niente.ogg".into() };
+        start(hub.clone(), work.clone());
+        // Un secondo clic non lo mette in fila due volte.
+        start(hub.clone(), work.clone());
+        assert_eq!(hub.scribe.state().waiting, [work]);
+        assert!(hub.scribe.working("A"));
+        assert_eq!(hub.scribe.downloading(), Some(49));
+    }
 
     #[test]
     fn il_testo_di_whisper_si_ripulisce() {

@@ -206,6 +206,8 @@ pub struct Msg {
     pub once: i64,
     /// Messaggio originale: serve per scaricare, inoltrare, citare e votare. Non viene caricato negli elenchi.
     pub raw: Vec<u8>,
+    /// Il messaggio di cui questo è un'altra copia, e se è di qualità migliore. Vedi `fold`.
+    pub copy_of: Option<(String, bool)>,
     pub reactions: Vec<Reaction>,
     pub poll: Vec<PollOption>,
 }
@@ -274,7 +276,7 @@ CREATE TABLE IF NOT EXISTS names(
 ";
 
 /// Modifiche successive allo schema iniziale, una voce per versione.
-const MIGRATIONS: [&str; 9] = ["
+const MIGRATIONS: [&str; 10] = ["
 ALTER TABLE chats ADD COLUMN draft TEXT NOT NULL DEFAULT '';
 ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE chats ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
@@ -378,6 +380,12 @@ WHEN NEW.deleted=1 AND OLD.deleted=0 AND (SELECT value FROM settings WHERE key='
 BEGIN
   INSERT INTO events(kind,account,chat,msg,sender) VALUES('message.deleted', NEW.account, NEW.chat, NEW.id, NEW.sender);
 END;
+", "
+-- foto e video che WhatsApp manda due volte: id è la copia, parent il messaggio che si vede
+CREATE TABLE copies(
+  account TEXT NOT NULL, chat TEXT NOT NULL, id TEXT NOT NULL, parent TEXT NOT NULL, better INTEGER NOT NULL,
+  PRIMARY KEY(account, chat, id)) WITHOUT ROWID;
+CREATE INDEX copies_parent ON copies(account, chat, parent);
 "];
 
 const MESSAGE_COLUMNS: &str = "m.id, m.ts, m.from_me, m.sender, COALESCE(n.name, m.sender), m.text, m.kind, m.status,
@@ -562,11 +570,16 @@ impl Store {
 
     /// Chat di tutti gli account (o di uno solo): prima le fissate, poi dalla più recente.
     pub fn chats(&self, account: Option<&str>, search: &str, section: Section, limit: usize) -> Result<Vec<ChatRow>> {
-        self.rows(account, search, section, limit, false)
+        self.rows(account, search, section, limit, false, None)
+    }
+
+    /// Solo quelle con qualcosa da leggere. `open` è la chat aperta: resta in elenco anche se si è appena letta.
+    pub fn unread_chats(&self, account: Option<&str>, section: Section, limit: usize, open: Option<(&str, &str)>) -> Result<Vec<ChatRow>> {
+        self.rows(account, "", section, limit, false, Some(open.unwrap_or_default()))
     }
 
     /// `visited`: anche le chat aperte dalla ricerca di Telegram, che nell'elenco non stanno.
-    fn rows(&self, account: Option<&str>, search: &str, section: Section, limit: usize, visited: bool) -> Result<Vec<ChatRow>> {
+    fn rows(&self, account: Option<&str>, search: &str, section: Section, limit: usize, visited: bool, unread: Option<(&str, &str)>) -> Result<Vec<ChatRow>> {
         let conn = self.db();
         // Cercando si guardano anche le chat archiviate.
         let place = match section {
@@ -583,10 +596,10 @@ impl Store {
                FROM chats c JOIN accounts a ON a.id=c.account
                LEFT JOIN names n ON n.account=c.account AND n.id=c.id
                WHERE (?1 IS NULL OR c.account=?1) AND c.id<>'{STATUS_CHAT}' AND c.role<>1)
-             WHERE {place} AND (visiting=0 OR ?4) AND (?2<>'' OR ts>0 OR pinned>0 OR archived=1 OR unread<>0) AND (?2='' OR instr(lower(title), lower(?2))>0 OR instr(lower(community), lower(?2))>0 OR instr(id, ?2)>0)
+             WHERE {place} AND (visiting=0 OR ?4) AND (?5 IS NULL OR unread<>0 OR (account=?5 AND id=?6)) AND (?2<>'' OR ts>0 OR pinned>0 OR archived=1 OR unread<>0) AND (?2='' OR instr(lower(title), lower(?2))>0 OR instr(lower(community), lower(?2))>0 OR instr(id, ?2)>0)
              ORDER BY pinned>0 DESC, CASE WHEN pinned>0 THEN pin_order ELSE 0 END, ts DESC LIMIT ?3",
         ))?;
-        let rows = stmt.query_map(params![account, search, limit as i64, visited], |r| {
+        let rows = stmt.query_map(params![account, search, limit as i64, visited, unread.map(|o| o.0), unread.map(|o| o.1)], |r| {
             let id: String = r.get(2)?;
             let title: String = r.get(3)?;
             Ok(ChatRow {
@@ -632,7 +645,7 @@ impl Store {
         // Pochi risultati: l'identificativo è quasi unico tra gli account.
         [Section::Chats, Section::Archived, Section::Channels]
             .into_iter()
-            .find_map(|s| self.rows(Some(account), id, s, 20, true).ok()?.into_iter().find(|c| c.id == id))
+            .find_map(|s| self.rows(Some(account), id, s, 20, true, None).ok()?.into_iter().find(|c| c.id == id))
     }
 
     pub fn has_chat(&self, account: &str, id: &str) -> bool {
@@ -749,6 +762,35 @@ impl Store {
             Ok(())
         })?;
         Ok(found.len())
+    }
+
+    /// Unisce le foto doppie arrivate prima che Piuma le riconoscesse. `read` dice di chi è copia un originale, se è migliore, e l'originale ripulito.
+    pub fn merge_copies(&self, account: &str, read: impl Fn(&[u8]) -> Option<(String, bool, Vec<u8>)>) -> Result<usize> {
+        let found: Vec<_> = {
+            let conn = self.db();
+            let mut stmt = conn.prepare("SELECT chat, id, raw FROM messages WHERE account=?1 AND kind IN (?2,?3) AND loose=0 AND deleted=0 AND length(raw)>0")?;
+            let rows = stmt.query_map(params![account, Kind::Image as i64, Kind::Video as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?))
+            })?;
+            let mut found = Vec::new();
+            for row in rows {
+                let (chat, id, raw) = row?;
+                if let Some((parent, better, raw)) = read(&raw) {
+                    found.push((chat, id, parent, better, raw));
+                }
+            }
+            found
+        };
+        let mut merged = 0;
+        self.batch(|c| {
+            for (chat, id, parent, better, raw) in &found {
+                c.execute("INSERT OR IGNORE INTO copies VALUES(?1,?2,?3,?4,?5)", params![account, chat, id, parent, better])?;
+                c.execute("UPDATE messages SET raw=?4 WHERE account=?1 AND chat=?2 AND id=?3", params![account, chat, id, raw])?;
+                merged += usize::from(fold_stored(c, account, chat, id, parent, *better)?);
+            }
+            Ok(())
+        })?;
+        Ok(merged)
     }
 
     /// Gruppi di una community presenti nell'elenco.
@@ -1010,7 +1052,7 @@ impl Store {
 
     pub fn clear_chat(&self, account: &str, chat: &str, remove: bool) -> Result<()> {
         self.batch(|c| {
-            for table in ["messages", "reactions", "poll_options", "poll_votes", "receipts"] {
+            for table in ["messages", "reactions", "poll_options", "poll_votes", "receipts", "copies"] {
                 c.execute(&format!("DELETE FROM {table} WHERE account=?1 AND chat=?2"), [account, chat])?;
             }
             if remove {
@@ -1042,7 +1084,7 @@ impl Store {
 
     pub fn remove_account(&self, id: &str) -> Result<()> {
         self.batch(|c| {
-            for table in ["messages", "chats", "names", "reactions", "poll_options", "poll_votes", "queue", "events"] {
+            for table in ["messages", "chats", "names", "reactions", "poll_options", "poll_votes", "queue", "events", "copies"] {
                 c.execute(&format!("DELETE FROM {table} WHERE account=?1"), [id])?;
             }
             c.execute("DELETE FROM settings WHERE instr(key, 'wall:' || ?1 || ':')=1", [id])?;
@@ -1122,6 +1164,12 @@ pub fn put_message(
     msg: &Msg,
     count_unread: bool,
 ) -> rusqlite::Result<()> {
+    if let Some((parent, better)) = msg.copy_of.as_ref().filter(|(parent, _)| *parent != msg.id) {
+        c.prepare_cached("INSERT OR IGNORE INTO copies VALUES(?1,?2,?3,?4,?5)")?.execute(params![account, chat, msg.id, parent, better])?;
+        if fold(c, account, chat, msg, parent, *better)? {
+            return Ok(());
+        }
+    }
     let is_new = !c
         .prepare_cached("SELECT 1 FROM messages WHERE account=?1 AND chat=?2 AND id=?3 AND loose=0")?
         .exists([account, chat, &msg.id])?;
@@ -1155,7 +1203,67 @@ pub fn put_message(
            ts=MAX(ts, excluded.ts), unread=MAX(unread,0)+excluded.unread",
     )?
     .execute(params![account, chat, preview(msg), msg.ts, unread])?;
+    // La cronologia arriva dal più recente: la copia può essere già qui, da sola.
+    let copies: Vec<(String, bool)> = c
+        .prepare_cached("SELECT id, better FROM copies WHERE account=?1 AND chat=?2 AND parent=?3")?
+        .query_map([account, chat, &msg.id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, better) in copies {
+        fold_stored(c, account, chat, &id, &msg.id, better)?;
+    }
     Ok(())
+}
+
+/// Una foto in HD arriva due volte, prima normale e poi grande: come sul telefono diventa un messaggio solo, con la copia migliore.
+/// Falso se il primo messaggio qui non c'è: allora la copia si mostra da sola.
+fn fold(c: &Connection, account: &str, chat: &str, copy: &Msg, parent: &str, better: bool) -> rusqlite::Result<bool> {
+    let found = c
+        .prepare_cached("SELECT file<>'' FROM messages WHERE account=?1 AND chat=?2 AND id=?3 AND loose=0")?
+        .query_row([account, chat, parent], |r| r.get::<_, bool>(0))
+        .optional()?;
+    let Some(downloaded) = found else { return Ok(false) };
+    // Un file vecchio già scaricato si tiene: quello grande potrebbe non essere più sui server.
+    let recent = copy.ts > jiff::Timestamp::now().as_second() - 86_400;
+    if better && (!copy.file.is_empty() || !downloaded || recent) {
+        c.prepare_cached(
+            "UPDATE messages SET raw=?4, file=CASE WHEN ?5<>'' THEN ?5 ELSE file END, text=CASE WHEN text='' THEN ?6 ELSE text END
+             WHERE account=?1 AND chat=?2 AND id=?3 AND deleted=0 AND once=0",
+        )?
+        .execute(params![account, chat, parent, copy.raw, copy.file, copy.text])?;
+    }
+    Ok(true)
+}
+
+/// Come `fold`, per una copia che è già in archivio come messaggio a sé. Reazioni, stella e risposte passano al primo.
+fn fold_stored(c: &Connection, account: &str, chat: &str, id: &str, parent: &str, better: bool) -> rusqlite::Result<bool> {
+    if id == parent {
+        return Ok(false);
+    }
+    let copy = c
+        .prepare_cached("SELECT ts, text, file, raw, starred FROM messages WHERE account=?1 AND chat=?2 AND id=?3 AND loose=0")?
+        .query_row([account, chat, id], |r| {
+            Ok(Msg { ts: r.get(0)?, text: r.get(1)?, file: r.get(2)?, raw: r.get(3)?, starred: r.get(4)?, ..Default::default() })
+        })
+        .optional()?;
+    let Some(copy) = copy else { return Ok(false) };
+    if !fold(c, account, chat, &copy, parent, better)? {
+        return Ok(false);
+    }
+    c.execute("UPDATE messages SET starred=MAX(starred,?4) WHERE account=?1 AND chat=?2 AND id=?3", params![account, chat, parent, copy.starred])?;
+    c.execute("UPDATE messages SET quote_id=?4 WHERE account=?1 AND chat=?2 AND quote_id=?3", [account, chat, id, parent])?;
+    c.execute("UPDATE OR IGNORE reactions SET msg=?4 WHERE account=?1 AND chat=?2 AND msg=?3", [account, chat, id, parent])?;
+    for (table, column) in [("messages", "id"), ("reactions", "msg"), ("receipts", "msg")] {
+        c.execute(&format!("DELETE FROM {table} WHERE account=?1 AND chat=?2 AND {column}=?3"), [account, chat, id])?;
+    }
+    refresh_preview(c, account, chat)?;
+    Ok(true)
+}
+
+/// Il messaggio che si vede, se `id` è una sua copia.
+pub fn whole(c: &Connection, account: &str, chat: &str, id: &str) -> String {
+    let seen = "SELECT parent FROM copies p WHERE account=?1 AND chat=?2 AND id=?3
+                AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.account=p.account AND m.chat=p.chat AND m.id=p.id)";
+    c.prepare_cached(seen).and_then(|mut s| s.query_row([account, chat, id], |r| r.get(0))).unwrap_or_else(|_| id.into())
 }
 
 /// Messaggio trovato cercando media: finisce nelle raccolte ma non nella conversazione, che altrimenti avrebbe dei buchi.
@@ -1331,7 +1439,7 @@ pub fn link_people(c: &Connection, account: &str, pairs: &[(String, String)]) ->
             )?;
             c.execute("DELETE FROM chats WHERE account=?1 AND id=?2", [account, lid])?;
         }
-        for table in ["messages", "reactions", "poll_options", "poll_votes", "queue"] {
+        for table in ["messages", "reactions", "poll_options", "poll_votes", "queue", "copies"] {
             c.execute(&format!("UPDATE OR IGNORE {table} SET chat=?3 WHERE account=?1 AND chat=?2"), [account, lid, phone])?;
             c.execute(&format!("DELETE FROM {table} WHERE account=?1 AND chat=?2"), [account, lid])?;
         }
@@ -1629,6 +1737,65 @@ mod tests {
         assert_eq!(s.chats(None, "", Section::Chats, 10).unwrap()[0].title, "Anna Rossi");
         assert_eq!(s.chats(None, "rossi", Section::Chats, 10).unwrap().len(), 1);
         assert_eq!(s.chats(None, "bianchi", Section::Chats, 10).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn una_foto_in_hd_resta_un_messaggio_solo() {
+        let now = jiff::Timestamp::now().as_second();
+        let small = |ts| Msg { kind: Kind::Image, raw: b"piccola".to_vec(), text: "mare".into(), ..msg("A", ts, "") };
+        let large = |ts| Msg { kind: Kind::Image, raw: b"grande".to_vec(), copy_of: Some(("A".into(), true)), ..msg("B", ts, "") };
+        // Dal vivo: prima la piccola, già scaricata, poi la grande.
+        let s = store();
+        s.put_message("wa-1", CHAT, &small(now), true).unwrap();
+        s.set_file("wa-1", CHAT, "A", "/a.jpg").unwrap();
+        s.put_message("wa-1", CHAT, &large(now + 1), true).unwrap();
+        let all = s.messages("wa-1", CHAT, 10).unwrap();
+        assert_eq!((all.len(), all[0].id.as_str(), all[0].file.as_str()), (1, "A", "/a.jpg"));
+        assert_eq!(s.raw("wa-1", CHAT, "A").unwrap(), b"grande");
+        assert_eq!(s.chats(None, "", Section::Chats, 10).unwrap()[0].unread, 1);
+        assert_eq!(whole(&s.db(), "wa-1", CHAT, "B"), "A");
+        // Dalla cronologia, dal più recente: la grande arriva da sola e poi trova la sua piccola.
+        let s = store();
+        s.put_message("wa-1", CHAT, &large(20), false).unwrap();
+        assert_eq!(whole(&s.db(), "wa-1", CHAT, "B"), "B");
+        s.react("wa-1", CHAT, "B", "39111", "👍").unwrap();
+        s.put_message("wa-1", CHAT, &small(19), false).unwrap();
+        let all = s.messages("wa-1", CHAT, 10).unwrap();
+        assert_eq!((all.len(), all[0].id.as_str(), all[0].reactions.len()), (1, "A", 1));
+        assert_eq!(s.raw("wa-1", CHAT, "A").unwrap(), b"grande");
+    }
+
+    #[test]
+    fn le_foto_doppie_di_prima_si_uniscono_senza_perdere_i_file() {
+        let s = store();
+        let photo = |id: &str, ts, raw: &[u8]| Msg { kind: Kind::Image, raw: raw.to_vec(), ..msg(id, ts, "") };
+        for (id, ts, raw) in [("A", 10, "a"), ("A2", 11, "A"), ("B", 20, "b"), ("B2", 21, "B"), ("C", 30, "c")] {
+            s.put_message("wa-1", CHAT, &photo(id, ts, raw.as_bytes()), false).unwrap();
+        }
+        s.set_file("wa-1", CHAT, "A", "/a.jpg").unwrap();
+        s.set_file("wa-1", CHAT, "B", "/b.jpg").unwrap();
+        s.set_file("wa-1", CHAT, "B2", "/b2.jpg").unwrap();
+        let read = |raw: &[u8]| raw[0].is_ascii_uppercase().then(|| ((raw[0] as char).to_string(), true, raw.to_vec()));
+        assert_eq!(s.merge_copies("wa-1", read).unwrap(), 2);
+        let found: Vec<_> = s.messages("wa-1", CHAT, 10).unwrap().into_iter().map(|m| (m.id, m.file)).collect();
+        // Di A la grande non era scaricata: resta la piccola. Di B c'era, e la sostituisce.
+        assert_eq!(found, [("A".into(), "/a.jpg".into()), ("B".into(), "/b2.jpg".into()), ("C".to_string(), String::new())]);
+        assert_eq!(s.raw("wa-1", CHAT, "A").unwrap(), b"a");
+        assert_eq!(s.merge_copies("wa-1", read).unwrap(), 0);
+    }
+
+    #[test]
+    fn da_leggere_tiene_anche_la_chat_aperta() {
+        let s = store();
+        for (chat, unread) in [("1@g.us", true), ("2@g.us", false), ("3@g.us", false)] {
+            s.put_message("wa-1", chat, &msg("A", 10, "x"), unread).unwrap();
+        }
+        let ids = |open| s.unread_chats(None, Section::Chats, 10, open).unwrap().into_iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(ids(None), ["1@g.us"]);
+        let mut with_open = ids(Some(("wa-1", "2@g.us")));
+        with_open.sort();
+        assert_eq!(with_open, ["1@g.us", "2@g.us"]);
+        assert_eq!(s.chats(None, "", Section::Chats, 10).unwrap().len(), 3);
     }
 
     #[test]

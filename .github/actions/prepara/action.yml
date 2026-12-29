@@ -27,7 +27,8 @@ runs:
       # La versione di Piuma cambia a ogni pubblicazione, le librerie no: non deve contare.
       run: |
         librerie=$(tr -d '\r' < Cargo.lock | sed '/^name = "piuma"$/{n;d;}' | git hash-object --stdin)
-        echo "chiave=${{ inputs.nome }}-$(rustc -V | cut -d' ' -f2)-$librerie" >> "$GITHUB_OUTPUT"
+        whisper=$(tr -d '\r' < pacchetti/whisper.sh | git hash-object --stdin | cut -c1-8)
+        echo "chiave=${{ inputs.nome }}-$(rustc -V | cut -d' ' -f2)-$whisper-$librerie" >> "$GITHUB_OUTPUT"
     - id: cache
       uses: actions/cache/restore@v6
       with:

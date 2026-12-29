@@ -64,7 +64,7 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
 pub fn find(name: &str) -> Option<PathBuf> {
     let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
     let beside = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.to_path_buf()));
-    let known = if MAC { &["/opt/homebrew/bin", "/usr/local/bin"][..] } else { &[] };
+    let known = if MAC { &["/opt/homebrew/bin", "/usr/local/bin"][..] } else if cfg!(windows) { &[] } else { &["/usr/lib/piuma"][..] };
     let path = std::env::var_os("PATH").unwrap_or_default();
     let folders = beside.into_iter().chain(known.iter().map(PathBuf::from)).chain(std::env::split_paths(&path));
     folders.filter(|f| f.is_absolute()).map(|f| f.join(&file)).find(|p| p.is_file())

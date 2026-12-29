@@ -11,8 +11,15 @@ elif [ "$1" = "--solo-app" ]; then
   cargo build --release --target x86_64-apple-darwin
   mkdir -p target/release
   lipo -create -output target/release/piuma target/aarch64-apple-darwin/release/piuma target/x86_64-apple-darwin/release/piuma
+  pacchetti/whisper.sh aarch64-apple-darwin
+  pacchetti/whisper.sh x86_64-apple-darwin
+  mkdir -p target/whisper/mac
+  lipo -create -output target/whisper/mac/whisper-cli target/whisper/*-apple-darwin/whisper-cli
+  cp target/whisper/aarch64-apple-darwin/LICENSE.whisper.cpp target/whisper/mac/
 else
   cargo build --release
+  # Serve cmake. Senza, resta valido il whisper-cli installato a parte.
+  if command -v cmake > /dev/null; then pacchetti/whisper.sh; fi
 fi
 # Si prepara a parte e si scambia alla fine: se macOS legge l'app a metà, ne ricorda un'icona bianca.
 NUOVA=target/nuova/Piuma.app
@@ -20,6 +27,13 @@ rm -rf target/nuova
 mkdir -p $NUOVA/Contents/MacOS $NUOVA/Contents/Resources
 cp icona/piuma.icns $NUOVA/Contents/Resources/piuma.icns
 cp target/release/piuma $NUOVA/Contents/MacOS/piuma
+# Il programma che trascrive i vocali: per tutti i Mac se l'app si distribuisce, altrimenti solo per questo.
+if [ "$1" = "--solo-app" ]; then WHISPER=target/whisper/mac; else WHISPER=target/whisper/qui; fi
+if [ "$1" = "--solo-app" ] || [ -x $WHISPER/whisper-cli ]; then
+  cp $WHISPER/whisper-cli $NUOVA/Contents/MacOS/whisper-cli
+  cp $WHISPER/LICENSE.whisper.cpp $NUOVA/Contents/Resources/
+  codesign --force --sign - $NUOVA/Contents/MacOS/whisper-cli
+fi
 cat > $NUOVA/Contents/Info.plist <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

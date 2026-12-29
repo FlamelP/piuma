@@ -438,14 +438,15 @@ impl App {
         ui.add_space(14.0);
         ui.label(bold(t!("Trascrizione", "Transcription"), 16.0));
         if !crate::scribe::installed() {
-            ui.label(if !crate::system::MAC { t!("Serve Whisper: installa whisper.cpp, in modo che il programma whisper-cli sia nel PATH.", "You need Whisper: install whisper.cpp so that whisper-cli is on your PATH.") } else { t!("Serve Whisper. Si installa dal Terminale con: brew install whisper-cpp", "You need Whisper. Install it from the Terminal with: brew install whisper-cpp") });
+            ui.label(t!("In questa copia di Piuma manca il programma whisper-cli. Le versioni scaricate da GitHub lo contengono già.", "This copy of Piuma is missing the whisper-cli program. The versions downloaded from GitHub already include it."));
         } else if crate::scribe::ready(&self.hub.dir) {
-            ui.label(t!("Pronta. I vocali si trascrivono sul Mac e non escono da qui.", "Ready. Voice messages are transcribed on this Mac and never leave it."));
+            ui.label(t!("Attiva. I vocali si trascrivono su questo computer e non escono da qui.", "On. Voice messages are transcribed on this computer and never leave it."));
         } else if let Some(done) = self.hub.scribe.downloading() {
-            ui.label(tf!("Scarico il modello: {done}%", "Downloading the model: {done}%"));
+            ui.label(tf!("Preparo la trascrizione: {done}%", "Setting up transcription: {done}%"));
+            ui.add(egui::ProgressBar::new(done as f32 / 100.0).desired_width(260.0).desired_height(6.0));
         } else {
-            ui.label(t!("Trascrive i vocali e scrive sotto dettatura, tutto sul Mac. Serve il modello di Whisper: 574 MB da Hugging Face, una volta sola.", "Transcribes voice messages and takes dictation, all on this Mac. It needs Whisper's model: 574 MB from Hugging Face, just once."));
-            if ui.button(t!("Scarica il modello", "Download the model")).clicked() {
+            ui.label(crate::scribe::pitch());
+            if ui.button(t!("Attiva la trascrizione", "Turn on transcription")).clicked() {
                 crate::scribe::fetch(self.hub.clone());
             }
         }
