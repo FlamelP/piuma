@@ -70,4 +70,6 @@ DOVE=/Applications/Piuma.app
 rm -rf target/vecchia
 if [ -d $DOVE ]; then mv $DOVE target/vecchia; fi
 mv $NUOVA $DOVE
+# Se resta, il Mac può aprire quella vecchia al posto della nuova.
+rm -rf target/vecchia
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f $DOVE
