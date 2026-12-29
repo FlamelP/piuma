@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::actions::Action;
 use crate::calls::Calls;
+use crate::permission::Blocked;
 use crate::notify;
 use crate::scribe::Scribe;
 use crate::update::Updater;
@@ -29,13 +30,26 @@ pub enum Status {
     Error(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Vague {
+    Recently,
+    Week,
+    Month,
+}
+
 /// Informazioni che cambiano di continuo e non vanno su disco.
 #[derive(Clone, Debug, Default)]
 pub struct Live {
     /// Chi sta scrivendo o registrando, con l'ora dell'ultimo segnale.
     pub typing: Option<(String, bool, i64)>,
     pub online: bool,
+    /// Telegram dice fino a quando vale "in linea". Zero: finché non cambia.
+    pub expires: i64,
     pub last_seen: Option<i64>,
+    /// Chi nasconde l'ora su Telegram lascia sapere solo questo.
+    pub vague: Option<Vague>,
+    /// La chat aperta: se il collegamento cade, l'ultimo accesso va chiesto di nuovo.
+    pub watched: bool,
     pub about: String,
     pub blocked: bool,
     pub group: Option<GroupInfo>,
@@ -146,6 +160,8 @@ pub enum Notice {
     Done(String),
     Failed(String),
     Call { from: String },
+    /// Manca il permesso per il microfono o la fotocamera.
+    Blocked(Blocked),
     /// Contenuto da mostrare una volta e poi cancellare.
     ShowOnce { path: PathBuf, kind: Kind },
     /// Una chat appena creata o trovata, da aprire.
@@ -216,6 +232,12 @@ impl Hub {
         self.ctx.request_repaint_after(Duration::from_millis(100));
     }
 
+    /// Fa comparire la finestra della chiamata anche se Piuma è nascosta. Se è ridotta, ci pensa `App::logic`.
+    pub fn surface(&self) {
+        notify::unhide();
+        self.changed();
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Relaxed)
     }
@@ -236,6 +258,20 @@ impl Hub {
     pub fn update_live(&self, account: &str, chat: &str, change: impl FnOnce(&mut Live)) {
         change(self.live.lock().unwrap_or_else(|p| p.into_inner()).entry((account.into(), chat.into())).or_default());
         self.changed();
+    }
+
+    /// D'ora in poi interessa solo questa chat.
+    pub fn watch(&self, account: &str, chat: &str) {
+        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        live.iter_mut().filter(|((a, _), _)| a == account).for_each(|(_, l)| l.watched = false);
+        live.entry((account.into(), chat.into())).or_default().watched = true;
+    }
+
+    /// Senza collegamento non si sa più chi è in linea. Restituisce la chat di cui richiederlo.
+    pub fn forget_online(&self, account: &str) -> Option<String> {
+        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        live.iter_mut().filter(|((a, _), _)| a == account).for_each(|(_, l)| l.online = false);
+        live.iter().find(|((a, _), l)| a == account && l.watched).map(|((_, chat), _)| chat.clone())
     }
 
     pub fn found(&self, account: &str) -> Found {
@@ -369,6 +405,14 @@ impl Hub {
 
     pub fn ring(&self) {
         self.bell.send_replace(());
+    }
+
+    /// Dice che cosa non è andato; se manca un permesso, anche dove darlo.
+    pub fn complain(&self, e: &anyhow::Error) {
+        self.notify(match e.downcast_ref::<Blocked>() {
+            Some(blocked) => Notice::Blocked(*blocked),
+            None => Notice::Failed(format!("{e:#}")),
+        });
     }
 
     pub fn act(&self, account: &str, action: Action) {

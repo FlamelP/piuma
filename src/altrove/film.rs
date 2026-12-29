@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use eframe::egui::{self, ColorImage, TextureHandle};
 
 use crate::mp4::{Pace, Pictures, Sound};
@@ -136,7 +136,7 @@ impl Drop for Film {
 
 /// Apre l'uscita audio; il tempo del film avanza con i campioni che escono davvero.
 fn speaker(shared: &Arc<Shared>) -> Result<(cpal::Stream, u32)> {
-    let Some(device) = cpal::default_host().default_output_device() else { bail!(t!("nessuna uscita audio", "no audio output")) };
+    let device = crate::devices::speaker()?;
     let rate = device.default_output_config()?.sample_rate();
     let (mine, broken) = (shared.clone(), shared.clone());
     let stream = crate::audio::speak(

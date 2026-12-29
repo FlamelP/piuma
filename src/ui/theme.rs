@@ -340,3 +340,8 @@ pub fn lines(ui: &Ui, text: &str, at: egui::Pos2, right: f32, font: FontId, colo
     ui.painter().galley(at, galley, color);
     rect
 }
+
+/// Il riquadro degli avvisi che chiedono una scelta: più aria attorno che nei menu.
+pub fn sheet(ui: &egui::Ui) -> egui::Frame {
+    egui::Frame::popup(ui.style()).inner_margin(18.0)
+}

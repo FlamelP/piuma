@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use dispatch2::DispatchQueue;
 use eframe::egui::ColorImage;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_av_foundation::{self as av, AVCaptureVideoDataOutputSampleBufferDelegate};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
@@ -19,6 +19,7 @@ use objc2_core_video as cv;
 use objc2_foundation::{NSNumber, NSString};
 use objc2_video_toolbox as vt;
 
+use crate::devices::{self, Device, Kind};
 use crate::video::{BGRA, picture, settings};
 
 const H264: u32 = 0x6176_6331;
@@ -362,11 +363,12 @@ impl Session {
 pub struct Camera {
     session: Option<Session>,
     key: Arc<AtomicBool>,
+    frames: async_channel::Sender<Vec<u8>>,
 }
 
 impl Camera {
     pub async fn open(frames: async_channel::Sender<Vec<u8>>, show: impl Fn(ColorImage) + Send + Sync + 'static) -> Result<Self> {
-        allow().await?;
+        crate::permission::ask(Kind::Camera).await?;
         // L'avvio può durare qualche decimo di secondo.
         tokio::task::spawn_blocking(move || autoreleasepool(|_| Self::start(frames, Box::new(show)))).await?
     }
@@ -375,7 +377,11 @@ impl Camera {
         let key = Arc::new(AtomicBool::new(true));
         // SAFETY: oggetti creati e collegati qui; la sessione trattiene ingresso e uscita, l'uscita la coda.
         unsafe {
-            let device = av::AVCaptureDevice::defaultDeviceWithMediaType(av::AVMediaTypeVideo.context(t!("video non disponibile", "video not available"))?).context(t!("Nessuna fotocamera trovata", "No camera found"))?;
+            let chosen = devices::chosen(Kind::Camera).and_then(|d| av::AVCaptureDevice::deviceWithUniqueID(&NSString::from_str(&d.id)));
+            let device = match chosen {
+                Some(device) => device,
+                None => av::AVCaptureDevice::defaultDeviceWithMediaType(av::AVMediaTypeVideo.context(t!("video non disponibile", "video not available"))?).context(t!("Nessuna fotocamera trovata", "No camera found"))?,
+            };
             let input = av::AVCaptureDeviceInput::deviceInputWithDevice_error(&device).map_err(|e| anyhow!(tf!("Fotocamera non disponibile: {}", "Camera not available: {}", e.localizedDescription())))?;
             let session = av::AVCaptureSession::new();
             session.setSessionPreset(av::AVCaptureSessionPreset640x480);
@@ -383,7 +389,7 @@ impl Camera {
             let (name, format) = (NSString::from_str("PixelFormatType"), NSNumber::new_u32(BGRA));
             output.setVideoSettings(Some(&settings(&[(&name, &format)])));
             output.setAlwaysDiscardsLateVideoFrames(true);
-            let eye = Eye { encoder: Mutex::new(None), frames, key: key.clone(), show, last: Mutex::new(0.0) };
+            let eye = Eye { encoder: Mutex::new(None), frames: frames.clone(), key: key.clone(), show, last: Mutex::new(0.0) };
             let watcher = Watcher::alloc().set_ivars(eye);
             let watcher: Retained<Watcher> = msg_send![super(watcher), init];
             let queue = DispatchQueue::new("local.piuma.fotocamera", None);
@@ -394,13 +400,18 @@ impl Camera {
             session.addInput(&input);
             session.addOutput(&output);
             session.startRunning();
-            Ok(Self { session: Some(Session(session, watcher)), key })
+            Ok(Self { session: Some(Session(session, watcher)), key, frames })
         }
     }
 
     /// Il prossimo fotogramma sarà completo: serve a chi si è appena collegato o ne ha perso uno.
     pub fn refresh(&self) {
         self.key.store(true, Ordering::Relaxed);
+    }
+
+    /// Dove escono i suoi fotogrammi: chi la sostituisce continua da lì.
+    pub fn frames(&self) -> async_channel::Sender<Vec<u8>> {
+        self.frames.clone()
     }
 }
 
@@ -412,26 +423,16 @@ impl Drop for Camera {
     }
 }
 
-async fn allow() -> Result<()> {
-    let refused = t!("La fotocamera è bloccata. Consentila a Piuma in Impostazioni di Sistema, Privacy e sicurezza, Fotocamera", "The camera is blocked. Allow it for Piuma in System Settings, Privacy & Security, Camera");
-    let answer = {
-        // SAFETY: chiede solo il permesso; la risposta arriva una volta, da un thread qualunque.
-        unsafe {
-            let kind = av::AVMediaTypeVideo.context(t!("video non disponibile", "video not available"))?;
-            match av::AVCaptureDevice::authorizationStatusForMediaType(kind) {
-                av::AVAuthorizationStatus::Authorized => return Ok(()),
-                av::AVAuthorizationStatus::NotDetermined => {}
-                _ => bail!(refused),
-            }
-            let (tell, answer) = async_channel::bounded(1);
-            let done = block2::RcBlock::new(move |ok: Bool| {
-                let _ = tell.try_send(ok.as_bool());
-            });
-            av::AVCaptureDevice::requestAccessForMediaType_completionHandler(kind, &done);
-            answer
-        }
-    };
-    if answer.recv().await.unwrap_or(false) { Ok(()) } else { bail!(refused) }
+/// Le fotocamere collegate. Per elencarle non serve il permesso.
+pub fn list() -> Vec<Device> {
+    // SAFETY: legge soltanto; l'elenco è una copia.
+    autoreleasepool(|_| unsafe {
+        let Some(media) = av::AVMediaTypeVideo else { return Vec::new() };
+        // La ricerca più nuova vuole i tipi uno per uno, e cambiano a ogni macOS.
+        #[expect(deprecated)]
+        let all = av::AVCaptureDevice::devicesWithMediaType(media);
+        all.iter().map(|d| Device { id: d.uniqueID().to_string(), name: d.localizedName().to_string() }).collect()
+    })
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ mod calls;
 #[cfg_attr(not(target_os = "macos"), path = "altrove/camera.rs")]
 mod camera;
 mod demo;
+mod devices;
 #[cfg(any(test, not(target_os = "macos")))]
 #[path = "altrove/eco.rs"]
 mod eco;
@@ -39,6 +40,7 @@ mod hub;
 mod mcp;
 #[cfg_attr(not(target_os = "macos"), path = "altrove/notify.rs")]
 mod notify;
+mod permission;
 mod preview;
 mod pulse;
 mod queue;
@@ -105,6 +107,7 @@ fn main() -> Result<()> {
         "Piuma",
         options,
         Box::new(move |cc| {
+            devices::load(&store);
             let hub = hub::Hub::new(store, dir, cc.egui_ctx.clone());
             match theme.as_deref() {
                 Some("chiaro") => cc.egui_ctx.set_theme(egui::Theme::Light),

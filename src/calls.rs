@@ -20,8 +20,10 @@ use whatsapp_rust::voip::{CallEvent, CallHandle, CallLinkMedia, KeyframeUrgency,
 
 use crate::audio::{self, resample};
 use crate::camera::{self, Camera};
+use crate::devices::{self, Kind};
 use crate::hub::{Hub, Notice};
 use crate::notify;
+use crate::permission;
 
 const RATE: u32 = 16_000;
 /// WhatsApp vuole blocchi da 60 millesimi di secondo esatti.
@@ -72,6 +74,10 @@ struct Line {
     offer: Option<Box<IncomingCall>>,
     handle: Option<CallHandle>,
     camera: Option<Camera>,
+    /// Si sta già accettando, e si aspetta un permesso.
+    answering: bool,
+    /// Per dire all'audio che i dispositivi sono cambiati.
+    tune: Option<mpsc::Sender<()>>,
     request: Option<VideoUpgradeToken>,
 }
 
@@ -131,6 +137,13 @@ impl Calls {
         self.close(call.number);
     }
 
+    /// Riapre l'audio della chiamata con i dispositivi scelti adesso.
+    pub fn retune(&self) {
+        if let Some(tune) = &self.line().tune {
+            let _ = tune.send(());
+        }
+    }
+
     /// Cambia la chiamata solo se è ancora quella.
     fn change(&self, number: u64, change: impl FnOnce(&mut Call)) -> bool {
         match &mut self.line().call {
@@ -172,7 +185,7 @@ pub fn signal(hub: &Arc<Hub>, account: &str, chat: &str, incoming: &IncomingCall
                 return hub.notify(Notice::Call { from: name });
             };
             hub.calls.line().offer = Some(Box::new(incoming.clone()));
-            hub.changed();
+            hub.surface();
             notify::call(hub, &name, true);
             ring(hub.clone(), number);
         }
@@ -295,6 +308,11 @@ fn explain(error: &str) -> String {
 
 pub async fn dial(hub: &Arc<Hub>, client: &Client, account: &str, chat: &str, video: bool, link: bool) -> Result<()> {
     let to = chat.parse().map_err(|_| anyhow!(t!("indirizzo non valido", "invalid address")))?;
+    // Prima di far squillare: la risposta alla domanda del Mac può richiedere tempo.
+    permission::ask(Kind::Microphone).await?;
+    if video {
+        permission::ask(Kind::Camera).await?;
+    }
     let name = title(hub, account, chat);
     let number = hub.calls.open(account, chat, &name, Stage::Calling, "", video).context(t!("C'è già una chiamata in corso", "There's already a call in progress"))?;
     hub.calls.change(number, |c| c.link = link);
@@ -302,7 +320,7 @@ pub async fn dial(hub: &Arc<Hub>, client: &Client, account: &str, chat: &str, vi
     let started = async {
         let (frames, source) = async_channel::bounded(8);
         let camera = if video { Some(film(hub, number, frames).await?) } else { None };
-        let sound = Sound::open().await?;
+        let sound = Sound::open(hub).await?;
         let ends = video.then(|| (source, screen(hub, account, number)));
         let voip = client.voip();
         let handle = if link {
@@ -323,6 +341,23 @@ pub async fn dial(hub: &Arc<Hub>, client: &Client, account: &str, chat: &str, vi
 }
 
 pub async fn answer(hub: &Arc<Hub>, client: &Client, with_camera: bool) -> Result<()> {
+    {
+        // Mentre il Mac chiede il permesso si può premere di nuovo: vale la prima volta.
+        let mut line = hub.calls.line();
+        if std::mem::replace(&mut line.answering, true) {
+            return Ok(());
+        }
+    }
+    // Prima di accettare: chi chiama sente squillare finché non si può parlare davvero.
+    // Senza microfono la chiamata resta lì, ancora da accettare; senza fotocamera si risponde a voce.
+    let ready = async {
+        permission::ask(Kind::Microphone).await?;
+        let film = with_camera && hub.calls.current().is_some_and(|c| c.video);
+        anyhow::Ok(film && permission::ask(Kind::Camera).await.inspect_err(|e| hub.complain(e)).is_ok())
+    }
+    .await;
+    hub.calls.line().answering = false;
+    let with_camera: bool = ready?;
     let (number, offer, account, video) = {
         let mut line = hub.calls.line();
         let offer = line.offer.take().context(t!("La chiamata è già finita", "The call is already over"))?;
@@ -336,11 +371,11 @@ pub async fn answer(hub: &Arc<Hub>, client: &Client, with_camera: bool) -> Resul
         let (frames, source) = async_channel::bounded(8);
         let camera = if video && with_camera {
             // Senza fotocamera si risponde lo stesso, a voce.
-            film(hub, number, frames).await.inspect_err(|e| hub.notify(Notice::Failed(format!("{e:#}")))).ok()
+            film(hub, number, frames).await.inspect_err(|e| hub.complain(e)).ok()
         } else {
             None
         };
-        let sound = Sound::open().await?;
+        let sound = Sound::open(hub).await?;
         let ends = video.then(|| (source, screen(hub, &account, number)));
         let voip = client.voip();
         let handle = launch!(voip.accept(&offer), sound, ends);
@@ -366,7 +401,7 @@ async fn connect(hub: &Arc<Hub>, account: &str, number: u64, started: Result<(Ca
             Some(call) if call.number == number => {
                 call.id = handle.call_id().into();
                 let state = (call.muted, call.video);
-                (line.handle, line.camera) = (Some(handle.clone()), camera);
+                (line.handle, line.camera, line.tune) = (Some(handle.clone()), camera, Some(sound.tune.clone()));
                 Some(state)
             }
             _ => None,
@@ -544,6 +579,34 @@ pub async fn look(hub: &Arc<Hub>, on: bool) -> Result<()> {
     Ok(())
 }
 
+/// Passa alla fotocamera scelta adesso, senza che gli altri vedano il video fermarsi.
+pub async fn change_camera(hub: &Arc<Hub>) -> Result<()> {
+    let (number, frames, handle) = {
+        let mut line = hub.calls.line();
+        let Some(number) = line.call.as_ref().map(|c| c.number) else { return Ok(()) };
+        // Quella di prima si spegne qui.
+        let Some(old) = line.camera.take() else { return Ok(()) };
+        (number, old.frames(), line.handle.clone())
+    };
+    match film(hub, number, frames).await {
+        Ok(camera) => {
+            let mut line = hub.calls.line();
+            // Se nel frattempo si è riagganciato, quella nuova si spegne qui.
+            if line.call.as_ref().is_some_and(|c| c.number == number) {
+                line.camera = Some(camera);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            dark_again(hub, number);
+            if let Some(handle) = handle {
+                let _ = handle.stop_video().await;
+            }
+            Err(e)
+        }
+    }
+}
+
 /// Riaggancia o rifiuta.
 pub async fn hang_up(hub: &Arc<Hub>, client: &Client) -> Result<()> {
     let line = std::mem::take(&mut *hub.calls.line());
@@ -586,41 +649,77 @@ struct Sound {
     speaker: async_channel::Sender<Vec<i16>>,
     /// Le voci che la libreria non mescola da sola, con il nome di chi parla.
     others: async_channel::Sender<(String, Vec<i16>)>,
-    _open: mpsc::Sender<()>,
+    /// Un messaggio riapre l'audio; quando spariscono tutte le copie, si chiude.
+    tune: mpsc::Sender<()>,
 }
 
 impl Sound {
-    async fn open() -> Result<Self> {
+    async fn open(hub: &Arc<Hub>) -> Result<Self> {
         let (voice, microphone) = async_channel::bounded(16);
         let (speaker, heard) = async_channel::bounded(64);
         let (others, apart) = async_channel::bounded(64);
-        let (open, closed) = mpsc::channel::<()>();
+        let (tune, wishes) = mpsc::channel::<()>();
         let (ready, opened) = tokio::sync::oneshot::channel();
+        let hub = hub.clone();
         // Il componente audio resta sul filo che lo ha creato.
         std::thread::spawn(move || {
-            let unit = prepare(voice, heard, apart).and_then(|mut unit| {
+            let turn_on = |chosen: bool| {
+                let mut unit = prepare(voice.clone(), heard.clone(), apart.clone(), chosen)?;
                 unit.start().map_err(|e| anyhow!(tf!("Microfono o altoparlante non disponibili: {e}", "Microphone or speaker not available: {e}")))?;
-                Ok(unit)
-            });
-            match unit {
-                Ok(mut unit) => {
-                    if ready.send(Ok(())).is_ok() {
-                        let _ = closed.recv();
-                    }
-                    let _ = unit.stop();
+                anyhow::Ok(unit)
+            };
+            let open = || match turn_on(true) {
+                // Meglio parlare con i dispositivi del sistema che non parlare.
+                Err(e) if devices::chosen(Kind::Microphone).or(devices::chosen(Kind::Speaker)).is_some() => {
+                    let unit = turn_on(false)?;
+                    hub.notify(Notice::Failed(tf!("Uso l'audio del sistema: quello scelto non risponde ({e:#})", "Using the system's audio: the chosen device isn't responding ({e:#})")));
+                    Ok(unit)
                 }
-                Err(e) => drop(ready.send(Err(e))),
+                other => other,
+            };
+            let mut used = devices::in_use();
+            let mut unit = match open() {
+                Ok(unit) => Some(unit),
+                Err(e) => return drop(ready.send(Err(e))),
+            };
+            if ready.send(Ok(())).is_err() {
+                return;
+            }
+            loop {
+                match wishes.recv_timeout(Duration::from_secs(3)) {
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    // Cuffie collegate o staccate: si continua con quello che c'è.
+                    Err(mpsc::RecvTimeoutError::Timeout) if devices::in_use() == used => continue,
+                    _ => {}
+                }
+                if let Some(mut old) = unit.take() {
+                    let _ = old.stop();
+                }
+                used = devices::in_use();
+                unit = open().inspect_err(|e| hub.notify(Notice::Failed(format!("{e:#}")))).ok();
+            }
+            if let Some(mut unit) = unit {
+                let _ = unit.stop();
             }
         });
         opened.await.context(t!("audio non avviato", "audio not started"))??;
-        Ok(Self { microphone, speaker, others, _open: open })
+        Ok(Self { microphone, speaker, others, tune })
     }
 }
 
+/// kAudioOutputUnitProperty_CurrentDevice: quale dispositivo usa ciascun lato.
 #[cfg(target_os = "macos")]
-fn prepare(voice: async_channel::Sender<Vec<i16>>, heard: async_channel::Receiver<Vec<i16>>, apart: async_channel::Receiver<(String, Vec<i16>)>) -> Result<AudioUnit> {
+const CURRENT_DEVICE: u32 = 2000;
+
+#[cfg(target_os = "macos")]
+fn prepare(voice: async_channel::Sender<Vec<i16>>, heard: async_channel::Receiver<Vec<i16>>, apart: async_channel::Receiver<(String, Vec<i16>)>, chosen: bool) -> Result<AudioUnit> {
     let explain = |e: coreaudio::Error| anyhow!(tf!("Audio del Mac non disponibile: {e}", "Mac audio not available: {e}"));
     let mut unit = AudioUnit::new_uninitialized(IOType::VoiceProcessingIO).map_err(explain)?;
+    for (kind, side) in [(Kind::Speaker, Element::Output), (Kind::Microphone, Element::Input)] {
+        if let Some(number) = devices::mac_number(kind).filter(|_| chosen) {
+            unit.set_property(CURRENT_DEVICE, Scope::Global, side, Some(&number)).map_err(explain)?;
+        }
+    }
     let format = StreamFormat {
         sample_rate: RATE.into(),
         sample_format: SampleFormat::F32,
@@ -687,11 +786,17 @@ impl Unit {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn prepare(voice: async_channel::Sender<Vec<i16>>, heard: async_channel::Receiver<Vec<i16>>, apart: async_channel::Receiver<(String, Vec<i16>)>) -> Result<Unit> {
+fn prepare(voice: async_channel::Sender<Vec<i16>>, heard: async_channel::Receiver<Vec<i16>>, apart: async_channel::Receiver<(String, Vec<i16>)>, chosen: bool) -> Result<Unit> {
     use cpal::traits::{DeviceTrait, HostTrait};
-    let host = cpal::default_host();
-    let microphone = host.default_input_device().context(t!("Nessun microfono trovato", "No microphone found"))?;
-    let speaker = host.default_output_device().context(t!("nessuna uscita audio", "no audio output"))?;
+    let (microphone, speaker) = if chosen {
+        (devices::microphone()?, devices::speaker()?)
+    } else {
+        let host = cpal::default_host();
+        (
+            host.default_input_device().context(t!("Nessun microfono trovato", "No microphone found"))?,
+            host.default_output_device().context(t!("Nessuna uscita audio", "No audio output"))?,
+        )
+    };
     let rate = microphone.default_input_config()?.sample_rate();
     let mut narrow = Narrow::new(rate);
     let mut frame = Vec::with_capacity(FRAME);
@@ -868,13 +973,30 @@ mod tests {
         assert!(playout.waiting.len() <= LATE);
     }
 
-    /// Non avvia il microfono: controlla solo che macOS accetti il formato.
+    /// Non avvia il microfono: controlla solo che macOS accetti il formato e i dispositivi, uno per uno.
     #[test]
     #[ignore = "serve una scheda audio"]
+    #[cfg(target_os = "macos")]
     fn l_audio_del_mac_accetta_il_formato() {
-        let (voice, _microphone) = async_channel::bounded(1);
-        let (_speaker, heard) = async_channel::bounded(1);
-        let (_others, apart) = async_channel::bounded(1);
-        prepare(voice, heard, apart).unwrap();
+        let store = crate::store::Store::in_memory().unwrap();
+        let (told, wait) = mpsc::channel();
+        devices::refresh(move || told.send(()).unwrap());
+        wait.recv().unwrap();
+        let mut tries = vec![(Kind::Speaker, None)];
+        for kind in [Kind::Microphone, Kind::Speaker] {
+            tries.extend(devices::found(kind).into_iter().map(|d| (kind, Some(d))));
+        }
+        for (kind, device) in tries {
+            devices::choose(&store, kind, device.clone()).unwrap();
+            let (voice, _microphone) = async_channel::bounded(1);
+            let (_speaker, heard) = async_channel::bounded(1);
+            let (_others, apart) = async_channel::bounded(1);
+            let unit = prepare(voice, heard, apart, true).unwrap();
+            if device.is_some() {
+                let side = if kind == Kind::Speaker { Element::Output } else { Element::Input };
+                assert_eq!(Some(unit.get_property::<u32>(CURRENT_DEVICE, Scope::Global, side).unwrap()), devices::mac_number(kind));
+            }
+            devices::choose(&store, kind, None).unwrap();
+        }
     }
 }

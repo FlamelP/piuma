@@ -8,6 +8,9 @@ use objc2::rc::Retained;
 use objc2::{AnyThread, MainThreadMarker};
 use objc2_av_foundation as av;
 use objc2_core_media::CMTime;
+use objc2_foundation::NSString;
+
+use crate::devices::{self, Kind};
 
 /// Lato più lungo dei fotogrammi: oltre, su una finestra non si vede la differenza.
 const SIDE: f64 = 1280.0;
@@ -46,6 +49,10 @@ impl Film {
             let output = av::AVPlayerItemVideoOutput::initWithPixelBufferAttributes(av::AVPlayerItemVideoOutput::alloc(), Some(&options));
             item.addOutput(&output);
             let player = av::AVPlayer::playerWithPlayerItem(Some(&item), main);
+            // Un dispositivo scollegato fermerebbe il video: in quel caso si usa quello del sistema.
+            if let Some(speaker) = devices::mac_number(Kind::Speaker).and_then(|_| devices::mac_name(Kind::Speaker)) {
+                player.setAudioOutputDeviceUniqueID(Some(&NSString::from_str(&speaker)));
+            }
             player.play();
             Ok(Self { path: path.into(), player, item, output, turned, texture: None, playing: true, muted: false })
         }

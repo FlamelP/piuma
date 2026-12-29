@@ -42,6 +42,8 @@ pub enum Action {
     React { chat: String, id: String, emoji: String },
     /// Chiede chi ha reagito, quando si sa solo quanti sono.
     Reactors { chat: String, id: String },
+    /// Quando l'altro ha letto un messaggio, che Telegram dice solo se richiesto. Senza `id`, l'ultimo letto.
+    ReadTime { chat: String, id: Option<String> },
     Star { chat: String, id: String, on: bool },
     PinMessage { chat: String, id: String },
     Forward { chat: String, id: String, to: Vec<String> },
@@ -73,6 +75,8 @@ pub enum Action {
     /// Riaggancia, oppure rifiuta una chiamata in arrivo.
     HangUp,
     Microphone { on: bool },
+    /// Passa alla fotocamera appena scelta.
+    OtherCamera,
     Camera { on: bool },
     Ephemeral { chat: String, seconds: u32 },
     NewChat { phone: String },
@@ -229,7 +233,7 @@ impl Worker {
             if quiet {
                 eprintln!("whatsapp: {e:#}");
             } else {
-                self.hub.notify(Notice::Failed(format!("{e:#}")));
+                self.hub.complain(&e);
             }
         }
     }
@@ -647,6 +651,7 @@ impl Worker {
             }
 
             Action::Open { chat } => {
+                self.hub.watch(account, &chat);
                 if chat.ends_with("@s.whatsapp.net") {
                     let _ = client.presence().subscribe(jid(&chat)?).await;
                 }
@@ -726,6 +731,7 @@ impl Worker {
             Action::Call { chat, video, link } => crate::calls::dial(&self.hub, client, account, &chat, video, link).await?,
             Action::Answer { camera } => crate::calls::answer(&self.hub, client, camera).await?,
             Action::Camera { on } => crate::calls::look(&self.hub, on).await?,
+            Action::OtherCamera => crate::calls::change_camera(&self.hub).await?,
             Action::HangUp => crate::calls::hang_up(&self.hub, client).await?,
             Action::Microphone { on } => crate::calls::mute(&self.hub, !on).await?,
             Action::Block { chat, on } => {
@@ -874,12 +880,17 @@ impl Worker {
                 store.clear_chat(account, &chat, true)?;
             }
             // Esistono solo su Telegram.
-            Action::Reactors { .. } | Action::Ads { .. } | Action::FilmAds { .. } | Action::Find { .. } | Action::Follow { .. } | Action::AdView { .. } | Action::AdClick { .. } | Action::AdReport { .. } => {}
+            Action::Reactors { .. } | Action::ReadTime { .. } | Action::Ads { .. } | Action::FilmAds { .. } | Action::Find { .. } | Action::Follow { .. } | Action::AdView { .. } | Action::AdClick { .. } | Action::AdReport { .. } => {}
             Action::ShowOnline { on } => {
                 if on {
                     client.presence().set_available().await?;
+                    // Chi si mostra può vedere l'ultimo accesso degli altri: si parte dalla chat aperta.
+                    if let Some(chat) = self.hub.forget_online(account) {
+                        client.presence().subscribe(jid(&chat)?).await?;
+                    }
                 } else {
                     client.presence().set_unavailable().await?;
+                    self.hub.forget_online(account);
                 }
             }
             Action::ProfileName { name } => {

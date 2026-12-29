@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::{Context, Result, bail};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use unsafe_libopus as opus;
 
 pub const RATE: u32 = 48_000;
@@ -258,7 +258,7 @@ pub fn speak(device: &cpal::Device, fill: impl FnMut(&mut [f32]) + Send + 'stati
 /// Due note, per una chiamata in arrivo. Sul Mac si usa un suono di sistema.
 #[cfg(not(target_os = "macos"))]
 pub fn chime() -> Result<()> {
-    let device = cpal::default_host().default_output_device().context(t!("nessuna uscita audio", "no audio output"))?;
+    let device = crate::devices::speaker()?;
     let rate = device.default_output_config()?.sample_rate() as f32;
     let mut at = 0.0f32;
     let fill = move |out: &mut [f32]| {
@@ -299,7 +299,7 @@ pub struct Recorder {
 
 impl Recorder {
     pub fn start() -> Result<Self> {
-        let device = cpal::default_host().default_input_device().context(t!("Nessun microfono trovato", "No microphone found"))?;
+        let device = crate::devices::microphone()?;
         let samples = Arc::new(Mutex::new(Vec::new()));
         let sink = samples.clone();
         let (stream, rate) = listen(&device, move |heard| {
@@ -323,7 +323,7 @@ impl Recorder {
             bail!(t!("Il vocale è troppo corto", "The voice message is too short"));
         }
         if samples.iter().all(|s| s.abs() < 1e-6) {
-            bail!(t!("Il microfono non dà segnale. Consenti l'accesso a Piuma in Impostazioni di Sistema, Privacy e sicurezza, Microfono", "The microphone gives no signal. Allow it for Piuma in System Settings, Privacy & Security, Microphone"));
+            bail!(t!("Il microfono non dà segnale. Controlla nelle impostazioni di Piuma che sia quello giusto", "The microphone gives no signal. Check in Piuma's settings that it's the right one"));
         }
         let samples = resample(&samples, self.rate, RATE);
         write_voice(&path, &samples)?;
@@ -465,7 +465,7 @@ impl Stretch {
 fn play(path: &Path, deck: &Arc<Deck>, repaint: &impl Fn()) -> Result<()> {
     let samples = read(path)?;
     deck.seconds.store((samples.len() as u32).div_ceil(RATE), Ordering::Relaxed);
-    let device = cpal::default_host().default_output_device().context(t!("nessuna uscita audio", "no audio output"))?;
+    let device = crate::devices::speaker()?;
     let rate = device.default_output_config()?.sample_rate();
     let total = samples.len() as f32;
     let mut tape = Stretch { samples, next: 0, target: 0.0 };

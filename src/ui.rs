@@ -3,6 +3,7 @@
 mod ads;
 mod call;
 mod chat;
+mod devices;
 mod emoji;
 #[cfg_attr(target_os = "macos", path = "ui/emoji_mac.rs")]
 #[cfg_attr(not(target_os = "macos"), path = "ui/emoji_altrove.rs")]
@@ -35,12 +36,13 @@ use crate::actions::{self, Action};
 use crate::giphy::Giphy;
 use crate::audio::{self, Player, Recorder, Waves};
 use crate::demo;
-use crate::hub::{Hub, Notice, Status};
+use crate::hub::{Hub, Live, Notice, Status, Vague};
 use crate::store::{Account, ChatRow, Kind, Msg, Network, Reader, Section, Shelf};
 use crate::telegram::{self, Command};
 use crate::update;
 use crate::film::Film;
 use crate::scribe::Work;
+use crate::permission::Blocked;
 use crate::preview::Previews;
 use crate::video::Clip;
 use crate::whatsapp::{self, LinkCard, Sticker};
@@ -157,6 +159,12 @@ pub struct App {
     only_unread: bool,
     /// Si è chiesta una trascrizione senza il modello: si propone di scaricarlo. `None` dentro vuol dire un dettato.
     offer_whisper: Option<Option<Work>>,
+    /// Il permesso che manca, da spiegare.
+    blocked: Option<Blocked>,
+    asked_microphone: Option<async_channel::Receiver<bool>>,
+    devices_seen: Option<Instant>,
+    /// Nella finestra della chiamata si stanno scegliendo i dispositivi.
+    call_devices: bool,
     /// Il video che si sta scaricando per guardarlo.
     awaited: Option<String>,
     previews: Previews,
@@ -282,6 +290,10 @@ impl App {
             zoom: NO_ZOOM,
             only_unread: false,
             offer_whisper: None,
+            blocked: None,
+            asked_microphone: None,
+            devices_seen: None,
+            call_devices: false,
             awaited: None,
             previews: Previews::default(),
             typed_link: None,
@@ -389,9 +401,32 @@ impl App {
                 let path = if own.exists() { own } else { folder.join("gif-piuma-demo.mp4") };
                 self.photo = Some(path.to_string_lossy().into_owned());
             }
-            "video-due" | "video-gruppo" | "video-piccolo" => {
+            // Mio ultimo messaggio già letto, con l'ultimo accesso; "nascosto" quando WhatsApp non lo dice.
+            "letto" | "letto-nascosto" => {
+                if let Some(chat) = self.chats.iter().find(|c| c.title == "Anna Rossi").cloned() {
+                    let now = Timestamp::now().as_second();
+                    let mine = Msg { id: "letto-demo".into(), ts: now + 1, from_me: true, text: "Allora a dopo!".into(), status: crate::store::delivery::READ, ..Default::default() };
+                    let _ = self.hub.store.put_message(&chat.account, &chat.id, &mine, false);
+                    let _ = self.hub.store.batch(|c| crate::store::put_receipt(c, &chat.account, &chat.id, &mine.id, &chat.id, now - 600));
+                    self.hub.update_live(&chat.account, &chat.id, |live| {
+                        live.online = false;
+                        live.last_seen = (scene == "letto").then_some(now - 540);
+                    });
+                    self.open_chat(chat);
+                    self.show_panel(Panel::Info);
+                }
+            }
+            "dispositivi" => {
+                self.view = View::General;
+                self.form.wide.push("dispositivi");
+                self.offer_devices();
+            }
+            "bloccato" => self.blocked = Some(Blocked(crate::devices::Kind::Microphone)),
+            "video-due" | "video-gruppo" | "video-piccolo" | "video-dispositivi" => {
+                self.call_devices = scene == "video-dispositivi";
+                self.offer_devices();
                 let group = scene == "video-gruppo";
-                self.call_small = scene == "video-piccolo";
+                self.call_small = matches!(scene, "video-piccolo" | "video-dispositivi");
                 let title = if group { "Famiglia" } else { "Anna Rossi" };
                 if let Some(chat) = self.chats.iter().find(|c| c.title == title).cloned()
                     && let Some(number) = self.hub.calls.open(&chat.account, &chat.id, title, crate::calls::Stage::Talking, "demo", true)
@@ -417,6 +452,24 @@ impl App {
                     self.hub.calls.show(number, crate::calls::ME, scene([180, 130, 150]));
                     self.open_chat(chat);
                 }
+            }
+            // Come quando si è chiusa la finestra: la chiamata deve comparire lo stesso.
+            "chiamata-ridotta" | "chiamata-nascosta" => {
+                if scene == "chiamata-ridotta" {
+                    self.hub.ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(true));
+                } else {
+                    #[cfg(target_os = "macos")]
+                    crate::notify::hide();
+                }
+                let hub = self.hub.clone();
+                let chat = self.chats.iter().find(|c| c.title == "Anna Rossi").cloned();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(4));
+                    if let Some(chat) = chat {
+                        hub.calls.open(&chat.account, &chat.id, &chat.title, crate::calls::Stage::Incoming, "demo", true);
+                        hub.surface();
+                    }
+                });
             }
             "chiamata" => {
                 if let Some(chat) = self.chats.iter().find(|c| c.title == "Anna Rossi").cloned() {
@@ -831,10 +884,16 @@ impl App {
         };
         self.transcripts = self.open.as_ref().map(|c| self.hub.store.transcripts(&c.account, &c.id)).unwrap_or_default();
         self.readers.clear();
-        let Some(chat) = self.open.as_ref().filter(|c| c.is_group()) else { return };
+        let Some(chat) = self.open.as_ref().filter(|c| !c.is_channel()) else { return };
+        let since = self.messages.iter().map(|m| m.ts).min().unwrap_or_default();
+        let mut times = self.hub.store.read_times(&chat.account, &chat.id, since).unwrap_or_default();
+        for msg in self.messages.iter_mut().filter(|m| m.from_me) {
+            msg.read = times.remove(&msg.id).unwrap_or_default();
+        }
         for reader in self.hub.store.readers(&chat.account, &chat.id).unwrap_or_default() {
             // Chi ha scritto dopo ha di sicuro letto: la sua faccina sarebbe di troppo.
-            if !self.messages.iter().any(|m| m.sender == reader.id && m.ts >= reader.sent) {
+            let wrote = |m: &Msg| if chat.is_group() { m.sender == reader.id } else { !m.from_me };
+            if !self.messages.iter().any(|m| wrote(m) && m.ts >= reader.sent) {
                 self.readers.entry(reader.msg.clone()).or_default().push(reader);
             }
         }
@@ -904,6 +963,13 @@ impl App {
             match notice {
                 Notice::Done(text) => self.toast = Some(Toast { text, failed: false, since: Instant::now() }),
                 Notice::Failed(text) => self.fail(text),
+                Notice::Blocked(blocked) => {
+                    self.blocked = Some(blocked);
+                    // Si può rispondere dalla finestra della chiamata con questa ridotta: la spiegazione deve vedersi.
+                    let ctx = &self.hub.ctx;
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+                }
                 Notice::Open { account, chat } => {
                     if let Some(row) = self.hub.store.chat(&account, &chat) {
                         self.open_chat(row);
@@ -967,7 +1033,9 @@ impl App {
             self.open_chat(self.chats[next].clone());
         }
         if key(ui, Modifiers::NONE, Key::Escape) {
-            if self.offer_whisper.take().is_some() {
+            if self.blocked.take().is_some() {
+                // Basta averlo letto.
+            } else if self.offer_whisper.take().is_some() {
                 // Si è cambiata idea: la registrazione resta com'è.
             } else if self.once.is_some() || self.photo.is_some() {
                 self.close_viewer();
@@ -986,10 +1054,20 @@ impl App {
     }
 
     /// Un clic solo: scarica il modello e poi fa quello che si era chiesto.
+    /// Dispositivi inventati, per la dimostrazione.
+    fn offer_devices(&self) {
+        let list = |names: &[&str]| names.iter().map(|n| crate::devices::Device { id: format!("demo:{n}"), name: (*n).into() }).collect();
+        crate::devices::pretend([
+            list(&["Microfono del MacBook", "Cuffie USB"]),
+            list(&["Altoparlanti del MacBook", "Cuffie USB", "Schermo"]),
+            list(&["Fotocamera del MacBook", "Webcam"]),
+        ]);
+    }
+
     fn whisper_offer(&mut self, ui: &mut Ui) {
         let Some(work) = self.offer_whisper.clone() else { return };
         let mut answer = None;
-        let modal = egui::Modal::new(egui::Id::unique("offerta-whisper")).show(ui.ctx(), |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("offerta-whisper")).frame(theme::sheet(ui)).show(ui.ctx(), |ui| {
             ui.set_width(340.0);
             ui.label(theme::bold(t!("Attivare la trascrizione?", "Turn on transcription?"), 16.0));
             ui.add_space(6.0);
@@ -1296,6 +1374,8 @@ impl App {
     fn capture(&mut self, ctx: &egui::Context) {
         let Some(shot) = &mut self.shot else { return };
         ctx.request_repaint();
+        // L'immagine prende una finestra sola: la chiamata va disegnata dentro.
+        ctx.set_embed_viewports(true);
         shot.frames += 1;
         if shot.frames != 30 {
             return;
@@ -1424,6 +1504,8 @@ impl App {
         });
         self.viewer(ui);
         self.whisper_offer(ui);
+        self.microphone_answer(ui);
+        self.blocked_card(ui);
         self.call_card(ui);
         self.toast(ui);
         self.capture(&ui.ctx().clone());
@@ -1440,6 +1522,14 @@ fn closer((zoom, shift): (f32, egui::Vec2), by: f32, at: egui::Vec2) -> (f32, eg
 }
 
 impl eframe::App for App {
+    /// Con Piuma ridotta o nascosta non si disegna niente: durante una chiamata sì, perché ha una finestra sua.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let hidden = ctx.input(|i| i.viewport().visible() == Some(false));
+        if hidden && self.hub.calls.current().is_some() {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::RequestPaintWhileHidden);
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }
@@ -1530,6 +1620,27 @@ fn day_inside(ts: i64) -> String {
     match day(ts) {
         name if !crate::lang::english() || matches!(name.as_str(), "Today" | "Yesterday") => name.to_lowercase(),
         name => name,
+    }
+}
+
+/// "In linea" o l'ultimo accesso; `whole` se non c'è già un titolo che lo dice. Vuoto se non si sa.
+fn presence(live: &Live, whole: bool) -> String {
+    let still = live.online && (live.expires == 0 || live.expires > Timestamp::now().as_second());
+    if still {
+        return t!("In linea", "Online").into();
+    }
+    if let Some(seen) = live.online.then_some(live.expires).or(live.last_seen) {
+        let time = local(seen, "%H:%M");
+        return if whole { tf!("Ultimo accesso {} alle {time}", "Last seen {} at {time}", day_inside(seen)) } else { tf!("{} alle {time}", "{} at {time}", day(seen)) };
+    }
+    match live.vague {
+        Some(Vague::Recently) if whole => t!("Ultimo accesso di recente", "Last seen recently").into(),
+        Some(Vague::Week) if whole => t!("Ultimo accesso in settimana", "Last seen within a week").into(),
+        Some(Vague::Month) if whole => t!("Ultimo accesso nell'ultimo mese", "Last seen within a month").into(),
+        Some(Vague::Recently) => t!("Di recente", "Recently").into(),
+        Some(Vague::Week) => t!("In settimana", "Within a week").into(),
+        Some(Vague::Month) => t!("Nell'ultimo mese", "Within a month").into(),
+        None => String::new(),
     }
 }
 
@@ -1989,5 +2100,45 @@ mod tests {
             b.app.show_panel(panel);
             b.frames(3);
         }
+    }
+
+    #[test]
+    fn in_chiamata_l_elenco_dei_dispositivi_si_vede_intero() {
+        let mut b = Bench::new();
+        let height = |b: &Bench| b.ctx.memory(|m| m.area_rect(egui::Id::unique("chiamata"))).unwrap().height();
+        b.app.stage("video-dispositivi", None);
+        b.app.call_devices = false;
+        b.frames(4);
+        let closed = height(&b);
+        b.app.call_devices = true;
+        b.frames(6);
+        assert!(height(&b) - closed > 250.0, "{} {closed}", height(&b));
+    }
+
+    #[test]
+    fn sotto_l_ultimo_letto_c_e_l_ora() {
+        let mut b = Bench::new();
+        b.app.stage("letto", None);
+        b.frames(4);
+        assert_eq!(b.app.readers.keys().collect::<Vec<_>>(), ["letto-demo"]);
+        assert_eq!(b.app.messages.last().unwrap().read.len(), 1);
+        // Se poi risponde, l'ora resta solo nel menu.
+        let chat = b.app.open.clone().unwrap();
+        let answer = Msg { id: "risposta".into(), ts: Timestamp::now().as_second() + 5, text: "A dopo".into(), ..Default::default() };
+        b.app.hub.store.put_message(&chat.account, &chat.id, &answer, false).unwrap();
+        b.app.reload_messages();
+        assert!(b.app.readers.is_empty());
+        assert!(b.app.messages.iter().any(|m| m.read.len() == 1));
+    }
+
+    #[test]
+    fn in_linea_vale_finche_lo_dice_telegram() {
+        let now = Timestamp::now().as_second();
+        let live = |online, expires| Live { online, expires, ..Default::default() };
+        assert_eq!(presence(&live(true, 0), true), "In linea");
+        assert_eq!(presence(&live(true, now + 60), true), "In linea");
+        assert!(presence(&live(true, now - 60), true).starts_with("Ultimo accesso"));
+        assert_eq!(presence(&live(false, 0), true), "");
+        assert_eq!(presence(&Live { vague: Some(Vague::Week), ..Default::default() }, false), "In settimana");
     }
 }

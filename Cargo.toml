@@ -1,6 +1,6 @@
 [package]
 name = "piuma"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 description = "Lightweight native desktop client for multiple WhatsApp and Telegram accounts"
 license = "MIT"
@@ -41,7 +41,7 @@ getrandom = "0.4"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSSet", "NSDictionary", "NSLocale", "NSString", "NSURL", "NSValue", "NSError"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder", "NSRunningApplication"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder", "NSRunningApplication", "NSWindow"] }
 objc2-user-notifications = "0.3"
 block2 = "0.6"
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
@@ -51,6 +51,7 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "objc2-core-video"] }
 objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVPixelBuffer", "CVImageBuffer", "CVBuffer", "CVReturn"] }
 coreaudio-rs = "0.14"
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 notify-rust = "4.19"
@@ -68,6 +69,12 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 eframe = { version = "0.38", default-features = false, features = ["x11", "wayland"] }
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
 
+# Con PulseAudio o PipeWire si vedono i dispositivi veri, con il loro nome; senza, si usa ALSA.
+cpal = { version = "0.18", features = ["pulseaudio"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
+
 # Sul Mac serve solo alle prove.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 sonora = "0.3"
@@ -78,6 +85,13 @@ symphonia-codec-aac = "0.6"
 
 [build-dependencies]
 winresource = "0.1"
+
+# Le prove occupavano decine di GB, quasi tutti dati per il debug delle librerie.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 lto = "thin"

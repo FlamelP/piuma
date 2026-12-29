@@ -98,6 +98,12 @@ async fn handle(hub: &Arc<Hub>, account: &str, event: &Event, client: Arc<Client
             if hub.store.setting("show_online").as_deref() == Some("1") {
                 let _ = client.presence().set_available().await;
             }
+            // WhatsApp dimentica le richieste a ogni collegamento.
+            if let Some(chat) = hub.forget_online(account)
+                && let Ok(chat) = chat.parse::<Jid>()
+            {
+                let _ = client.presence().subscribe(chat).await;
+            }
             learn_people(hub, account);
             mark_gifs(hub, account);
             merge_copies(hub, account);
@@ -215,13 +221,14 @@ async fn handle(hub: &Arc<Hub>, account: &str, event: &Event, client: Arc<Client
             let source = &receipt.source;
             let mut others = None;
             // `source.is_group` nelle conferme resta sempre falso: si guarda l'indirizzo.
-            if chat.ends_with("@g.us") && status == delivery::READ && !source.is_from_me {
-                let reader = hub.store.canonical(account, &phone_first(&source.sender, source.sender_alt.as_ref()));
+            let group = chat.ends_with("@g.us");
+            if status == delivery::READ && !source.is_from_me {
+                let reader = if group { hub.store.canonical(account, &phone_first(&source.sender, source.sender_alt.as_ref())) } else { chat.clone() };
                 let ts = receipt.timestamp.as_secs();
                 hub.save(account, hub.store.batch(|c| {
                     receipt.message_ids.iter().try_for_each(|id| store::put_receipt(c, account, &chat, id.as_str(), &reader, ts))
                 }));
-                others = Some(hub.live(account, &chat).group.map_or(i64::MAX, |g| g.members.iter().filter(|m| !m.me).count() as i64));
+                others = group.then(|| hub.live(account, &chat).group.map_or(i64::MAX, |g| g.members.iter().filter(|m| !m.me).count() as i64));
             }
             for id in &receipt.message_ids {
                 // In un gruppo "letto" vuol dire letto da tutti, come sul telefono.
@@ -376,10 +383,11 @@ fn import_message(c: &rusqlite::Connection, account: &str, chat: &str, web: &wa:
     // Nel protocollo: 0 errore, 1 in attesa, 2 inviato, 3 consegnato, 4 letto, 5 ascoltato.
     msg.status = web.status.map_or(delivery::SENT, |s| (s as i64 - 1).clamp(delivery::SENT, delivery::READ));
     store::put_message(c, account, chat, &msg, false)?;
-    if from_me && chat.ends_with("@g.us") {
+    if from_me {
         for receipt in &web.user_receipt {
             if let Some(ts) = receipt.read_timestamp.or(receipt.played_timestamp).filter(|ts| *ts > 0) {
-                store::put_receipt(c, account, chat, id, &store::canonical(c, account, &receipt.user_jid), ts)?;
+                let reader = if chat.ends_with("@g.us") { store::canonical(c, account, &receipt.user_jid) } else { chat.to_string() };
+                store::put_receipt(c, account, chat, id, &reader, ts)?;
             }
         }
     }

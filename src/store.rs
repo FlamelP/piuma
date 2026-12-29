@@ -209,6 +209,8 @@ pub struct Msg {
     /// Il messaggio di cui questo è un'altra copia, e se è di qualità migliore. Vedi `fold`.
     pub copy_of: Option<(String, bool)>,
     pub reactions: Vec<Reaction>,
+    /// Per i miei: chi l'ha letto e quando, dal primo. Lo riempie l'interfaccia per la chat aperta.
+    pub read: Vec<(String, i64)>,
     pub poll: Vec<PollOption>,
 }
 
@@ -924,6 +926,36 @@ impl Store {
             Ok(Reader { id: r.get(0)?, name: r.get(1)?, msg: r.get(2)?, ts: r.get(3)?, sent: r.get(4)? })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Chi ha letto ogni mio messaggio e quando, dal primo che ha letto.
+    pub fn read_times(&self, account: &str, chat: &str, since: i64) -> Result<HashMap<String, Vec<(String, i64)>>> {
+        let conn = self.db();
+        let mut stmt = conn.prepare_cached(
+            "SELECT r.msg, COALESCE(n.name, '+' || substr(r.reader, 1, instr(r.reader || '@', '@') - 1)), r.ts FROM receipts r
+             JOIN messages m ON m.account=r.account AND m.chat=r.chat AND m.id=r.msg
+             LEFT JOIN names n ON n.account=r.account AND n.id=r.reader
+             WHERE r.account=?1 AND r.chat=?2 AND m.from_me=1 AND m.ts>=?3 ORDER BY r.ts",
+        )?;
+        let mut found: HashMap<String, Vec<(String, i64)>> = HashMap::new();
+        for row in stmt.query_map(params![account, chat, since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
+            let (msg, name, ts): (String, String, i64) = row?;
+            found.entry(msg).or_default().push((name, ts));
+        }
+        Ok(found)
+    }
+
+    /// Il mio ultimo messaggio letto, se non si sa ancora a che ora.
+    pub fn last_read(&self, account: &str, chat: &str) -> Option<String> {
+        let last: String = self
+            .db()
+            .query_row(
+                "SELECT id FROM messages WHERE account=?1 AND chat=?2 AND from_me=1 AND status>=?3 ORDER BY ts DESC, id DESC LIMIT 1",
+                params![account, chat, delivery::READ],
+                |r| r.get(0),
+            )
+            .ok()?;
+        (self.read_by(account, chat, &last) == 0).then_some(last)
     }
 
     /// Su Telegram le conferme dicono solo fin dove si è letto.
@@ -1716,6 +1748,21 @@ mod tests {
         found.sort();
         assert_eq!(found, [("anna".into(), "B".into(), 21), ("luca".into(), "A".into(), 12)]);
         assert_eq!(s.read_by("wa-1", "1@g.us", "A"), 2);
+        let times = s.read_times("wa-1", "1@g.us", 0).unwrap();
+        assert_eq!(times["A"].iter().map(|r| r.1).collect::<Vec<_>>(), [11, 12]);
+        assert_eq!(s.read_times("wa-1", "1@g.us", 15).unwrap().len(), 1, "solo i messaggi a schermo");
+    }
+
+    #[test]
+    fn l_ora_di_lettura_si_chiede_solo_se_manca() {
+        let s = store();
+        let mine = |id: &str, ts, status| Msg { from_me: true, status, ..msg(id, ts, "x") };
+        s.put_message("wa-1", "7", &mine("A", 10, delivery::READ), false).unwrap();
+        s.put_message("wa-1", "7", &mine("B", 20, delivery::DELIVERED), false).unwrap();
+        assert_eq!(s.last_read("wa-1", "7").as_deref(), Some("A"));
+        s.batch(|c| put_receipt(c, "wa-1", "7", "A", "7", 12)).unwrap();
+        assert_eq!(s.last_read("wa-1", "7"), None);
+        assert_eq!(s.read_times("wa-1", "7", 0).unwrap()["A"][0].1, 12);
     }
 
     #[test]

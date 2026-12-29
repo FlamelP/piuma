@@ -9,6 +9,7 @@ use eframe::egui::ColorImage;
 use nokhwa::pixel_format::FormatDecoder;
 use nokhwa::utils::{ApiBackend, CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType};
 
+use crate::devices::{self, Device, Kind};
 pub use crate::frame::upright;
 pub use crate::h264::Decoder;
 use crate::h264::{Encoder, Layout, RATE, fit, seen, shown};
@@ -31,11 +32,13 @@ const FORMATS: [(FrameFormat, Layout); 6] = [
 pub struct Camera {
     stop: Arc<AtomicBool>,
     key: Arc<AtomicBool>,
+    frames: async_channel::Sender<Vec<u8>>,
 }
 
 impl Camera {
     pub async fn open(frames: async_channel::Sender<Vec<u8>>, show: impl Fn(ColorImage) + Send + Sync + 'static) -> Result<Self> {
-        let camera = Self { stop: Arc::default(), key: Arc::new(AtomicBool::new(true)) };
+        crate::permission::ask(Kind::Camera).await?;
+        let camera = Self { stop: Arc::default(), key: Arc::new(AtomicBool::new(true)), frames: frames.clone() };
         let (stop, key) = (camera.stop.clone(), camera.key.clone());
         let (started, ready) = async_channel::bounded(1);
         // La fotocamera resta sul thread che l'ha aperta: Windows lo richiede.
@@ -58,6 +61,11 @@ impl Camera {
     pub fn refresh(&self) {
         self.key.store(true, Ordering::Relaxed);
     }
+
+    /// Dove escono i suoi fotogrammi: chi la sostituisce continua da lì.
+    pub fn frames(&self) -> async_channel::Sender<Vec<u8>> {
+        self.frames.clone()
+    }
 }
 
 impl Drop for Camera {
@@ -66,11 +74,25 @@ impl Drop for Camera {
     }
 }
 
-/// Accende la prima fotocamera che risponde: su Linux alcune voci dell'elenco non danno immagini.
+/// Windows dà a ogni fotocamera un codice. Linux solo un numero che cambia, e più voci per la stessa: lì conta il nome.
+fn id(about: &nokhwa::utils::CameraInfo) -> String {
+    if cfg!(windows) && !about.misc().is_empty() { about.misc() } else { about.human_name() }
+}
+
+pub fn list() -> Vec<Device> {
+    let found = nokhwa::query(ApiBackend::Auto).unwrap_or_default();
+    found.iter().map(|about| Device { id: id(about), name: about.human_name() }).collect()
+}
+
+/// Accende la fotocamera scelta, o la prima che risponde: su Linux alcune voci dell'elenco non danno immagini.
 fn start() -> Result<nokhwa::Camera> {
     let missing = || anyhow!(t!("Nessuna fotocamera trovata", "No camera found"));
     let mut failed = None;
-    for about in nokhwa::query(ApiBackend::Auto).map_err(|e| anyhow!(tf!("Fotocamera non disponibile: {e}", "Camera not available: {e}")))? {
+    let mut found = nokhwa::query(ApiBackend::Auto).map_err(|e| anyhow!(tf!("Fotocamera non disponibile: {e}", "Camera not available: {e}")))?;
+    if let Some(chosen) = devices::chosen(Kind::Camera) {
+        found.sort_by_key(|about| id(about) != chosen.id);
+    }
+    for about in found {
         match turn_on(about.index().clone()) {
             Ok(camera) => return Ok(camera),
             Err(e) => failed = failed.or(Some(e)),

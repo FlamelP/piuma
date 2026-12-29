@@ -21,9 +21,18 @@ impl App {
         let Some(call) = self.hub.calls.current() else {
             self.live.clear();
             // La prossima chiamata ricompare al suo posto, con la misura da rifare.
-            (self.call_place, self.call_height) = (None, 0.0);
+            (self.call_place, self.call_height, self.call_devices) = (None, 0.0, false);
             return;
         };
+        // Mentre si parla non si ascolta altro.
+        if call.stage != Stage::Incoming {
+            if let Some(player) = self.player.as_ref().filter(|p| !p.paused()) {
+                player.toggle();
+            }
+            if let Some(film) = self.film.as_mut().filter(|f| f.playing) {
+                film.toggle();
+            }
+        }
         for (who, image) in self.hub.calls.take_pictures() {
             match (image, self.live.get_mut(&who)) {
                 (Some(image), Some(texture)) => texture.set(image, egui::TextureOptions::LINEAR),
@@ -60,7 +69,7 @@ impl App {
     }
 
     fn call_width(&self, film: bool, room: egui::Vec2) -> f32 {
-        if film && !self.call_small { (room.x - 80.0).min((room.y - 190.0) * 4.0 / 3.0).clamp(360.0, 860.0) } else { 380.0 }
+        if film && !self.call_small { (room.x - 80.0).min((room.y - 190.0) * 4.0 / 3.0).clamp(420.0, 860.0) } else { 420.0 }
     }
 
     /// Una finestra sua, sopra alle altre app: si sposta su tutto lo schermo, anche su un altro monitor.
@@ -100,6 +109,8 @@ impl App {
             asked = self.call_body(&mut inside, call, state, film, group, width);
             height = inside.min_rect().height();
         });
+        #[cfg(target_os = "macos")]
+        crate::notify::everywhere(t!("Chiamata", "Call"));
         // Al prossimo disegno la finestra prende l'altezza giusta, anche dopo aver cambiato misura.
         if asked.1 {
             self.call_height = 0.0;
@@ -126,6 +137,10 @@ impl App {
             self.portrait(ui, face, &call.account, &call.chat, &call.name);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 asked.0 = buttons(ui, &t, call, group);
+                if call.stage != Stage::Incoming {
+                    let (fill, ink) = if self.call_devices { (t.ink, t.page) } else { (t.incoming, t.ink) };
+                    self.call_devices ^= round_button(ui, icon::SLIDERS_HORIZONTAL, t!("Scegli i dispositivi", "Choose devices"), fill, ink).clicked();
+                }
                 if film {
                     let (glyph, name) = if self.call_small { (icon::ARROWS_OUT_SIMPLE, t!("Ingrandisci", "Enlarge")) } else { (icon::ARROWS_IN_SIMPLE, t!("Rimpicciolisci", "Shrink")) };
                     asked.1 = round_button(ui, glyph, name, t.incoming, t.ink).clicked();
@@ -137,6 +152,9 @@ impl App {
                 });
             });
         });
+        if self.call_devices {
+            self.device_lists(ui, call.video);
+        }
         asked
     }
 

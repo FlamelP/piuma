@@ -10,6 +10,9 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn open_settings() {}
 
+/// Qui la finestra non si nasconde: si chiude o si riduce.
+pub fn unhide() {}
+
 pub fn denied() -> bool {
     false
 }

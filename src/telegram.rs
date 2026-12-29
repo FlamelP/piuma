@@ -23,7 +23,7 @@ use grammers_session::{Session, SessionData};
 use tokio::sync::mpsc;
 
 use crate::actions::{Action, gone, kind_of, mime, picture_path, portrait_path, safe_name};
-use crate::hub::{Ad, FilmAds, Found, GroupInfo, Hit, Hub, Member, Notice, Status};
+use crate::hub::{Ad, FilmAds, Found, GroupInfo, Hit, Hub, Live, Member, Notice, Status, Vague};
 use crate::pulse;
 use crate::queue::{self, Carried, Letter, Refused};
 use crate::store::{self, Kind, Msg, Shelf, delivery, role};
@@ -268,7 +268,13 @@ async fn connect(
                             tokio::spawn(async move { work.reacted(&chat, &id, reacted).await });
                         }
                     }
-                    progress(hub, account, &update.raw)
+                    progress(hub, account, &update.raw);
+                    // Che ha letto lo dice da solo, a che ora no.
+                    if let tl::enums::Update::ReadHistoryOutbox(read) = &update.raw {
+                        let chat = PeerId::from(&read.peer).to_string();
+                        let work = Work { hub: hub.clone(), account: account.into(), client: client.clone(), peers: peers.clone() };
+                        tokio::spawn(async move { work.execute(Action::ReadTime { chat, id: None }).await });
+                    }
                 }
                 _ => {}
             },
@@ -281,6 +287,8 @@ async fn connect(
                         tokio::spawn(async move { work.execute(Action::Ads { chat }).await });
                     }
                     if let Err(e) = refresh(hub, account, &client, &peers, &chat, peer).await { break e }
+                    let work = Work { hub: hub.clone(), account: account.into(), client: client.clone(), peers: peers.clone() };
+                    tokio::spawn(async move { work.execute(Action::Open { chat }).await });
                 },
                 Some(Command::Input(_) | Command::UsePhone) => {}
                 Some(Command::Act(action)) => {
@@ -328,6 +336,19 @@ fn number(id: i32) -> String {
     format!("{id:010}")
 }
 
+/// In linea, oppure quando lo è stato.
+fn seen(live: &mut Live, status: &tl::enums::UserStatus) {
+    use tl::enums::UserStatus as S;
+    (live.online, live.expires, live.last_seen, live.vague) = match status {
+        S::Online(now) => (true, now.expires.into(), None, None),
+        S::Offline(then) => (false, 0, Some(then.was_online.into()), None),
+        S::Recently(_) => (false, 0, None, Some(Vague::Recently)),
+        S::LastWeek(_) => (false, 0, None, Some(Vague::Week)),
+        S::LastMonth(_) => (false, 0, None, Some(Vague::Month)),
+        S::Empty => (false, 0, None, None),
+    };
+}
+
 /// Fin dove hanno letto gli altri, e che cosa si è letto o silenziato da un altro dispositivo.
 fn progress(hub: &Hub, account: &str, update: &tl::enums::Update) {
     use tl::enums::Update as U;
@@ -335,6 +356,11 @@ fn progress(hub: &Hub, account: &str, update: &tl::enums::Update) {
     let peer = |p: &tl::enums::Peer| PeerId::from(p).to_string();
     let saved = match update {
         U::ReadHistoryOutbox(u) => hub.store.read_up_to(account, &peer(&u.peer), &number(u.max_id)),
+        U::UserStatus(u) => {
+            let chat = PeerId::user(u.user_id).map(|p| p.to_string()).unwrap_or_default();
+            hub.update_live(account, &chat, |live| seen(live, &u.status));
+            return;
+        }
         U::ReadChannelOutbox(u) => hub.store.read_up_to(account, &channel(u.channel_id), &number(u.max_id)),
         U::ReadHistoryInbox(u) => hub.store.set_unread(account, &peer(&u.peer), u.still_unread_count.into()),
         U::ReadChannelInbox(u) => hub.store.set_unread(account, &channel(u.channel_id), u.still_unread_count.into()),
@@ -735,7 +761,7 @@ struct Work {
 impl Work {
     async fn execute(&self, action: Action) {
         // Le foto del profilo si chiedono da sole: se mancano restano le iniziali.
-        let quiet = matches!(action, Action::Ads { .. } | Action::FilmAds { .. } | Action::AdView { .. } | Action::AdClick { .. } | Action::Picture { .. } | Action::Reactors { .. } | Action::Gallery { .. } | Action::Info { .. } | Action::Read { .. } | Action::Typing { .. } | Action::Download { auto: true, .. });
+        let quiet = matches!(action, Action::Ads { .. } | Action::FilmAds { .. } | Action::AdView { .. } | Action::AdClick { .. } | Action::Picture { .. } | Action::Reactors { .. } | Action::Open { .. } | Action::ReadTime { .. } | Action::Gallery { .. } | Action::Info { .. } | Action::Read { .. } | Action::Typing { .. } | Action::Download { auto: true, .. });
         let silent = matches!(action, Action::Typing { .. } | Action::ShowOnline { .. } | Action::AdView { .. } | Action::AdClick { .. });
         match self.act(action).await {
             Ok(()) if silent => {}
@@ -886,7 +912,8 @@ impl Work {
         let (client, store, account) = (&self.client, &self.hub.store, self.account.as_str());
         match action {
             Action::Info { chat } => self.info(&chat).await?,
-            Action::Open { .. } => {}
+            Action::Open { chat } => self.meet(&chat).await?,
+            Action::ReadTime { chat, id } => self.read_time(&chat, id).await?,
             Action::Edit { chat, id, text } => {
                 client.edit_message(self.peer(&chat)?, id.parse()?, InputMessage::new().text(text.as_str())).await?;
                 store.edit(account, &chat, &id, &text)?;
@@ -1217,6 +1244,33 @@ impl Work {
             Err(e) => answer.error = Some(human(&e.into())),
         }
         self.hub.answer(&self.account, answer);
+    }
+
+    /// Aperta una chat a due: l'ultimo accesso, e a che ora ha letto l'ultima volta.
+    async fn meet(&self, chat: &str) -> Result<()> {
+        let peer = self.peer(chat)?;
+        if !matches!(peer.id.kind(), PeerKind::User) {
+            return Ok(());
+        }
+        let users = self.client.invoke(&tl::functions::users::GetUsers { id: vec![(&peer).into()] }).await?;
+        if let Some(tl::enums::User::User(user)) = users.first()
+            && let Some(status) = &user.status
+        {
+            self.hub.update_live(&self.account, chat, |live| seen(live, status));
+        }
+        self.read_time(chat, None).await
+    }
+
+    /// Telegram lo dice per una settimana, e solo se nessuno dei due nasconde l'ora di lettura.
+    async fn read_time(&self, chat: &str, id: Option<String>) -> Result<()> {
+        let peer = self.peer(chat)?;
+        if !matches!(peer.id.kind(), PeerKind::User) {
+            return Ok(());
+        }
+        let Some(id) = id.or_else(|| self.hub.store.last_read(&self.account, chat)) else { return Ok(()) };
+        let ask = tl::functions::messages::GetOutboxReadDate { peer: (&peer).into(), msg_id: id.parse()? };
+        let tl::enums::OutboxReadDate::Date(read) = self.client.invoke(&ask).await?;
+        self.hub.store.batch(|c| store::put_receipt(c, &self.account, chat, &id, chat, read.date.into()))
     }
 
     /// Chi ha reagito a un messaggio, con i nomi.

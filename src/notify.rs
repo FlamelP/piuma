@@ -10,7 +10,7 @@ use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
-use objc2_app_kit::{NSApplication, NSRunningApplication};
+use objc2_app_kit::{NSApplication, NSRunningApplication, NSWindowCollectionBehavior};
 use objc2_foundation::{NSArray, NSBundle, NSError, NSSet, NSString, NSURL};
 use objc2_user_notifications::*;
 
@@ -61,6 +61,32 @@ pub fn active() -> bool {
 pub fn hide() {
     if let Some(main) = MainThreadMarker::new() {
         NSApplication::sharedApplication(main).hide(None);
+    }
+}
+
+/// Riporta a schermo le finestre nascoste, senza togliere il posto all'app in uso.
+pub fn unhide() {
+    dispatch2::DispatchQueue::main().exec_async(|| {
+        if let Some(main) = MainThreadMarker::new() {
+            let app = NSApplication::sharedApplication(main);
+            if app.isHidden() {
+                app.unhideWithoutActivation();
+            }
+        }
+    });
+}
+
+/// La finestra con questo titolo si vede da ogni Scrivania. Sopra un'altra app a schermo intero il Mac non la fa
+/// passare: lì la chiamata si vede dalla notifica.
+pub fn everywhere(title: &str) {
+    let Some(main) = MainThreadMarker::new() else { return };
+    let wanted = NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::FullScreenAuxiliary;
+    for window in NSApplication::sharedApplication(main).windows() {
+        if window.collectionBehavior() != wanted && window.title().to_string() == title {
+            window.setCollectionBehavior(wanted);
+            // La scelta vale da quando la finestra viene messa a schermo.
+            window.orderFrontRegardless();
+        }
     }
 }
 

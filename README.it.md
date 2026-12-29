@@ -21,7 +21,9 @@ Un'app leggera per macOS, Windows e Linux che tiene più account WhatsApp e Tele
 - Risposte, modifiche, menzioni, sondaggi, sticker, GIF, vocali, foto e video
 - Ricerca in tutto Telegram, e anteprima dei link di ogni sito
 - Dettagli dei gruppi: persone, permessi, media, community, chi ha letto (WhatsApp)
+- Ora di lettura dei tuoi messaggi e ultimo accesso, quando l’altra persona non li nasconde. WhatsApp dice l’ultimo accesso solo se anche tu ti mostri in linea: si accende nelle impostazioni
 - Chiamate WhatsApp con cancellazione dell’eco e videochiamate sperimentali
+- Microfono, altoparlanti e fotocamera a scelta, anche durante una chiamata. Il Mac chiede il permesso prima della prima chiamata; Windows e Linux non mostrano richieste alle app come Piuma, ma se l’accesso è bloccato Piuma dice dove sbloccarlo
 - Lettore interno per video H.264 in file MP4, MOV e M4V su Windows e Linux
 - Foto dei messaggi e del profilo da ingrandire con un clic
 - Un filtro per vedere solo le chat da leggere

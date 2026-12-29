@@ -83,6 +83,14 @@ fn launch(target: &OsStr) -> bool {
     command.arg(target).status().is_ok_and(|s| s.success())
 }
 
+/// Una pagina delle impostazioni del sistema.
+pub fn open_settings(page: &str) {
+    let mut command = command(if cfg!(windows) { "explorer" } else { "/usr/bin/open" });
+    if let Ok(mut child) = command.arg(page).spawn() {
+        std::thread::spawn(move || child.wait());
+    }
+}
+
 /// `url` comincia con http:// o https://: lo garantisce chi chiama.
 pub fn open_url(url: &str) -> bool {
     launch(url.as_ref())

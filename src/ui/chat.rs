@@ -157,12 +157,8 @@ impl App {
                 1 => t!("1 persona", "1 person").into(),
                 n => tf!("{n} persone", "{n} people"),
             }
-        } else if live.online {
-            t!("In linea", "Online").into()
-        } else if let Some(seen) = live.last_seen {
-            tf!("Ultimo accesso {} alle {}", "Last seen {} at {}", super::day_inside(seen), local(seen, "%H:%M"))
         } else {
-            String::new()
+            super::presence(&live, true)
         };
         // Foto e nome al centro, uno sotto l'altro; il nome apre le informazioni.
         let circle = Rect::from_center_size(pos2(area.center().x, area.top() + 20.0), vec2(40.0, 40.0));
@@ -806,6 +802,12 @@ impl App {
         const SIDE: f32 = 17.0;
         const SHOWN: usize = 8;
         let t = Theme::of(ui);
+        if !chat.is_group() {
+            let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), SIDE), Sense::hover());
+            let place = pos2(line.right() - 12.0, line.center().y + 1.0);
+            ui.painter().text(place, egui::Align2::RIGHT_CENTER, read_at(readers[0].ts), FontId::proportional(12.0), t.soft);
+            return;
+        }
         let name = |r: &Reader| if r.name.is_empty() { r.id.split('@').next().map(|n| format!("+{n}")).unwrap_or_default() } else { r.name.clone() };
         let shown = readers.len().min(SHOWN);
         let rest = if readers.len() > SHOWN { format!("+{}", readers.len() - SHOWN) } else { String::new() };
@@ -1835,14 +1837,20 @@ impl App {
             let send = round_button(ui, icon::ARROW_UP, t!("Invia (Invio)", "Send (Enter)"), fill, ink).clicked();
             if record {
                 self.player = None;
-                match Recorder::start() {
-                    Ok(recorder) => self.recorder = Some(recorder),
-                    Err(e) => self.fail(format!("{e:#}")),
+                if self.microphone_allowed() {
+                    self.record();
                 }
             } else if (send || enter) && !(empty && self.editing.is_none()) {
                 self.send(chat);
             }
         });
+    }
+
+    pub(super) fn record(&mut self) {
+        match Recorder::start() {
+            Ok(recorder) => self.recorder = Some(recorder),
+            Err(e) => self.fail(format!("{e:#}")),
+        }
     }
 
     fn attachment_row(&mut self, ui: &mut Ui) {
@@ -2107,6 +2115,52 @@ fn ask_reactors(ui: &Ui, chat: &ChatRow, msg: &Msg, wishes: &mut Vec<Wish>) {
     }
 }
 
+fn read_at(ts: i64) -> String {
+    tf!("Letto {} alle {}", "Read {} at {}", super::day_inside(ts), local(ts, "%H:%M"))
+}
+
+/// In cima al menu di un mio messaggio: se e quando è stato letto.
+fn read_note(ui: &mut Ui, chat: &ChatRow, msg: &Msg, wishes: &mut Vec<Wish>) {
+    if !msg.from_me || msg.status <= delivery::PENDING || msg.deleted || chat.is_channel() {
+        return;
+    }
+    let note = |ui: &mut Ui, text: String| {
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(RichText::new(text).size(12.5).color(Theme::of(ui).soft)).selectable(false));
+        ui.separator();
+    };
+    match msg.read.as_slice() {
+        [] if msg.status >= delivery::READ => {
+            // L'ora Telegram la dice solo se la si chiede.
+            if chat.network == Network::Telegram && !chat.is_group() {
+                let (key, now) = (Id::unique(("quando letto", &msg.id)), ui.input(|i| i.time));
+                if ui.data(|d| d.get_temp::<f64>(key)).is_none_or(|last| now - last > 30.0) {
+                    ui.data_mut(|d| d.insert_temp(key, now));
+                    wishes.push(Wish::Act(Action::ReadTime { chat: chat.id.clone(), id: Some(msg.id.clone()) }));
+                }
+            }
+            note(ui, t!("Letto", "Read").into());
+        }
+        [] if msg.status == delivery::DELIVERED => note(ui, t!("Consegnato", "Delivered").into()),
+        [] => {}
+        [(_, ts)] if !chat.is_group() => note(ui, read_at(*ts)),
+        readers => {
+            let title = if let [_] = readers { t!("Letto da 1 persona", "Read by 1 person").into() } else { tf!("Letto da {} persone", "Read by {} people", readers.len()) };
+            ui.menu_button(title, |ui| {
+                ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    for (name, ts) in readers.iter().rev() {
+                        ui.horizontal(|ui| {
+                            ui.label(name);
+                            ui.label(RichText::new(format!("{}, {}", day(*ts), local(*ts, "%H:%M"))).size(12.5).color(Theme::of(ui).soft));
+                        });
+                    }
+                });
+            });
+            ui.separator();
+        }
+    }
+}
+
 /// "Tu, Anna Rossi, Luca Neri e altri 3".
 fn who_reacted(reaction: &Reaction) -> String {
     const SHOWN: usize = 12;
@@ -2125,6 +2179,7 @@ fn who_reacted(reaction: &Reaction) -> String {
 fn message_menu(ui: &mut Ui, chat: &ChatRow, msg: &Msg, wishes: &mut Vec<Wish>) {
     ui.set_min_width(190.0);
     ask_reactors(ui, chat, msg, wishes);
+    read_note(ui, chat, msg, wishes);
     let id = || msg.id.clone();
     let to = || chat.id.clone();
     let mut item = |ui: &mut Ui, text: &str, wish: Wish| {

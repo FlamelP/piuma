@@ -67,9 +67,12 @@ impl App {
                 if group.i_am_admin {
                     self.permissions(ui, chat, group, whatsapp);
                 }
-            } else if !live.about.is_empty() {
-                section(ui, "Info", None);
-                card(ui, |ui| ui.add(egui::Label::new(&live.about).wrap()));
+            } else {
+                if !live.about.is_empty() {
+                    section(ui, "Info", None);
+                    card(ui, |ui| ui.add(egui::Label::new(&live.about).wrap()));
+                }
+                self.last_seen(ui, chat, &live);
             }
             section(ui, t!("Sfondo", "Wallpaper"), None);
             card(ui, |ui| self.wall_picker(ui, &super::wall::key(&chat.account, &chat.id)));
@@ -209,6 +212,32 @@ impl App {
         });
         if keep {
             self.form.editing = Some((what, text));
+        }
+    }
+
+    /// WhatsApp dice l'ultimo accesso degli altri solo a chi si fa vedere in linea: se manca, qui si legge perché.
+    fn last_seen(&mut self, ui: &mut Ui, chat: &ChatRow, live: &Live) {
+        if chat.is_channel() || chat.role == role::TELEGRAM_BOT || live.blocked {
+            return;
+        }
+        let known = super::presence(live, false);
+        let hidden = chat.network == Network::WhatsApp && !self.setting("show_online", false);
+        section(ui, t!("Ultimo accesso", "Last seen"), None);
+        let show = card(ui, |ui| {
+            if !known.is_empty() {
+                ui.label(known);
+                return false;
+            }
+            let why = if hidden {
+                t!("WhatsApp lo dice solo a chi si fa vedere in linea, e ora tu non ti mostri.", "WhatsApp only tells people who show when they're online, and right now you don't.")
+            } else {
+                t!("Non disponibile. Forse questa persona lo nasconde.", "Not available. This person may be hiding it.")
+            };
+            ui.add(egui::Label::new(why).wrap());
+            hidden && link(ui, t!("Mostrami in linea", "Show me online"))
+        });
+        if show {
+            self.show_online(true);
         }
     }
 
@@ -623,12 +652,13 @@ fn section(ui: &mut Ui, title: &str, action: Option<&str>) -> bool {
     .inner
 }
 
-fn card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) {
+fn card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
     let fill = Theme::of(ui).wash(false);
     Frame::new().fill(fill).corner_radius(14).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        content(ui);
-    });
+        content(ui)
+    })
+    .inner
 }
 
 fn highlight(ui: &Ui, rect: Rect, response: &Response, t: &Theme) {

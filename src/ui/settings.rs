@@ -351,6 +351,15 @@ impl App {
         Some(on)
     }
 
+    pub(super) fn show_online(&mut self, on: bool) {
+        if let Err(e) = self.hub.store.set_setting("show_online", if on { "1" } else { "0" }) {
+            return self.fail(tf!("Scelta non salvata: {e}", "Choice not saved: {e}"));
+        }
+        for account in self.accounts.clone().iter().filter(|a| a.network == Network::WhatsApp) {
+            self.act(&account.id, Action::ShowOnline { on });
+        }
+    }
+
     fn preferences(&mut self, ui: &mut Ui, account: &Account) {
         if let Some(Status::Syncing(text)) = self.hub.status(&account.id) {
             ui.horizontal(|ui| {
@@ -402,12 +411,10 @@ impl App {
         ui.add_space(14.0);
         ui.label(bold(t!("Privacy", "Privacy"), 16.0));
         self.switch(ui, "read_receipts", true, t!("Manda le conferme di lettura su WhatsApp", "Send read receipts on WhatsApp"), t!("Se le togli, sul telefono le chat restano da leggere.", "If you turn them off, chats stay unread on your phone."));
-        let online = self.switch(ui, "show_online", false, t!("Mostrami in linea su WhatsApp mentre Piuma è aperta", "Show me online on WhatsApp while Piuma is open"), t!("Serve anche per vedere quando gli altri sono in linea.", "Also needed to see when others are online."));
+        let online = self.switch(ui, "show_online", false, t!("Mostrami in linea su WhatsApp mentre Piuma è aperta", "Show me online on WhatsApp while Piuma is open"), t!("Serve anche per vedere quando gli altri sono in linea e il loro ultimo accesso.", "Also needed to see when others are online and when they were last seen."));
         ui.weak(t!("Telegram non permette alle app di nasconderle: lì decidi chi ti vede in linea dalle sue impostazioni di privacy.", "Telegram doesn't let apps hide these: choose who sees you online in its privacy settings."));
         if let Some(on) = online {
-            for other in self.accounts.clone().iter().filter(|a| a.network == Network::WhatsApp) {
-                self.act(&other.id, Action::ShowOnline { on });
-            }
+            self.show_online(on);
         }
         self.switch(ui, "link_previews", true, t!("Mostra l'anteprima dei link", "Show link previews"), t!("Titolo e immagine si chiedono al sito del link.", "Title and image are requested from the link's site."));
         if self.setting("link_previews", true) {
@@ -428,6 +435,8 @@ impl App {
             self.switch(ui, "notify_sound", true, t!("Fai un suono", "Play a sound"), "");
         }
         self.switch(ui, "dock_badge", true, t!("Mostra sull'icona quanti messaggi ho da leggere", "Show the number of unread messages on the icon"), "");
+        ui.add_space(14.0);
+        self.device_menus(ui);
         ui.add_space(14.0);
         ui.label(bold(t!("Foto e vocali", "Photos and voice messages"), 16.0));
         self.switch(ui, "auto_download", true, t!("Scarica da sole foto e vocali", "Download photos and voice messages automatically"), "");
