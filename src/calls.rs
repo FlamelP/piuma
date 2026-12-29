@@ -663,19 +663,28 @@ impl Sound {
         let hub = hub.clone();
         // Il componente audio resta sul filo che lo ha creato.
         std::thread::spawn(move || {
-            let turn_on = |chosen: bool| {
-                let mut unit = prepare(voice.clone(), heard.clone(), apart.clone(), chosen)?;
-                unit.start().map_err(|e| anyhow!(tf!("Microfono o altoparlante non disponibili: {e}", "Microphone or speaker not available: {e}")))?;
-                anyhow::Ok(unit)
-            };
-            let open = || match turn_on(true) {
+            let open = || {
+                let unit = turn_on(&voice, &heard, &apart, true);
+                let trouble = match &unit {
+                    Err(e) => Some(format!("{e:#}")),
+                    Ok(unit) => unit.silent(),
+                };
+                let Some(trouble) = trouble else { return unit };
                 // Meglio parlare con i dispositivi del sistema che non parlare.
-                Err(e) if devices::chosen(Kind::Microphone).or(devices::chosen(Kind::Speaker)).is_some() => {
-                    let unit = turn_on(false)?;
-                    hub.notify(Notice::Failed(tf!("Uso l'audio del sistema: quello scelto non risponde ({e:#})", "Using the system's audio: the chosen device isn't responding ({e:#})")));
-                    Ok(unit)
+                if devices::chosen(Kind::Microphone).or(devices::chosen(Kind::Speaker)).is_some()
+                    && let Ok(system) = turn_on(&voice, &heard, &apart, false)
+                    && (unit.is_err() || system.silent().is_none())
+                {
+                    hub.notify(Notice::Failed(tf!("Uso l'audio del sistema: quello scelto non risponde ({trouble})", "Using the system's audio: the chosen one isn't responding ({trouble})")));
+                    return Ok(system);
                 }
-                other => other,
+                if unit.is_ok() {
+                    hub.notify(Notice::Failed(tf!(
+                        "{trouble}. Tu senti gli altri, ma loro non sentono te: collega un microfono o delle cuffie, Piuma li usa subito.",
+                        "{trouble}. You can hear the others, but they can't hear you: connect a microphone or headset and Piuma will use it right away."
+                    )));
+                }
+                unit
             };
             let mut used = devices::in_use();
             let mut unit = match open() {
@@ -712,7 +721,7 @@ impl Sound {
 const CURRENT_DEVICE: u32 = 2000;
 
 #[cfg(target_os = "macos")]
-fn prepare(voice: async_channel::Sender<Vec<i16>>, heard: async_channel::Receiver<Vec<i16>>, apart: async_channel::Receiver<(String, Vec<i16>)>, chosen: bool) -> Result<AudioUnit> {
+fn together(voice: async_channel::Sender<Vec<i16>>, heard: async_channel::Receiver<Vec<i16>>, apart: async_channel::Receiver<(String, Vec<i16>)>, chosen: bool) -> Result<AudioUnit> {
     let explain = |e: coreaudio::Error| anyhow!(tf!("Audio del Mac non disponibile: {e}", "Mac audio not available: {e}"));
     let mut unit = AudioUnit::new_uninitialized(IOType::VoiceProcessingIO).map_err(explain)?;
     for (kind, side) in [(Kind::Speaker, Element::Output), (Kind::Microphone, Element::Input)] {
@@ -761,62 +770,113 @@ fn prepare(voice: async_channel::Sender<Vec<i16>>, heard: async_channel::Receive
     Ok(unit)
 }
 
-/// Fuori dal Mac: ingresso e uscita separati, ciascuno alla sua frequenza.
-#[cfg(not(target_os = "macos"))]
-struct Unit {
-    input: cpal::Stream,
-    output: cpal::Stream,
+/// L'audio aperto di una chiamata.
+enum Unit {
+    /// Il componente del Mac, che toglie l'eco da sé ma vuole per forza un microfono.
+    #[cfg(target_os = "macos")]
+    Together(AudioUnit),
+    /// Ingresso e uscita separati, ciascuno alla sua frequenza. Senza ingresso si ascolta soltanto, e si sa perché.
+    Separate { input: Result<cpal::Stream>, output: cpal::Stream },
 }
 
-#[cfg(not(target_os = "macos"))]
 impl Unit {
     fn start(&mut self) -> Result<()> {
         use cpal::traits::StreamTrait;
-        self.input.play()?;
-        self.output.play()?;
+        match self {
+            #[cfg(target_os = "macos")]
+            Unit::Together(unit) => unit.start()?,
+            Unit::Separate { input, output } => {
+                if let Ok(stream) = input
+                    && let Err(e) = stream.play()
+                {
+                    *input = Err(e.into());
+                }
+                output.play()?;
+            }
+        }
         Ok(())
     }
 
     fn stop(&mut self) -> Result<()> {
         use cpal::traits::StreamTrait;
-        self.input.pause()?;
-        self.output.pause()?;
+        match self {
+            #[cfg(target_os = "macos")]
+            Unit::Together(unit) => unit.stop()?,
+            Unit::Separate { input, output } => {
+                if let Ok(input) = input {
+                    input.pause()?;
+                }
+                output.pause()?;
+            }
+        }
         Ok(())
+    }
+
+    /// Perché gli altri non sentono niente, se è così.
+    fn silent(&self) -> Option<String> {
+        match self {
+            Unit::Separate { input: Err(e), .. } => Some(format!("{e:#}")),
+            _ => None,
+        }
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn prepare(voice: async_channel::Sender<Vec<i16>>, heard: async_channel::Receiver<Vec<i16>>, apart: async_channel::Receiver<(String, Vec<i16>)>, chosen: bool) -> Result<Unit> {
-    use cpal::traits::{DeviceTrait, HostTrait};
+type Voices = async_channel::Receiver<(String, Vec<i16>)>;
+
+/// Apre e avvia l'audio con i dispositivi scelti, o con quelli del sistema.
+fn turn_on(voice: &async_channel::Sender<Vec<i16>>, heard: &async_channel::Receiver<Vec<i16>>, apart: &Voices, chosen: bool) -> Result<Unit> {
+    #[cfg(target_os = "macos")]
+    if devices::microphone().is_ok() {
+        let unit = together(voice.clone(), heard.clone(), apart.clone(), chosen).map(Unit::Together);
+        match unit.and_then(|mut unit| unit.start().map(|()| unit)) {
+            Ok(unit) => return Ok(unit),
+            // Succede con certi dispositivi: si va avanti con il nostro filtro dell'eco.
+            Err(e) => eprintln!("audio: {e:#}"),
+        }
+    }
     let (microphone, speaker) = if chosen {
-        (devices::microphone()?, devices::speaker()?)
+        (devices::microphone(), devices::speaker()?)
     } else {
+        use cpal::traits::HostTrait;
         let host = cpal::default_host();
         (
-            host.default_input_device().context(t!("Nessun microfono trovato", "No microphone found"))?,
+            host.default_input_device().context(t!("Nessun microfono trovato", "No microphone found")),
             host.default_output_device().context(t!("Nessuna uscita audio", "No audio output"))?,
         )
     };
-    let rate = microphone.default_input_config()?.sample_rate();
-    let mut narrow = Narrow::new(rate);
-    let mut frame = Vec::with_capacity(FRAME);
-    let mut eco = crate::eco::Eco::new();
+    let mut unit = separate(voice.clone(), heard.clone(), apart.clone(), microphone, speaker)?;
+    unit.start().map_err(|e| anyhow!(tf!("Altoparlante non disponibile: {e}", "Speaker not available: {e}")))?;
+    Ok(unit)
+}
+
+/// Quello che si sente e quello che si dice passano da due strade separate; l'eco lo toglie Piuma.
+fn separate(voice: async_channel::Sender<Vec<i16>>, heard: async_channel::Receiver<Vec<i16>>, apart: Voices, microphone: Result<cpal::Device>, speaker: cpal::Device) -> Result<Unit> {
+    use cpal::traits::DeviceTrait;
     let (played, playing) = async_channel::bounded::<Vec<f32>>(64);
-    let (input, _) = audio::listen(&microphone, move |samples| {
-        while let Ok(part) = playing.try_recv() {
-            eco.played(&part);
-        }
-        for sample in samples {
-            narrow.push(*sample, |sample| {
-                eco.heard(sample, |sample| {
-                    frame.push((sample.clamp(-1.0, 1.0) * 32767.0) as i16);
-                    if frame.len() == FRAME {
-                        let _ = voice.try_send(std::mem::replace(&mut frame, Vec::with_capacity(FRAME)));
-                    }
+    let quiet = voice.clone();
+    let input = microphone.and_then(|microphone| {
+        let mut narrow = Narrow::new(microphone.default_input_config()?.sample_rate());
+        let mut frame = Vec::with_capacity(FRAME);
+        let mut eco = crate::eco::Eco::new();
+        let (input, _) = audio::listen(&microphone, move |samples| {
+            while let Ok(part) = playing.try_recv() {
+                eco.played(&part);
+            }
+            for sample in samples {
+                narrow.push(*sample, |sample| {
+                    eco.heard(sample, |sample| {
+                        frame.push((sample.clamp(-1.0, 1.0) * 32767.0) as i16);
+                        if frame.len() == FRAME {
+                            let _ = voice.try_send(std::mem::replace(&mut frame, Vec::with_capacity(FRAME)));
+                        }
+                    });
                 });
-            });
-        }
-    })?;
+            }
+        })?;
+        Ok(input)
+    });
+    // Senza microfono si manda silenzio, al ritmo di quello che si ascolta: la chiamata resta viva.
+    let (mute, mut owed) = (input.is_err(), 0);
 
     let mut playout = Playout::default();
     let mut voices: HashMap<String, Playout> = HashMap::new();
@@ -845,16 +905,22 @@ fn prepare(voice: async_channel::Sender<Vec<i16>>, heard: async_channel::Receive
                 *sample = before + (after - before) * at as f32;
                 at += step;
             }
+            if mute {
+                owed += heard_here.len();
+                while owed >= FRAME {
+                    owed -= FRAME;
+                    let _ = quiet.try_send(vec![0; FRAME]);
+                }
+            }
             // Il microfono deve sapere che cosa sta uscendo, per toglierlo.
             let _ = played.try_send(heard_here);
         },
         |e| eprintln!("audio: {e}"),
     )?;
-    Ok(Unit { input, output })
+    Ok(Unit::Separate { input, output })
 }
 
 /// Porta il microfono a 16 kHz facendo la media, senza perdere il filo tra un blocco e l'altro.
-#[cfg(any(test, not(target_os = "macos")))]
 struct Narrow {
     step: f64,
     at: f64,
@@ -863,7 +929,6 @@ struct Narrow {
     last: f32,
 }
 
-#[cfg(any(test, not(target_os = "macos")))]
 impl Narrow {
     fn new(rate: u32) -> Self {
         Self { step: f64::from(RATE) / f64::from(rate.max(1)), at: 0.0, sum: 0.0, count: 0.0, last: 0.0 }
@@ -991,12 +1056,35 @@ mod tests {
             let (voice, _microphone) = async_channel::bounded(1);
             let (_speaker, heard) = async_channel::bounded(1);
             let (_others, apart) = async_channel::bounded(1);
-            let unit = prepare(voice, heard, apart, true).unwrap();
+            let unit = together(voice, heard, apart, true).unwrap();
             if device.is_some() {
                 let side = if kind == Kind::Speaker { Element::Output } else { Element::Input };
                 assert_eq!(Some(unit.get_property::<u32>(CURRENT_DEVICE, Scope::Global, side).unwrap()), devices::mac_number(kind));
             }
             devices::choose(&store, kind, None).unwrap();
+        }
+    }
+
+    /// Apre davvero microfono e altoparlante, senza far uscire suoni: è la strada di riserva del Mac.
+    #[test]
+    #[ignore = "serve una scheda audio"]
+    fn l_audio_separato_ascolta_e_senza_microfono_manda_silenzio() {
+        for missing in [false, true] {
+            let (voice, microphone) = async_channel::bounded(64);
+            let (_speaker, heard) = async_channel::bounded(1);
+            let (_others, apart) = async_channel::bounded(1);
+            let input = if missing { Err(anyhow!("Nessun microfono trovato")) } else { devices::microphone() };
+            let mut unit = separate(voice, heard, apart, input, devices::speaker().unwrap()).unwrap();
+            unit.start().unwrap();
+            std::thread::sleep(Duration::from_secs(2));
+            unit.stop().unwrap();
+            assert_eq!(unit.silent().is_some(), missing);
+            // Due secondi sono una trentina di pezzi, con o senza microfono.
+            eprintln!("senza microfono: {missing}, pezzi: {}", microphone.len());
+            assert!((20..=40).contains(&microphone.len()));
+            while let Ok(piece) = microphone.try_recv() {
+                assert!(piece.len() == FRAME && (!missing || piece.iter().all(|s| *s == 0)));
+            }
         }
     }
 }

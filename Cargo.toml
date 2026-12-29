@@ -1,6 +1,6 @@
 [package]
 name = "piuma"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 description = "Lightweight native desktop client for multiple WhatsApp and Telegram accounts"
 license = "MIT"
@@ -26,6 +26,7 @@ egui-phosphor = "0.15"
 memmap2 = "0.9"
 rfd = { version = "0.18", default-features = false }
 cpal = "0.18"
+sonora = "0.3"
 unsafe-libopus = "0.2"
 ogg = "0.9"
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
@@ -58,7 +59,6 @@ notify-rust = "4.19"
 sys-locale = "0.3"
 swash = "0.2"
 nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
-sonora = "0.3"
 openh264 = "0.9"
 re_mp4 = "0.6"
 symphonia-core = "0.6"
@@ -77,7 +77,6 @@ windows-registry = "0.6"
 
 # Sul Mac serve solo alle prove.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-sonora = "0.3"
 openh264 = "0.9"
 re_mp4 = "0.6"
 symphonia-core = "0.6"

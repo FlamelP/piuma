@@ -186,6 +186,18 @@ pub fn next_item(text: &str, cursor: usize) -> Option<(String, usize)> {
     Some((format!("{}{mark}{tail}", head(cursor)), cursor + mark.chars().count()))
 }
 
+/// Con ⇧ i tasti dei numeri scrivono altro, diverso da tastiera a tastiera (⇧7 in Italia è "/"): per quelli conta il tasto fisico.
+fn pressed(input: &mut egui::InputState, shortcut: KeyboardShortcut) -> bool {
+    if !matches!(shortcut.logical_key, Key::Num7 | Key::Num8 | Key::Num9) {
+        return input.consume_shortcut(&shortcut);
+    }
+    let found = input.events.iter().position(|event| {
+        matches!(event, egui::Event::Key { key, physical_key, pressed: true, modifiers, .. }
+            if modifiers.command && modifiers.shift && !modifiers.alt && physical_key.unwrap_or(*key) == shortcut.logical_key)
+    });
+    found.map(|at| input.events.remove(at)).is_some()
+}
+
 impl App {
     pub(super) fn format(&mut self, ui: &Ui, field: egui::Id, format: Format) {
         let state = egui::text_edit::TextEditState::load(ui.ctx(), field);
@@ -214,7 +226,7 @@ impl App {
             return;
         }
         for format in Format::ALL {
-            if ui.input_mut(|i| i.consume_shortcut(&format.shortcut())) {
+            if ui.input_mut(|i| pressed(i, format.shortcut())) {
                 self.format(ui, field, format);
             }
         }

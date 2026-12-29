@@ -27,7 +27,7 @@ A lightweight desktop app for macOS, Windows and Linux that keeps several WhatsA
 - Group details: people, permissions, shared media, communities, who read your message (WhatsApp)
 - When your messages were read and when people were last seen, unless they hide it. WhatsApp only shares last seen if you also show when you're online, which you can turn on in Settings
 - WhatsApp voice calls with echo cancellation and experimental video calls
-- Choose your microphone, speakers and camera, even during a call. macOS asks for permission before the first call; Windows and Linux don't prompt for apps like Piuma, but if access is blocked Piuma tells you where to allow it
+- Choose your microphone, speakers and camera, even during a call. Without a microphone you can still listen. macOS asks for permission before the first call; Windows and Linux don't prompt for apps like Piuma, but if access is blocked Piuma tells you where to allow it
 - Built-in video player for H.264 video in MP4, MOV and M4V files on Windows and Linux
 - Click any photo or profile picture to zoom in
 - A filter that shows only unread chats

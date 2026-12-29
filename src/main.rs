@@ -13,7 +13,6 @@ mod calls;
 mod camera;
 mod demo;
 mod devices;
-#[cfg(any(test, not(target_os = "macos")))]
 #[path = "altrove/eco.rs"]
 mod eco;
 #[cfg_attr(not(target_os = "macos"), path = "altrove/film.rs")]

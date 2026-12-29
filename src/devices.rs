@@ -157,7 +157,8 @@ pub fn speaker() -> Result<cpal::Device> {
 pub fn in_use() -> [String; 2] {
     let name = |kind, find: fn() -> Result<cpal::Device>| {
         if cfg!(target_os = "macos") && chosen(kind).is_none() {
-            return String::new();
+            // Conta solo se c'è: un microfono collegato durante la chiamata va aperto.
+            return if find().is_ok() { "sistema".into() } else { String::new() };
         }
         find().ok().and_then(|d| d.id().ok()).map(|id| id.to_string()).unwrap_or_default()
     };

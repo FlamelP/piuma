@@ -2210,6 +2210,13 @@ mod tests {
         b.text("ciao");
         b.frames(2);
         assert_eq!(b.app.input, "*ciao*");
+        // Come arrivano ⌘⇧7, 8 e 9 da una tastiera italiana: ⇧7 è "/", gli altri due non hanno un nome.
+        for (key, physical, text) in [(Key::Slash, Key::Num7, "1. latte"), (Key::Num8, Key::Num8, "- latte"), (Key::Num9, Key::Num9, "> latte")] {
+            b.app.input = "latte".into();
+            let modifiers = Modifiers::COMMAND | Modifiers::SHIFT;
+            b.send(vec![Event::Key { key, physical_key: Some(physical), pressed: true, repeat: false, modifiers }], modifiers);
+            assert_eq!(b.app.input, text);
+        }
         b.app.input.clear();
         b.text("- pane");
         b.frames(1);
