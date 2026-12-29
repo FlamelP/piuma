@@ -1,3 +1,7 @@
+- Save a contact with first and last name, from the chat info or when you start a chat with a new number. It syncs to your phone and other devices.
+- Select text in messages by dragging, then copy just that part. Double-click still replies.
+- Bold, italic, strikethrough, code, lists and quotes: use the keyboard, the `Aa` button, or select what you're writing. Formatting now works on Telegram too, both ways.
+- Chats with an unsent draft stay at the top of the list, right below pinned ones.
 - Click any photo or profile picture to enlarge it, then click, scroll or pinch to zoom in.
 - A new button above the chat list shows only unread chats.
 - Transcription now takes one button. Whisper comes with Piuma, so there is nothing else to install; the model (574 MB) is downloaded once, when you ask for it.

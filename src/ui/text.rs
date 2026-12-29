@@ -1,4 +1,4 @@
-//! Testo dei messaggi: *grassetto*, _corsivo_, ~barrato~, `codice` e collegamenti, come su WhatsApp.
+//! Testo dei messaggi: *grassetto*, _corsivo_, ~barrato~, `codice`, elenchi, citazioni e collegamenti, come su WhatsApp.
 
 use std::ops::Range;
 
@@ -7,11 +7,12 @@ use eframe::egui::{Color32, FontId, Stroke, TextFormat, text::LayoutJob};
 use super::theme::bold_font;
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
-struct Style {
-    bold: bool,
-    italic: bool,
-    strike: bool,
-    code: bool,
+pub struct Style {
+    pub bold: bool,
+    pub italic: bool,
+    pub strike: bool,
+    pub code: bool,
+    pub quote: bool,
 }
 
 /// Restituisce il testo impaginato e i collegamenti, con le loro posizioni in caratteri.
@@ -34,6 +35,7 @@ pub fn message(text: &str, size: f32, ink: Color32, link: Color32, width: f32) -
                 strikethrough: if style.strike { Stroke::new(1.0, ink) } else { Stroke::NONE },
                 underline: if url { Stroke::new(1.0, link) } else { Stroke::NONE },
                 line_height: Some(size * 1.38),
+                background: if style.quote { ink.gamma_multiply(0.14) } else { Color32::TRANSPARENT },
                 ..Default::default()
             };
             let len = word.chars().count();
@@ -58,13 +60,44 @@ pub fn plain(text: &str) -> String {
     pieces(text).into_iter().map(|(text, _)| text).collect()
 }
 
-fn pieces(text: &str) -> Vec<(String, Style)> {
+pub fn pieces(text: &str) -> Vec<(String, Style)> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = vec![(String::new(), Style::default())];
     let mut style = Style::default();
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
+        let fresh = i == 0 || chars[i - 1] == '\n';
+        if chars[i..].starts_with(&['`'; 3])
+            && let Some(len) = chars[i + 3..].windows(3).position(|w| w == ['`'; 3])
+            && chars[i + 3..i + 3 + len].iter().any(|c| !c.is_whitespace())
+        {
+            let inside: String = chars[i + 3..i + 3 + len].iter().collect();
+            out.push((inside.trim_matches('\n').into(), Style { code: true, ..style }));
+            out.push((String::new(), style));
+            i += len + 6;
+            continue;
+        }
+        if style.quote && c == '\n' {
+            style.quote = false;
+            out.push((String::new(), style));
+        }
+        // I segni di inizio riga valgono solo se dopo lo spazio c'è qualcosa.
+        if fresh && !style.code && chars.get(i + 1) == Some(&' ') && chars.get(i + 2).is_some_and(|c| !c.is_whitespace()) {
+            if matches!(c, '-' | '*') {
+                if let Some(last) = out.last_mut() {
+                    last.0.push_str("• ");
+                }
+                i += 2;
+                continue;
+            }
+            if c == '>' {
+                style.quote = true;
+                out.push((String::new(), style));
+                i += 2;
+                continue;
+            }
+        }
         if matches!(c, '*' | '_' | '~' | '`') && (!style.code || c == '`') {
             let active = match c {
                 '*' => style.bold,
@@ -131,6 +164,15 @@ fn words(text: &str) -> Vec<(&str, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elenchi_citazioni_e_blocchi() {
+        assert_eq!(plain("spesa\n- pane\n* *latte*\n-5 gradi"), "spesa\n• pane\n• latte\n-5 gradi");
+        assert_eq!(plain("```\nlet *a* = 1;\n``` ecco"), "let *a* = 1; ecco");
+        assert_eq!(plain("a ``` b"), "a ``` b");
+        let quoted: Vec<_> = pieces("> ciao\ne poi").into_iter().map(|(t, s)| (t, s.quote)).collect();
+        assert_eq!(quoted, [("ciao".to_string(), true), ("\ne poi".into(), false)]);
+    }
 
     fn parts(text: &str) -> Vec<(String, bool)> {
         pieces(text).into_iter().map(|(t, s)| (t, s.bold)).collect()

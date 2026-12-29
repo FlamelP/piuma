@@ -5,6 +5,7 @@ mod call;
 mod chat;
 mod devices;
 mod emoji;
+mod format;
 #[cfg_attr(target_os = "macos", path = "ui/emoji_mac.rs")]
 #[cfg_attr(not(target_os = "macos"), path = "ui/emoji_altrove.rs")]
 mod emoji_draw;
@@ -13,7 +14,7 @@ mod list;
 mod panel;
 mod pictures;
 mod settings;
-mod text;
+pub mod text;
 pub mod theme;
 mod wall;
 mod wide;
@@ -97,6 +98,8 @@ struct Form {
     multiple: bool,
     chosen: Vec<String>,
     editing: Option<(&'static str, String)>,
+    /// Nome e cognome del contatto da salvare.
+    contact: Option<(String, String)>,
     confirm: Option<&'static str>,
     /// L'indirizzo da aggiungere ai richiami dell'API.
     hook: String,
@@ -401,6 +404,32 @@ impl App {
                 let path = if own.exists() { own } else { folder.join("gif-piuma-demo.mp4") };
                 self.photo = Some(path.to_string_lossy().into_owned());
             }
+            "contatto" => {
+                if let Some(chat) = self.chats.iter().find(|c| c.title == "Anna Rossi").cloned() {
+                    self.open_chat(chat);
+                    self.show_panel(Panel::Info);
+                    self.form.contact = Some(("Anna".into(), "Rossi".into()));
+                }
+            }
+            "formati" => {
+                if let Some(chat) = self.chats.iter().find(|c| c.title == "Anna Rossi").cloned() {
+                    let text = "*Per sabato*\n- pane e _focaccia_\n- ~vino~ ci pensa Luca\n1. si parte alle 9\n2. pranzo al rifugio\n> Portate le giacche\nIl codice è `4821`.";
+                    let ts = Timestamp::now().as_second();
+                    for (id, from_me) in [("formati-1", false), ("formati-2", true)] {
+                        let msg = Msg { id: id.into(), ts: ts + i64::from(from_me), from_me, status: crate::store::delivery::SENT, text: text.into(), ..Default::default() };
+                        let _ = self.hub.store.put_message(&chat.account, &chat.id, &msg, false);
+                    }
+                    let field = chat::field_id(&chat);
+                    self.open_chat(chat);
+                    self.input = "Porto io la torta".into();
+                    let mut state = egui::text_edit::TextEditState::default();
+                    let at = |n| egui::text::CCursor::new(n);
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(at(12), at(17))));
+                    self.focus_input = false;
+                    state.store(&self.hub.ctx, field);
+                    self.hub.ctx.memory_mut(|m| m.request_focus(field));
+                }
+            }
             // Mio ultimo messaggio già letto, con l'ultimo accesso; "nascosto" quando WhatsApp non lo dice.
             "letto" | "letto-nascosto" => {
                 if let Some(chat) = self.chats.iter().find(|c| c.title == "Anna Rossi").cloned() {
@@ -588,6 +617,11 @@ impl App {
                 self.show_panel(Panel::Shelf(Shelf::Media));
             }
             "nuovo" => self.show_panel(Panel::NewChat),
+            "nuovo-numero" => {
+                self.show_panel(Panel::NewChat);
+                self.form.search = "+39 333 1234567".into();
+                self.form.contact = Some(("Giulia".into(), String::new()));
+            }
             "sondaggio" => self.show_panel(Panel::Poll),
             "stati" => self.view = View::Statuses(wa),
             "account" => self.view = View::Account(wa),
@@ -905,6 +939,8 @@ impl App {
             && chat.draft != self.input
         {
             let _ = self.hub.store.set_draft(&chat.account, &chat.id, &self.input);
+            // Le chat con una bozza stanno in cima: l'elenco va rifatto.
+            self.hub.changed();
         }
     }
 
@@ -1017,7 +1053,9 @@ impl App {
         if key(ui, Modifiers::COMMAND, Key::N) {
             self.show_panel(Panel::NewChat);
         }
-        if key(ui, Modifiers::COMMAND, Key::I) && self.open.is_some() {
+        // Mentre si scrive è il corsivo.
+        let writing = self.open.as_ref().is_some_and(|c| ui.memory(|m| m.has_focus(chat::field_id(c)))) && !self.input.is_empty();
+        if !writing && key(ui, Modifiers::COMMAND, Key::I) && self.open.is_some() {
             self.show_panel(Panel::Info);
         }
         let step = if key(ui, Modifiers::COMMAND, Key::ArrowDown) {
@@ -2140,5 +2178,71 @@ mod tests {
         assert!(presence(&live(true, now - 60), true).starts_with("Ultimo accesso"));
         assert_eq!(presence(&live(false, 0), true), "");
         assert_eq!(presence(&Live { vague: Some(Vague::Week), ..Default::default() }, false), "In settimana");
+    }
+
+    #[test]
+    fn chi_ha_una_bozza_sta_in_cima() {
+        let mut b = Bench::new();
+        // Quante chat senza bozza stanno sopra questa, tra quelle non fissate.
+        let above = |b: &Bench, id: &str| b.app.chats.iter().filter(|c| !c.pinned).take_while(|c| c.id != id).filter(|c| c.draft.is_empty()).count();
+        let last = b.app.chats.iter().rfind(|c| !c.pinned && c.draft.is_empty() && !c.is_channel()).cloned().unwrap();
+        assert!(above(&b, &last.id) > 0);
+        b.app.open_chat(last.clone());
+        b.frames(4);
+        b.text("Volevo dirti");
+        b.frames(2);
+        b.app.reload();
+        assert_eq!(above(&b, &last.id), 0);
+        // Senza più niente di scritto torna al suo posto.
+        b.app.input.clear();
+        b.app.save_draft();
+        b.app.reload();
+        assert!(above(&b, &last.id) > 0);
+    }
+
+    #[test]
+    fn i_tasti_dei_formati_mentre_si_scrive() {
+        let mut b = Bench::new();
+        let chat = b.app.chats[0].clone();
+        b.app.open_chat(chat);
+        b.frames(4);
+        b.key(Key::B, Modifiers::COMMAND);
+        b.text("ciao");
+        b.frames(2);
+        assert_eq!(b.app.input, "*ciao*");
+        b.app.input.clear();
+        b.text("- pane");
+        b.frames(1);
+        b.key(Key::Enter, Modifiers::SHIFT);
+        assert_eq!(b.app.input, "- pane\n- ");
+        b.text("latte");
+        b.frames(1);
+        assert_eq!(b.app.input, "- pane\n- latte");
+    }
+
+    #[test]
+    fn il_testo_di_un_messaggio_si_seleziona() {
+        let mut b = Bench::new();
+        b.app.stage("formati", None);
+        b.frames(6);
+        let rect = b.ctx.read_response(egui::Id::unique(("testo", "formati-2"))).unwrap().rect;
+        let chosen = |b: &Bench| b.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
+        let (from, to) = (rect.left_top() + vec2(4.0, 8.0), rect.left_top() + vec2(60.0, 8.0));
+        b.send(vec![Event::PointerMoved(from)], Modifiers::NONE);
+        b.send(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }], Modifiers::NONE);
+        b.send(vec![Event::PointerMoved(to)], Modifiers::NONE);
+        b.send(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }], Modifiers::NONE);
+        b.frames(2);
+        assert!(chosen(&b));
+        assert!(b.app.reply.is_none());
+        // Due clic rispondono, senza lasciare parole scelte.
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                b.send(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }], Modifiers::NONE);
+            }
+        }
+        b.frames(2);
+        assert_eq!(b.app.reply.as_ref().map(|m| m.id.as_str()), Some("formati-2"));
+        assert!(!chosen(&b));
     }
 }

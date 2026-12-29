@@ -18,6 +18,10 @@ A lightweight desktop app for macOS, Windows and Linux that keeps several WhatsA
 - Messages written offline wait and go out by themselves when you're back online. After a day, or if they're rejected, you decide whether to try again
 - Emoji by name: type `:sad` or `:pizza` and pick from the list
 - Reactions, with who sent each one and an alert when someone reacts to your message
+- Bold, italic, strikethrough, code, lists and quotes: from the keyboard, the `Aa` button, or by selecting what you're writing. They work on both WhatsApp and Telegram
+- Select message text, even just part of it
+- Chats with an unsent draft stay at the top of the list, below pinned ones
+- Save contacts with first and last name: they reach your phone and other devices too. You don't need to save a WhatsApp number to write to it
 - Replies, edits, mentions, polls, stickers, GIFs, voice messages, photos and videos
 - Search across all of Telegram, and link previews for every site
 - Group details: people, permissions, shared media, communities, who read your message (WhatsApp)

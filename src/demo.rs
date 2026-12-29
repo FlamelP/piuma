@@ -218,6 +218,10 @@ pub fn simulate(hub: &Hub, account: &str, action: Action) {
         Action::React { chat, id, emoji } => store.react(account, &chat, &id, store::ME, &emoji),
         Action::Star { chat, id, on } => store.set_starred(account, &chat, &id, on),
         Action::Archive { chat, on } => store.set_archived(account, &chat, on),
+        Action::SaveContact { chat, first, last } => {
+            let full = format!("{first} {last}").trim().to_string();
+            store.put_name(account, &chat, &full, 2).and_then(|()| store.batch(|c| store::put_chat(c, account, &chat, Some(&full), 0, None)))
+        }
         Action::PinChat { chat, on } => store.set_pinned(account, &chat, on),
         Action::Mute { chat, hours } => store.set_muted(account, &chat, if hours == Some(0) { 0 } else { -1 }),
         Action::Read { chat } => store.set_unread(account, &chat, 0),

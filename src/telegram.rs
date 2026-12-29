@@ -828,7 +828,9 @@ impl Work {
         };
         let peer = (&self.peer(&letter.chat)?).into();
         let random_id = queue::seal(&letter.id).context("numero")?;
-        let entities = self.tagged(&text, mentions);
+        let (text, mut entities) = dressed(&text);
+        entities.extend(self.tagged(&text, mentions).unwrap_or_default());
+        let entities = (!entities.is_empty()).then_some(entities);
         let reply_to = quote.as_ref().and_then(|id| id.parse().ok()).map(|reply_to_msg_id| {
             tl::types::InputReplyToMessage {
                 reply_to_msg_id,
@@ -915,7 +917,8 @@ impl Work {
             Action::Open { chat } => self.meet(&chat).await?,
             Action::ReadTime { chat, id } => self.read_time(&chat, id).await?,
             Action::Edit { chat, id, text } => {
-                client.edit_message(self.peer(&chat)?, id.parse()?, InputMessage::new().text(text.as_str())).await?;
+                let (plain, entities) = dressed(&text);
+                client.edit_message(self.peer(&chat)?, id.parse()?, InputMessage::new().text(plain).fmt_entities(entities)).await?;
                 store.edit(account, &chat, &id, &text)?;
             }
             Action::Revoke { chat, id } => {
@@ -1072,6 +1075,19 @@ impl Work {
                 let folder = tl::types::InputFolderPeer { peer: (&self.peer(&chat)?).into(), folder_id: i32::from(on) };
                 client.invoke(&tl::functions::folders::EditPeerFolders { folder_peers: vec![folder.into()] }).await?;
                 store.set_archived(account, &chat, on)?;
+            }
+            Action::SaveContact { chat, first, last } => {
+                let full = format!("{first} {last}").trim().to_string();
+                let id = (&self.peer(&chat)?).into();
+                // Il proprio numero non si mostra: chi vuole lo fa dalle impostazioni di Telegram.
+                let ask = tl::functions::contacts::AddContact { add_phone_privacy_exception: false, id, first_name: first, last_name: last, phone: String::new(), note: None };
+                client.invoke(&ask).await?;
+                store.batch(|c| {
+                    store::put_name(c, account, &chat, &full, 1)?;
+                    store::put_chat(c, account, &chat, Some(&full), 0, None)
+                })?;
+                self.hub.update_live(account, &chat, |live| live.contact = true);
+                self.hub.notify(Notice::Done(tf!("{full} è tra i contatti", "{full} is in your contacts")));
             }
             Action::Rename { chat, name } => {
                 let peer = self.peer(&chat)?;
@@ -1253,10 +1269,13 @@ impl Work {
             return Ok(());
         }
         let users = self.client.invoke(&tl::functions::users::GetUsers { id: vec![(&peer).into()] }).await?;
-        if let Some(tl::enums::User::User(user)) = users.first()
-            && let Some(status) = &user.status
-        {
-            self.hub.update_live(&self.account, chat, |live| seen(live, status));
+        if let Some(tl::enums::User::User(user)) = users.first() {
+            self.hub.update_live(&self.account, chat, |live| {
+                live.contact = user.contact;
+                if let Some(status) = &user.status {
+                    seen(live, status);
+                }
+            });
         }
         self.read_time(chat, None).await
     }
@@ -1507,6 +1526,99 @@ fn tags(text: &str, mentions: &[String]) -> Vec<tl::enums::MessageEntity> {
     found.into_iter().map(Into::into).collect()
 }
 
+/// Telegram vuole il testo senza segni e i formati a parte, con posizioni in unità UTF-16.
+fn dressed(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
+    use crate::ui::text::{Style, pieces};
+    let pieces = pieces(text);
+    let whole: String = pieces.iter().map(|(text, _)| text.as_str()).collect();
+    let mut found = Vec::new();
+    let kinds: [fn(&Style) -> bool; 5] = [|s| s.bold, |s| s.italic, |s| s.strike, |s| s.code, |s| s.quote];
+    for (kind, has) in kinds.iter().enumerate() {
+        let (mut at, mut start) = (0, None);
+        // Un tratto in più, vuoto, chiude ciò che arriva fino in fondo.
+        for (text, style) in pieces.iter().map(|(t, s)| (t.as_str(), *s)).chain([("", Style::default())]) {
+            match (has(&style), start) {
+                (true, None) => start = Some(at),
+                (false, Some(offset)) => {
+                    let length = at - offset;
+                    let several = kind == 3 && whole.encode_utf16().skip(offset as usize).take(length as usize).any(|c| c == u16::from(b'\n'));
+                    found.push(match kind {
+                        0 => tl::types::MessageEntityBold { offset, length }.into(),
+                        1 => tl::types::MessageEntityItalic { offset, length }.into(),
+                        2 => tl::types::MessageEntityStrike { offset, length }.into(),
+                        3 if several => tl::types::MessageEntityPre { offset, length, language: String::new() }.into(),
+                        3 => tl::types::MessageEntityCode { offset, length }.into(),
+                        _ => tl::types::MessageEntityBlockquote { collapsed: false, offset, length }.into(),
+                    });
+                    start = None;
+                }
+                _ => {}
+            }
+            at += text.encode_utf16().count() as i32;
+        }
+    }
+    (whole, found)
+}
+
+/// Il contrario: i formati di Telegram diventano i segni che Piuma mostra e lascia modificare.
+fn marked(text: &str, entities: &[tl::enums::MessageEntity]) -> String {
+    use tl::enums::MessageEntity as E;
+    let units: Vec<u16> = text.encode_utf16().collect();
+    // Per ogni segno: posizione, se apre, quanto è lungo il tratto, ordine tra quelli uguali, che cosa scrivere.
+    let mut signs: Vec<(usize, bool, usize, usize, &str)> = Vec::new();
+    for entity in entities {
+        let (offset, length, order, mark) = match entity {
+            E::Bold(e) => (e.offset, e.length, 0, "*"),
+            E::Italic(e) => (e.offset, e.length, 1, "_"),
+            E::Strike(e) => (e.offset, e.length, 2, "~"),
+            E::Code(e) => (e.offset, e.length, 3, "`"),
+            E::Pre(e) => (e.offset, e.length, 3, "```"),
+            E::Blockquote(e) => (e.offset, e.length, 4, "> "),
+            _ => continue,
+        };
+        let (from, to) = (offset.max(0) as usize, ((offset + length).max(0) as usize).min(units.len()));
+        if from >= to {
+            continue;
+        }
+        let space = |at: usize| char::from_u32(units[at].into()).is_some_and(char::is_whitespace);
+        let word = |at: usize| char::from_u32(units[at].into()).is_none_or(char::is_alphanumeric);
+        let mut start = from;
+        // Dentro una riga alla volta, come vogliono i segni; il blocco di codice invece le tiene insieme.
+        for end in from..=to {
+            if end < to && (units[end] != u16::from(b'\n') || mark == "```") {
+                continue;
+            }
+            let (mut a, mut b) = (start, end);
+            start = end + 1;
+            while a < b && space(a) {
+                a += 1;
+            }
+            while b > a && space(b - 1) {
+                b -= 1;
+            }
+            // In mezzo a una parola il segno si leggerebbe com'è scritto.
+            let loose = mark == "> " || mark == "```" || ((a == 0 || !word(a - 1)) && (b == units.len() || !word(b)));
+            if a == b || !loose {
+                continue;
+            }
+            signs.push((a, true, usize::MAX - (b - a), order, mark));
+            if mark != "> " {
+                signs.push((b, false, b - a, 9 - order, mark));
+            }
+        }
+    }
+    // La citazione va prima di tutto, a inizio riga; poi prima si chiude e dopo si apre.
+    signs.sort_by_key(|&(at, opens, len, order, mark)| (at, opens, mark != "> ", len, order));
+    let mut out = String::with_capacity(text.len() + signs.len());
+    let mut done = 0;
+    for (at, .., mark) in signs {
+        out.push_str(&String::from_utf16_lossy(&units[done..at]));
+        out.push_str(mark);
+        done = at;
+    }
+    out + &String::from_utf16_lossy(&units[done..])
+}
+
 /// L'onda di un vocale: Telegram la vuole a cinque bit per valore, uno in fila all'altro.
 fn five_bits(wave: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; (wave.len() * 5).div_ceil(8)];
@@ -1571,7 +1683,7 @@ fn convert(message: &Message) -> Option<Msg> {
     if kind == Kind::Text && message.text().is_empty() {
         return None;
     }
-    let mut text = message.text().to_string();
+    let mut text = marked(message.text(), message.fmt_entities().map_or(&[], Vec::as_slice));
     if let Some(Media::Document(d)) = message.media() {
         match kind {
             Kind::Voice => {
@@ -1779,6 +1891,23 @@ mod tests {
         println!("PRIMO {:?}", client.is_authorized().await);
         let request = tl::functions::auth::ExportLoginToken { api_id: 1, api_hash: "0".repeat(32), except_ids: Vec::new() };
         println!("CODICE {:?}", entered(client.invoke(&request).await).err());
+    }
+
+    #[test]
+    fn i_formati_vanno_e_tornano_da_telegram() {
+        for text in ["ciao", "🎂 *Anna* arriva _oggi_", "*_tutto_*", "~no~ `let a` *a b*", "> citata\ne poi", "```a\nb``` fine", "*uno*\n*due*"] {
+            let (plain, entities) = dressed(text);
+            assert!(!plain.contains(['*', '~', '`']), "{plain}");
+            assert_eq!(marked(&plain, &entities), text);
+        }
+        let (plain, entities) = dressed("🎂 *Anna*");
+        let tl::enums::MessageEntity::Bold(bold) = &entities[0] else { panic!() };
+        assert_eq!((plain.as_str(), bold.offset, bold.length), ("🎂 Anna", 3, 4));
+        // In mezzo a una parola, e con gli spazi ai bordi.
+        let bold = |offset, length| vec![tl::types::MessageEntityBold { offset, length }.into()];
+        assert_eq!(marked("parola", &bold(0, 3)), "parola");
+        assert_eq!(marked("ciao Anna ", &bold(4, 6)), "ciao *Anna* ");
+        assert_eq!(marked("a", &bold(0, 40)), "*a*");
     }
 
     #[test]

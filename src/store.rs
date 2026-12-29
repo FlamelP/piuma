@@ -599,7 +599,7 @@ impl Store {
                LEFT JOIN names n ON n.account=c.account AND n.id=c.id
                WHERE (?1 IS NULL OR c.account=?1) AND c.id<>'{STATUS_CHAT}' AND c.role<>1)
              WHERE {place} AND (visiting=0 OR ?4) AND (?5 IS NULL OR unread<>0 OR (account=?5 AND id=?6)) AND (?2<>'' OR ts>0 OR pinned>0 OR archived=1 OR unread<>0) AND (?2='' OR instr(lower(title), lower(?2))>0 OR instr(lower(community), lower(?2))>0 OR instr(id, ?2)>0)
-             ORDER BY pinned>0 DESC, CASE WHEN pinned>0 THEN pin_order ELSE 0 END, ts DESC LIMIT ?3",
+             ORDER BY pinned>0 DESC, CASE WHEN pinned>0 THEN pin_order ELSE 0 END, pinned=0 AND draft<>'' DESC, ts DESC LIMIT ?3",
         ))?;
         let rows = stmt.query_map(params![account, search, limit as i64, visited, unread.map(|o| o.0), unread.map(|o| o.1)], |r| {
             let id: String = r.get(2)?;
@@ -669,6 +669,11 @@ impl Store {
     /// Nome in rubrica, o il numero leggibile.
     pub fn name(&self, account: &str, id: &str) -> String {
         self.known_name(account, id).unwrap_or_else(|| fallback_title(id))
+    }
+
+    /// Vero se il nome viene dalla rubrica, e non da come la persona si fa chiamare.
+    pub fn saved_contact(&self, account: &str, id: &str) -> bool {
+        self.db().query_row("SELECT rank>=2 FROM names WHERE account=?1 AND id=?2", [account, id], |r| r.get(0)).unwrap_or(false)
     }
 
     pub fn known_name(&self, account: &str, id: &str) -> Option<String> {

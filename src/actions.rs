@@ -84,6 +84,8 @@ pub enum Action {
     Info { chat: String },
     CreateGroup { name: String, people: Vec<String> },
     Rename { chat: String, name: String },
+    /// Salva una persona in rubrica; WhatsApp e Telegram la portano sugli altri dispositivi.
+    SaveContact { chat: String, first: String, last: String },
     Describe { chat: String, text: String },
     AddMembers { chat: String, people: Vec<String> },
     RemoveMember { chat: String, id: String },
@@ -778,6 +780,24 @@ impl Worker {
                 let chat = group.id.to_string();
                 store.batch(|c| store::put_chat(c, account, &chat, Some(&name), now(), None))?;
                 self.hub.notify(Notice::Open { account: account.into(), chat });
+            }
+            Action::SaveContact { chat, first, last } => {
+                let known = store.chat(account, &chat).is_some();
+                let mut to = jid(&chat)?;
+                if !known {
+                    // Il numero scritto a mano può differire da quello vero, per esempio in Brasile o Messico.
+                    let found = client.contacts().is_on_whatsapp(&[to]).await?;
+                    let contact = found.first().filter(|c| c.is_registered).context(t!("Questo numero non è su WhatsApp", "This number isn't on WhatsApp"))?;
+                    to = contact.pn_jid.as_ref().unwrap_or(&contact.jid).to_non_ad();
+                }
+                let (full, chat) = (format!("{first} {last}").trim().to_string(), to.to_string());
+                client.chat_actions().save_contact(&to, Some(full.clone()), Some(first), true).await?;
+                store.put_name(account, &chat, &full, 2)?;
+                if !known {
+                    store.batch(|c| store::put_chat(c, account, &chat, None, now(), None))?;
+                    self.hub.notify(Notice::Open { account: account.into(), chat });
+                }
+                self.done(&tf!("{full} è tra i contatti", "{full} is in your contacts"));
             }
             Action::Rename { chat, name } => {
                 client.groups().set_subject(jid(&chat)?, GroupSubject::new(name.as_str())?).await?;

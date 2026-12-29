@@ -149,8 +149,17 @@ impl App {
         let search = self.form.search.trim().to_string();
         let digits: String = search.chars().filter(char::is_ascii_digit).collect();
         let number = digits.len() >= 8 && search.chars().all(|c| c.is_ascii_digit() || " +-()".contains(c));
-        if number && primary(ui, &tf!("Scrivi a +{digits}", "Write to +{digits}"), self.cover(&account.id), true) {
-            self.act(&account.id, Action::NewChat { phone: digits });
+        if number && self.form.contact.is_none() && primary(ui, &tf!("Scrivi a +{digits}", "Write to +{digits}"), self.cover(&account.id), true) {
+            self.act(&account.id, Action::NewChat { phone: digits.clone() });
+            return;
+        }
+        if number && self.form.contact.is_none() && ui.button(t!("Salva come contatto", "Save as a contact")).clicked() {
+            self.form.contact = Some(Default::default());
+        }
+        if number && self.form.contact.is_some() {
+            if let Some((first, last)) = self.contact_fields(ui, &account.id, t!("Salva e scrivi", "Save and write")) {
+                self.act(&account.id, Action::SaveContact { chat: format!("{digits}@s.whatsapp.net"), first, last });
+            }
             return;
         }
         if search.contains("chat.whatsapp.com/") {

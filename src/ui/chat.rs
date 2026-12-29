@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use eframe::egui::text_selection::LabelSelectionState;
 use eframe::egui::{
     self, Align, Color32, FontId, Frame, Id, Key, KeyboardShortcut, Layout, Margin, Modifiers, Rect, Response, RichText,
-    ScrollArea, Sense, TextEdit, Ui, UiBuilder, pos2, vec2,
+    ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder, pos2, vec2,
 };
 use egui_phosphor::regular as icon;
 
@@ -1135,9 +1136,16 @@ impl App {
                         self.media(ui, chat, msg, width, soft, wishes);
                     }
                     if plain && !body.is_empty() {
-                        let sense = if links.is_empty() { Sense::hover() } else { Sense::click() };
-                        let (rect, label) = ui.allocate_exact_size(galley.size(), sense);
-                        ui.painter().galley(rect.min, galley.clone(), ink);
+                        // Trascinando si sceglie il testo, anche su più messaggi; due clic rispondono.
+                        let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+                        let label = ui.interact(rect, Id::unique(("testo", &msg.id)), Sense::click_and_drag());
+                        LabelSelectionState::label_text_selection(ui, &label, rect.min, galley.clone(), ink, Stroke::NONE);
+                        if label.double_clicked() {
+                            ui.ctx().plugin::<LabelSelectionState>().lock().clear_selection();
+                        }
+                        if label.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                        }
                         label.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &body));
                         if let Some(pointer) = label.hover_pos() {
                             let at = galley.cursor_from_pos(pointer - rect.min).index.0;
@@ -1791,6 +1799,11 @@ impl App {
                     self.show_panel(last.unwrap_or(Panel::Emoji));
                 }
             }
+            if !self.input.is_empty() {
+                let button = icon_button(&mut inside, icon::TEXT_AA, t!("Formato del testo", "Text formatting"));
+                egui::Popup::menu(&button).show(|ui| self.format_menu(ui, field_id));
+            }
+            self.format_keys(ui, field_id);
             // Oltre sei righe il campo scorre.
             let response = inside
                 .with_layout(Layout::top_down(Align::Min), |ui| {
@@ -1823,7 +1836,13 @@ impl App {
             }
             if response.changed() {
                 self.tell_typing(chat);
+                self.continue_list(ui, field_id);
+                // La chat sale in cima appena si comincia a scrivere, e torna al suo posto se si cancella tutto.
+                if chat.draft.trim().is_empty() != self.input.trim().is_empty() {
+                    self.save_draft();
+                }
             }
+            self.format_bar(ui, field_id, frame);
             let focused = response.has_focus();
             let enter = focused && ui.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none());
             if focused && self.input.is_empty() && ui.input(|i| i.key_pressed(Key::ArrowUp) && i.modifiers.is_none()) {
@@ -2201,6 +2220,10 @@ fn message_menu(ui: &mut Ui, chat: &ChatRow, msg: &Msg, wishes: &mut Vec<Wish>) 
     }
     item(ui, t!("Rispondi", "Reply"), Wish::Reply(msg.clone()));
     if !msg.text.is_empty() && msg.once == 0 {
+        if ui.ctx().plugin::<LabelSelectionState>().lock().has_selection() && ui.button(t!("Copia la selezione", "Copy selection")).clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestCopy);
+            ui.close();
+        }
         item(ui, t!("Copia", "Copy"), Wish::Copy(msg.text.clone()));
     }
     let whatsapp = chat.network == Network::WhatsApp;

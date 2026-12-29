@@ -52,6 +52,8 @@ pub struct Live {
     pub watched: bool,
     pub about: String,
     pub blocked: bool,
+    /// Su Telegram: è tra i contatti salvati.
+    pub contact: bool,
     pub group: Option<GroupInfo>,
     /// Messaggi sponsorizzati da Telegram, e quando sono stati chiesti.
     pub ads: Vec<Ad>,

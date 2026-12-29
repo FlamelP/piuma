@@ -103,6 +103,7 @@ impl App {
             let network = if chat.network == Network::WhatsApp { "WhatsApp" } else { "Telegram" };
             ui.label(RichText::new(tf!("{network}, da {}", "{network}, from {}", self.label(&chat.account))).size(12.5).color(t.soft));
         });
+        self.contact(ui, chat);
         ui.add_space(4.0);
     }
 
@@ -195,6 +196,55 @@ impl App {
                 }
             });
         });
+    }
+
+    /// Salvare la persona in rubrica, o cambiarle nome.
+    fn contact(&mut self, ui: &mut Ui, chat: &ChatRow) {
+        let telegram = chat.network == Network::Telegram;
+        let person = if telegram { !chat.is_group() && !chat.is_channel() && chat.role != role::TELEGRAM_BOT } else { chat.id.ends_with("@s.whatsapp.net") };
+        let me = self.hub.store.setting(&format!("me {}", chat.account)).is_some_and(|me| me == chat.id);
+        if !person || me {
+            return;
+        }
+        if self.form.contact.is_some() {
+            card(ui, |ui| {
+                if let Some((first, last)) = self.contact_fields(ui, &chat.account, t!("Salva", "Save")) {
+                    self.act(&chat.account, Action::SaveContact { chat: chat.id.clone(), first, last });
+                }
+            });
+            return;
+        }
+        let saved = if telegram { self.hub.live(&chat.account, &chat.id).contact } else { self.hub.store.saved_contact(&chat.account, &chat.id) };
+        ui.vertical_centered(|ui| {
+            if link(ui, if saved { t!("Cambia nome", "Change name") } else { t!("Salva nei contatti", "Save to contacts") }) {
+                // Senza un nome il titolo è il numero: non serve come punto di partenza.
+                let name = if chat.title.starts_with('+') { "" } else { chat.title.as_str() };
+                let (first, last) = name.split_once(' ').unwrap_or((name, ""));
+                self.form.contact = Some((first.into(), last.into()));
+            }
+        });
+    }
+
+    /// Nome e cognome. Restituisce che cosa salvare quando si conferma.
+    pub(super) fn contact_fields(&mut self, ui: &mut Ui, account: &str, confirm: &str) -> Option<(String, String)> {
+        let (mut first, mut last) = self.form.contact.take()?;
+        for (name, text) in [(t!("Nome", "First name"), &mut first), (t!("Cognome, se vuoi", "Last name, optional"), &mut last)] {
+            let field = TextEdit::singleline(text).hint_text(name).margin(Margin::symmetric(10, 7)).desired_width(f32::INFINITY);
+            ui.add(field).widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
+        }
+        ui.label(RichText::new(t!("Si salva anche sul telefono e sugli altri dispositivi collegati.", "Also saved on your phone and other linked devices.")).size(12.5).color(Theme::of(ui).soft));
+        let (mut save, mut cancel) = (false, false);
+        ui.horizontal(|ui| {
+            save = primary(ui, confirm, self.cover(account), !first.trim().is_empty());
+            cancel = ui.button(t!("Annulla", "Cancel")).clicked();
+        });
+        if save {
+            return Some((first.trim().into(), last.trim().into()));
+        }
+        if !cancel {
+            self.form.contact = Some((first, last));
+        }
+        None
     }
 
     fn editor(&mut self, ui: &mut Ui, chat: &ChatRow, rows: usize) {
