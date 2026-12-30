@@ -164,7 +164,7 @@ fn sketch(store: &Store, account: &str, action: &Action) -> Option<(String, Msg,
             (chat.clone(), Msg { text, kind: Kind::Voice, file: file(path), ..Default::default() }, None)
         }
         Action::Sticker { chat, file, quote, .. } if whatsapp => (chat.clone(), Msg { kind: Kind::Sticker, file: file.clone(), ..Default::default() }, quote.clone()),
-        Action::NewSticker { chat, path, quote } if whatsapp => (chat.clone(), Msg { kind: Kind::Sticker, file: file(path), ..Default::default() }, quote.clone()),
+        Action::NewSticker { chat, path, quote, .. } if whatsapp => (chat.clone(), Msg { kind: Kind::Sticker, file: file(path), ..Default::default() }, quote.clone()),
         Action::Contact { chat, id } if whatsapp => (chat.clone(), Msg { text: store.name(account, id), kind: Kind::Contact, ..Default::default() }, None),
         _ => return None,
     })

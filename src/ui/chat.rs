@@ -12,13 +12,13 @@ use eframe::egui::{
 use egui_phosphor::regular as icon;
 
 use super::theme::{Theme, bold, bold_font, icon_button, line, primary};
-use super::{App, PAGE, Panel, View, day, local, open_file, text};
+use super::{App, Noise, PAGE, Panel, View, day, local, open_file, text};
 use crate::actions::Action;
 use crate::giphy;
 use crate::scribe::Work;
 use crate::audio::{Player, Recorder};
 use crate::hub::{EVERYONE, Live, Member};
-use crate::video::Clip;
+use crate::clip::Clip;
 use crate::whatsapp::LinkCard;
 use crate::store::{ChatRow, Kind, Msg, Network, Reaction, Reader, delivery, once};
 
@@ -48,6 +48,8 @@ enum Wish {
     Edit(Msg),
     Forward(String),
     Copy(String),
+    /// Fa suonare un adesivo, o lo ferma.
+    Sound(Msg),
     /// Ascolta, mette in pausa oppure salta al punto indicato.
     Play(Msg, Option<f32>),
     Speed,
@@ -79,6 +81,14 @@ pub(super) fn badge(ui: &Ui, rect: Rect, response: &Response, glyph: &str) {
     let shade = if response.hovered() || response.has_focus() { 190 } else { 140 };
     ui.painter().circle_filled(rect.center(), 24.0, Color32::from_black_alpha(shade));
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, FontId::proportional(22.0), Color32::WHITE);
+}
+
+/// L'altoparlante nell'angolo di un adesivo che suona.
+fn sound_mark(ui: &Ui, rect: Rect, response: &Response, glyph: &str, radius: f32) {
+    let shade = if response.hovered() || response.has_focus() { 210 } else { 165 };
+    let center = rect.right_bottom() - vec2(radius + 4.0, radius + 4.0);
+    ui.painter().circle_filled(center, radius, Color32::from_black_alpha(shade));
+    ui.painter().text(center, egui::Align2::CENTER_CENTER, glyph, FontId::proportional(radius * 1.15), Color32::WHITE);
 }
 
 /// Pulsante sopra la conversazione: riporta all'ultimo messaggio e dice quanti ne sono arrivati intanto.
@@ -218,7 +228,7 @@ impl App {
                 for (text, video, link) in choices {
                     let glyph = if link { icon::LINK } else if video { icon::VIDEO_CAMERA } else { icon::PHONE };
                     if ui.button(format!("{glyph}  {text}")).clicked() {
-                        self.act(&chat.account, Action::Call { chat: chat.id.clone(), video, link });
+                        self.act(&chat.account, Action::Call { chat: chat.id.clone(), video, link, agent: false });
                         ui.close();
                     }
                 }
@@ -376,6 +386,15 @@ impl App {
                 (Some(player), None) => player.toggle(),
                 (None, at) => self.play(ui.ctx(), (chat.account.clone(), chat.id.clone()), chat.title.clone(), &msg, at.unwrap_or(0.0)),
             },
+            Wish::Sound(msg) => {
+                if self.player.as_ref().is_some_and(|p| p.id == msg.id) {
+                    self.player = None;
+                } else if !self.play_sticker(ui.ctx(), chat, &msg) {
+                    // Appena arriva parte da solo.
+                    self.awaited = Some(msg.id.clone());
+                    self.act(&chat.account, Action::Download { chat: chat.id.clone(), id: msg.id, auto: false });
+                }
+            }
             Wish::Speed => self.next_speed(),
             Wish::Transcribe(msg) => {
                 let work = Work::Message { account: chat.account.clone(), chat: chat.id.clone(), id: msg.id.clone(), file: PathBuf::from(&msg.file) };
@@ -732,11 +751,14 @@ impl App {
     pub(super) fn sticker_panel(&mut self, ui: &mut Ui, chat: &ChatRow) {
         const COLUMNS: usize = 3;
         let t = Theme::of(ui);
-        if ui.button(tf!("{}  Crea da un'immagine", "{}  Make one from an image", icon::IMAGE)).on_hover_text(t!("La ritaglia a misura di sticker e la invia", "Crops it to sticker size and sends it")).clicked()
-            && let Some(path) = rfd::FileDialog::new().add_filter(t!("Immagini", "Images"), &["png", "jpg", "jpeg", "webp", "gif"]).pick_file()
+        if self.form.sticker.is_some() {
+            return self.new_sticker(ui, chat);
+        }
+        if ui.button(tf!("{}  Crea uno sticker", "{}  Make a sticker", icon::PLUS)).on_hover_text(t!("Da un'immagine, una GIF o un video, anche con un suono", "From an image, a GIF or a video, with a sound if you like")).clicked()
+            && let Some(path) = rfd::FileDialog::new().add_filter(t!("Immagini e video", "Images and videos"), &["png", "jpg", "jpeg", "webp", "gif", "mp4", "mov", "m4v"]).pick_file()
         {
-            let quote = self.reply.take().map(|m| m.id);
-            self.act(&chat.account, Action::NewSticker { chat: chat.id.clone(), path, quote });
+            let noise = if crate::film::is_film(&path.to_string_lossy()) { Noise::Own } else { Noise::Silent };
+            self.form.sticker = Some((path, noise));
         }
         ui.add_space(6.0);
         if self.stickers.0 != self.seen || self.stickers.1 != chat.account {
@@ -769,6 +791,76 @@ impl App {
         });
     }
 
+    /// L'adesivo da creare: com'è venuto e che suono porta.
+    fn new_sticker(&mut self, ui: &mut Ui, chat: &ChatRow) {
+        const SIDE: f32 = 190.0;
+        let t = Theme::of(ui);
+        let Some((path, mut noise)) = self.form.sticker.clone() else { return };
+        let file = path.to_string_lossy().into_owned();
+        let film = crate::film::is_film(&file);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), SIDE), Sense::hover());
+        // Le immagini ferme danno un fotogramma solo; le foto non sono filmati.
+        let moving = film || [".gif", ".webp"].iter().any(|e| file.to_lowercase().ends_with(e));
+        let texture = if moving { self.clip(ui.ctx(), &file) } else { self.pictures.get(ui.ctx(), &file, 512).ok().flatten() };
+        if let Some(texture) = texture {
+            let size = texture.resolution_vec2();
+            let size = size * (rect.width() / size.x).min(SIDE / size.y);
+            egui::Image::new(&texture).corner_radius(9).alt_text(t!("Anteprima dello sticker", "Sticker preview")).paint_at(ui, Rect::from_center_size(rect.center(), size));
+        }
+        ui.add_space(14.0);
+        ui.label(bold(t!("Suono", "Sound"), 13.5));
+        ui.add_space(2.0);
+        ui.spacing_mut().icon_spacing = 8.0;
+        // Senza contorno i cerchi vuoti si vedono appena.
+        ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.5, t.soft);
+        if ui.radio(noise == Noise::Silent, t!("Nessuno", "None")).clicked() {
+            noise = Noise::Silent;
+        }
+        if film && ui.radio(noise == Noise::Own, t!("Quello del video", "The video's own")).clicked() {
+            noise = Noise::Own;
+        }
+        let name = match &noise {
+            Noise::File(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            _ => t!("Scegli un file audio…", "Choose an audio file…").into(),
+        };
+        let row = ui.scope(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            ui.radio(matches!(noise, Noise::File(_)), name)
+        });
+        if row.inner.clicked()
+            && let Some(sound) = rfd::FileDialog::new().add_filter("Audio", &["mp3", "m4a", "aac", "wav", "aiff", "ogg", "opus", "oga", "flac"]).pick_file()
+        {
+            noise = Noise::File(sound);
+        }
+        ui.add_space(4.0);
+        let limits = match (moving, &noise) {
+            (true, Noise::File(_)) => t!("Si prendono i primi 5 secondi del video e i primi 10 dell'audio.", "It uses the first 5 seconds of the video and the first 10 of the audio."),
+            (true, _) => t!("Si prendono i primi 5 secondi.", "It uses the first 5 seconds."),
+            (false, Noise::File(_)) => t!("Si prendono i primi 10 secondi dell'audio.", "It uses the first 10 seconds of the audio."),
+            _ => "",
+        };
+        if !limits.is_empty() {
+            ui.label(RichText::new(limits).size(12.5).color(t.soft));
+        }
+        ui.add_space(12.0);
+        ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
+        let (mut send, mut cancel) = (false, false);
+        ui.horizontal(|ui| {
+            send = primary(ui, t!("Invia", "Send"), self.cover(&chat.account), true);
+            cancel = ui.button(t!("Annulla", "Cancel")).clicked();
+        });
+        self.form.sticker = Some((path.clone(), noise.clone())).filter(|_| !send && !cancel);
+        if send {
+            let sound = match noise {
+                Noise::Silent => None,
+                Noise::Own => Some(path.clone()),
+                Noise::File(sound) => Some(sound),
+            };
+            let quote = self.reply.take().map(|m| m.id);
+            self.act(&chat.account, Action::NewSticker { chat: chat.id.clone(), path, quote, sound });
+        }
+    }
+
     fn sticker_tile(&mut self, ui: &mut Ui, chat: &ChatRow, sticker: &crate::whatsapp::Sticker, rect: Rect, t: Theme) {
         let response = ui.interact(rect, Id::unique(("adesivo", &sticker.hash, sticker.favorite)), Sense::click());
         if response.hovered() || response.has_focus() {
@@ -785,7 +877,11 @@ impl App {
             let scale = (room.width() / size.x).min(room.height() / size.y);
             egui::Image::new(&texture).paint_at(ui, Rect::from_center_size(room.center(), size * scale));
         }
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, t!("Invia questo sticker", "Send this sticker")));
+        if sticker.sound {
+            sound_mark(ui, rect, &response, icon::SPEAKER_HIGH, 10.0);
+        }
+        let name = if sticker.sound { t!("Invia questo sticker con il suo suono", "Send this sticker with its sound") } else { t!("Invia questo sticker", "Send this sticker") };
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
         response.context_menu(|ui| {
             let text = if sticker.favorite { t!("Togli dai preferiti", "Remove from favourites") } else { t!("Aggiungi ai preferiti", "Add to favourites") };
             if ui.button(text).clicked() {
@@ -795,7 +891,7 @@ impl App {
                 ui.close();
             }
         });
-        if response.on_hover_text(t!("Clic per inviarlo", "Click to send")).clicked() {
+        if response.on_hover_text(if sticker.sound { t!("Clic per inviarlo con il suo suono", "Click to send it with its sound") } else { t!("Clic per inviarlo", "Click to send") }).clicked() {
             let quote = self.reply.take().map(|m| m.id);
             self.act(&chat.account, Action::Sticker { chat: chat.id.clone(), raw: sticker.raw.clone(), file: sticker.file.clone(), quote });
         }
@@ -864,6 +960,39 @@ impl App {
         let card = self.hub.store.raw(&chat.account, &chat.id, &msg.id).and_then(|raw| crate::whatsapp::link_card(&raw)).map(Rc::new);
         self.cards.insert(key, card.clone());
         card
+    }
+
+    /// Dove sta il suono di un adesivo, se ne ha uno; il file può non essere ancora arrivato.
+    pub(super) fn sticker_sound(&mut self, chat: &ChatRow, msg: &Msg) -> Option<PathBuf> {
+        if chat.network != Network::WhatsApp || msg.kind != Kind::Sticker || msg.deleted {
+            return None;
+        }
+        let key = format!("{} {} {}", chat.account, chat.id, msg.id);
+        if let Some(sound) = self.sounds.get(&key) {
+            return sound.clone();
+        }
+        // Un messaggio in partenza non ha ancora il contenuto definitivo: si riguarda.
+        let raw = self.hub.store.raw(&chat.account, &chat.id, &msg.id).filter(|raw| !raw.is_empty())?;
+        let sound = crate::whatsapp::sticker_sound(&raw).and_then(|name| match msg.file.as_str() {
+            "" => crate::actions::sound_path(&self.hub, &chat.account, &name).ok(),
+            // Sta accanto all'immagine.
+            file => Some(Path::new(file).with_file_name(crate::actions::sound_file(&name))),
+        });
+        if self.sounds.len() > 500 {
+            self.sounds.clear();
+        }
+        self.sounds.insert(key, sound.clone());
+        sound
+    }
+
+    /// Falso se il suono non è ancora sul computer.
+    pub(super) fn play_sticker(&mut self, ctx: &egui::Context, chat: &ChatRow, msg: &Msg) -> bool {
+        // Come sul telefono: tre volte, poi basta.
+        const TIMES: usize = 3;
+        let Some(sound) = self.sticker_sound(chat, msg).filter(|path| path.exists()) else { return false };
+        let (from, repaint) = ((chat.account.clone(), chat.id.clone()), ctx.clone());
+        self.player = Some(Player::repeat(msg.id.clone(), from, chat.title.clone(), sound, TIMES, 0.0, 1.0, move || repaint.request_repaint()));
+        true
     }
 
     /// L'anteprima chiesta al sito. Per i link ricevuti (`mine` falso) decide la persona, e quelli personali restano chiusi.
@@ -1333,7 +1462,9 @@ impl App {
         let download = || fetch(false);
         // Foto, adesivi e vocali si scaricano quando compaiono; il resto a richiesta.
         let light = matches!(msg.kind, Kind::Image | Kind::Sticker | Kind::Voice | Kind::Gif);
-        if !here && light && self.setting("auto_download", true) && ui.is_rect_visible(ui.max_rect().intersect(ui.clip_rect()))
+        let sound = self.sticker_sound(chat, msg);
+        let ready = here && sound.as_ref().is_none_or(|path| path.exists());
+        if !ready && light && self.setting("auto_download", true) && ui.is_rect_visible(ui.max_rect().intersect(ui.clip_rect()))
             && self.requested.insert(format!("file {} {}", chat.id, msg.id))
         {
             wishes.push(Wish::Act(fetch(true)));
@@ -1391,13 +1522,30 @@ impl App {
                 }
             }
             Kind::Sticker => {
-                let picture = if here { self.pictures.get(ui.ctx(), &msg.file, 720) } else { Ok(None) };
+                let playing = self.player.as_ref().is_some_and(|p| p.id == msg.id && !p.paused());
+                let id = Id::unique(("adesivo in chat", &msg.id));
+                // Si muove mentre suona, o con il puntatore sopra.
+                let lively = here && (playing || ui.ctx().read_response(id).is_some_and(|r| r.hovered()));
+                let moving = if lively { self.clip(ui.ctx(), &msg.file) } else { None };
+                let picture = if let Some(moving) = moving { Ok(Some(moving)) } else if here { self.pictures.get(ui.ctx(), &msg.file, 720) } else { Ok(None) };
                 match picture {
                     Ok(Some(texture)) => {
                         let size = texture.resolution_vec2();
                         let scale = (width / size.x).min(340.0 / size.y).min(1.0);
-                        let image = egui::Image::new(&texture).fit_to_exact_size(size * scale).corner_radius(9).sense(Sense::click());
-                        ui.add(image.alt_text(msg.kind.label())).context_menu(|ui| message_menu(ui, chat, msg, wishes));
+                        let (rect, _) = ui.allocate_exact_size(size * scale, Sense::hover());
+                        let response = ui.interact(rect, id, Sense::click());
+                        egui::Image::new(&texture).corner_radius(9).paint_at(ui, rect);
+                        response.context_menu(|ui| message_menu(ui, chat, msg, wishes));
+                        if sound.is_none() {
+                            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, msg.kind.label()));
+                        } else {
+                            let name = if playing { t!("Ferma lo sticker", "Stop the sticker") } else { t!("Ascolta lo sticker", "Play the sticker") };
+                            sound_mark(ui, rect, &response, if playing { icon::STOP } else { icon::SPEAKER_HIGH }, 14.0);
+                            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+                            if response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(name).clicked() {
+                                wishes.push(Wish::Sound(msg.clone()));
+                            }
+                        }
                     }
                     other => {
                         let (rect, response) = ui.allocate_exact_size(vec2(width, width), Sense::click());

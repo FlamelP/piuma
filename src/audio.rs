@@ -20,10 +20,11 @@ const PRESKIP: u16 = 312;
 struct Encoder(*mut opus::OpusEncoder);
 
 impl Encoder {
-    fn new() -> Result<Self> {
+    /// `purpose` è `OPUS_APPLICATION_VOIP` per la voce, `OPUS_APPLICATION_AUDIO` per il resto.
+    fn new(purpose: i32) -> Result<Self> {
         let mut error = 0;
         // SAFETY: parametri validi; il puntatore viene liberato una sola volta in `drop`.
-        let encoder = unsafe { opus::opus_encoder_create(RATE as i32, 1, opus::OPUS_APPLICATION_VOIP, &mut error) };
+        let encoder = unsafe { opus::opus_encoder_create(RATE as i32, 1, purpose, &mut error) };
         if error != opus::OPUS_OK || encoder.is_null() {
             bail!(t!("codificatore audio non disponibile", "audio encoder not available"));
         }
@@ -109,6 +110,10 @@ pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
 }
 
 fn write_voice(path: &Path, samples: &[f32]) -> Result<()> {
+    write(path, samples, opus::OPUS_APPLICATION_VOIP)
+}
+
+fn write(path: &Path, samples: &[f32], purpose: i32) -> Result<()> {
     use ogg::writing::{PacketWriteEndInfo, PacketWriter};
     let mut writer = PacketWriter::new(File::create(path)?);
     let serial = 1;
@@ -123,7 +128,7 @@ fn write_voice(path: &Path, samples: &[f32]) -> Result<()> {
     tags.extend(0u32.to_le_bytes());
     writer.write_packet(tags, serial, PacketWriteEndInfo::EndPage, 0)?;
 
-    let mut encoder = Encoder::new()?;
+    let mut encoder = Encoder::new(purpose)?;
     let frames = samples.len().div_ceil(FRAME).max(1);
     for index in 0..frames {
         let mut frame = [0.0; FRAME];
@@ -284,6 +289,36 @@ pub fn waveform(samples: &[i16]) -> Vec<u8> {
     levels.iter().map(|level| (level / peak * 100.0) as u8).collect()
 }
 
+/// Un audio qualsiasi, per esempio una voce generata, scritto come vocale.
+pub fn to_voice(source: &Path, target: PathBuf) -> Result<Recorded> {
+    let samples = read(source)?;
+    if samples.len() < RATE as usize / 2 {
+        bail!(t!("Il vocale è troppo corto", "The voice message is too short"));
+    }
+    write_voice(&target, &samples.iter().map(|s| f32::from(*s) / 32768.0).collect::<Vec<_>>())?;
+    Ok(Recorded { path: target, seconds: (samples.len() as u32 / RATE).max(1), waveform: waveform(&samples) })
+}
+
+/// L'inizio di un audio qualsiasi, al più `most` secondi, per un adesivo. Restituisce la durata.
+pub fn to_clip(source: &Path, target: &Path, most: f32) -> Result<u32> {
+    const FADE: usize = RATE as usize / 20;
+    let mut samples: Vec<f32> = read(source)?.iter().map(|s| f32::from(*s) / 32768.0).collect();
+    let most = (most * RATE as f32) as usize;
+    if samples.len() > most {
+        // Tagliato, si spegne: di colpo farebbe un colpetto.
+        samples.truncate(most);
+        samples[most - FADE..].iter_mut().rev().enumerate().for_each(|(i, s)| *s *= i as f32 / FADE as f32);
+    }
+    write(target, &samples, opus::OPUS_APPLICATION_AUDIO)?;
+    Ok((samples.len() as u32).div_ceil(RATE).max(1))
+}
+
+/// Un audio qualsiasi a 16 kHz, come lo vogliono le chiamate.
+pub fn read_for_call(source: &Path) -> Result<Vec<i16>> {
+    let samples: Vec<f32> = read(source)?.iter().map(|s| f32::from(*s) / 32768.0).collect();
+    Ok(resample(&samples, RATE, 16_000).iter().map(|s| (s * 32767.0) as i16).collect())
+}
+
 pub struct Recorded {
     pub path: PathBuf,
     pub seconds: u32,
@@ -357,13 +392,19 @@ const NOWHERE: u32 = u32::MAX;
 
 impl Player {
     pub fn start(id: String, from: (String, String), title: String, path: PathBuf, at: f32, speed: f32, repaint: impl Fn() + Send + 'static) -> Self {
+        Self::repeat(id, from, title, path, 1, at, speed, repaint)
+    }
+
+    /// Come `start`, ma il suono si ripete `times` volte di seguito.
+    #[allow(clippy::too_many_arguments)]
+    pub fn repeat(id: String, from: (String, String), title: String, path: PathBuf, times: usize, at: f32, speed: f32, repaint: impl Fn() + Send + 'static) -> Self {
         let deck = Arc::new(Deck { seek: AtomicU32::new(at.to_bits()), ..Default::default() });
         deck.progress.store(at.to_bits(), Ordering::Relaxed);
         deck.speed.store(speed.to_bits(), Ordering::Relaxed);
         let shared = deck.clone();
         // Lo stream audio deve restare sul thread che lo ha creato.
         std::thread::spawn(move || {
-            if let Err(e) = play(&path, &shared, &repaint) {
+            if let Err(e) = play(&path, times, &shared, &repaint) {
                 eprintln!("ascolto: {e:#}");
             }
             shared.finished.store(true, Ordering::Relaxed);
@@ -462,8 +503,9 @@ impl Stretch {
     }
 }
 
-fn play(path: &Path, deck: &Arc<Deck>, repaint: &impl Fn()) -> Result<()> {
+fn play(path: &Path, times: usize, deck: &Arc<Deck>, repaint: &impl Fn()) -> Result<()> {
     let samples = read(path)?;
+    let samples = if times > 1 { samples.repeat(times) } else { samples };
     deck.seconds.store((samples.len() as u32).div_ceil(RATE), Ordering::Relaxed);
     let device = crate::devices::speaker()?;
     let rate = device.default_output_config()?.sample_rate();
@@ -580,6 +622,18 @@ pub fn demo_voice(path: &Path) -> Result<()> {
         })
         .collect();
     write_voice(path, &samples)
+}
+
+/// Tre note, per l'adesivo della dimostrazione.
+pub fn demo_beeps(path: &Path) -> Result<()> {
+    let samples: Vec<f32> = (0..RATE * 2)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            let (note, since) = ([523.0, 659.0, 784.0][(t / 0.3).min(2.0) as usize], t - (t / 0.3).min(2.0).floor() * 0.3);
+            (t * note * std::f32::consts::TAU).sin() * 0.3 * (-5.0 * since).exp()
+        })
+        .collect();
+    write(path, &samples, opus::OPUS_APPLICATION_AUDIO)
 }
 
 #[cfg(test)]

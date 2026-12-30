@@ -137,7 +137,7 @@ impl App {
             self.portrait(ui, face, &call.account, &call.chat, &call.name);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 asked.0 = buttons(ui, &t, call, group);
-                if call.stage != Stage::Incoming {
+                if call.stage != Stage::Incoming && !call.agent {
                     let (fill, ink) = if self.call_devices { (t.ink, t.page) } else { (t.incoming, t.ink) };
                     self.call_devices ^= round_button(ui, icon::SLIDERS_HORIZONTAL, t!("Scegli i dispositivi", "Choose devices"), fill, ink).clicked();
                 }
@@ -152,7 +152,7 @@ impl App {
                 });
             });
         });
-        if self.call_devices {
+        if self.call_devices && !call.agent {
             self.device_lists(ui, call.video);
         }
         asked
@@ -171,6 +171,9 @@ impl App {
                 ui.ctx().request_repaint_after(Duration::from_millis(500));
                 let seconds = since.elapsed().as_secs();
                 let time = format!("{}:{:02}", seconds / 60, seconds % 60);
+                if call.agent {
+                    return tf!("{time}, parla un'AI", "{time}, an AI is speaking");
+                }
                 if call.people > 1 { tf!("{time}, {} persone", "{time}, {} people", call.people) } else { time }
             }
             _ => t!("Mi collego", "Connecting").into(),
@@ -233,17 +236,23 @@ fn buttons(ui: &mut Ui, t: &Theme, call: &Call, group: bool) -> Option<Action> {
     }
     if incoming {
         if call.video && round_button(ui, icon::VIDEO_CAMERA, t!("Rispondi con il video", "Answer with video"), ANSWER, Color32::WHITE).clicked() {
-            action = Some(Action::Answer { camera: true });
+            action = Some(Action::Answer { camera: true, agent: false });
         }
         let (name, fill, ink) = if call.video { (t!("Rispondi senza fotocamera", "Answer without camera"), t.incoming, t.ink) } else { (t!("Rispondi", "Answer"), ANSWER, Color32::WHITE) };
         if round_button(ui, icon::PHONE, name, fill, ink).clicked() {
-            action = Some(Action::Answer { camera: false });
+            action = Some(Action::Answer { camera: false, agent: false });
         }
         return action;
     }
     let (glyph, name) = if call.muted { (icon::MICROPHONE_SLASH, t!("Riaccendi il microfono", "Turn the microphone on")) } else { (icon::MICROPHONE, t!("Spegni il microfono", "Turn the microphone off")) };
     if round_button(ui, glyph, name, t.incoming, t.ink).clicked() {
         action = Some(Action::Microphone { on: call.muted });
+    }
+    if call.agent {
+        if round_button(ui, icon::USER_SWITCH, t!("Parla tu", "Take over"), ANSWER, Color32::WHITE).clicked() {
+            action = Some(Action::Agent { on: false });
+        }
+        return action;
     }
     // Una chiamata di gruppo nata a voce resta a voce: WhatsApp non la fa cambiare da qui.
     if call.stage == Stage::Talking && (call.video || !group) {

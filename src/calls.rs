@@ -2,7 +2,7 @@
 //! Sul Mac l'eco si toglie con lo stesso componente usato da FaceTime; altrove con quello di WebRTC (`eco`).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,7 @@ use crate::devices::{self, Kind};
 use crate::hub::{Hub, Notice};
 use crate::notify;
 use crate::permission;
+use crate::wire::Wire;
 
 const RATE: u32 = 16_000;
 /// WhatsApp vuole blocchi da 60 millesimi di secondo esatti.
@@ -63,6 +64,8 @@ pub struct Call {
     /// Quante persone ci sono, nelle chiamate di gruppo.
     pub people: usize,
     pub muted: bool,
+    /// Parla e ascolta un agente, al posto di microfono e altoparlante: vedi `wire`.
+    pub agent: bool,
     pub since: Option<Instant>,
     number: u64,
     id: String,
@@ -87,9 +90,41 @@ pub struct Calls {
     count: AtomicU64,
     /// Ultima immagine di ciascuno, da mostrare; niente vuol dire che ha spento il video.
     pictures: Mutex<HashMap<String, Option<ColorImage>>>,
+    pub wire: Wire,
+    /// Perché l'ultima chiamata non è riuscita, per chi l'ha chiesta da fuori.
+    trouble: Mutex<Option<String>>,
+}
+
+impl Call {
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
+    /// WhatsApp ha preso in carico la chiamata.
+    pub fn placed(&self) -> bool {
+        !self.id.is_empty()
+    }
 }
 
 impl Calls {
+    pub fn trouble(&self) -> MutexGuard<'_, Option<String>> {
+        self.trouble.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// L'agente può parlare: la chiamata è aperta e tocca a lui.
+    pub fn agent_on(&self) -> bool {
+        self.current().is_some_and(|c| c.agent)
+    }
+
+    /// Passa la parola all'agente, o la ridà alla persona.
+    pub fn hand(&self, agent: bool) {
+        if let Some(call) = &mut self.line().call {
+            call.agent = agent;
+        }
+        self.wire.hush();
+        self.retune();
+    }
+
     fn line(&self) -> MutexGuard<'_, Line> {
         self.line.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -122,8 +157,9 @@ impl Calls {
         }
         let number = self.count.fetch_add(1, Ordering::Relaxed) + 1;
         self.pictures().clear();
+        self.wire.clear();
         let (account, chat, name, id) = (account.into(), chat.into(), name.into(), id.into());
-        *line = Line { call: Some(Call { account, chat, name, stage, video, camera: false, asked: false, link: false, people: 0, muted: false, since: None, number, id }), ..Line::default() };
+        *line = Line { call: Some(Call { account, chat, name, stage, video, camera: false, asked: false, link: false, people: 0, muted: false, agent: false, since: None, number, id }), ..Line::default() };
         Some(number)
     }
 
@@ -145,7 +181,7 @@ impl Calls {
     }
 
     /// Cambia la chiamata solo se è ancora quella.
-    fn change(&self, number: u64, change: impl FnOnce(&mut Call)) -> bool {
+    pub fn change(&self, number: u64, change: impl FnOnce(&mut Call)) -> bool {
         match &mut self.line().call {
             Some(call) if call.number == number => {
                 change(call);
@@ -155,7 +191,7 @@ impl Calls {
         }
     }
 
-    fn close(&self, number: u64) -> bool {
+    pub fn close(&self, number: u64) -> bool {
         let mut line = self.line();
         let ours = line.call.as_ref().is_some_and(|c| c.number == number);
         if ours {
@@ -306,16 +342,18 @@ fn explain(error: &str) -> String {
     error.into()
 }
 
-pub async fn dial(hub: &Arc<Hub>, client: &Client, account: &str, chat: &str, video: bool, link: bool) -> Result<()> {
+pub async fn dial(hub: &Arc<Hub>, client: &Client, account: &str, chat: &str, video: bool, link: bool, agent: bool) -> Result<()> {
     let to = chat.parse().map_err(|_| anyhow!(t!("indirizzo non valido", "invalid address")))?;
     // Prima di far squillare: la risposta alla domanda del Mac può richiedere tempo.
-    permission::ask(Kind::Microphone).await?;
+    if !agent {
+        permission::ask(Kind::Microphone).await?;
+    }
     if video {
         permission::ask(Kind::Camera).await?;
     }
     let name = title(hub, account, chat);
     let number = hub.calls.open(account, chat, &name, Stage::Calling, "", video).context(t!("C'è già una chiamata in corso", "There's already a call in progress"))?;
-    hub.calls.change(number, |c| c.link = link);
+    hub.calls.change(number, |c| (c.link, c.agent) = (link, agent));
     hub.changed();
     let started = async {
         let (frames, source) = async_channel::bounded(8);
@@ -340,7 +378,7 @@ pub async fn dial(hub: &Arc<Hub>, client: &Client, account: &str, chat: &str, vi
     connect(hub, account, number, started).await
 }
 
-pub async fn answer(hub: &Arc<Hub>, client: &Client, with_camera: bool) -> Result<()> {
+pub async fn answer(hub: &Arc<Hub>, client: &Client, with_camera: bool, agent: bool) -> Result<()> {
     {
         // Mentre il Mac chiede il permesso si può premere di nuovo: vale la prima volta.
         let mut line = hub.calls.line();
@@ -351,7 +389,9 @@ pub async fn answer(hub: &Arc<Hub>, client: &Client, with_camera: bool) -> Resul
     // Prima di accettare: chi chiama sente squillare finché non si può parlare davvero.
     // Senza microfono la chiamata resta lì, ancora da accettare; senza fotocamera si risponde a voce.
     let ready = async {
-        permission::ask(Kind::Microphone).await?;
+        if !agent {
+            permission::ask(Kind::Microphone).await?;
+        }
         let film = with_camera && hub.calls.current().is_some_and(|c| c.video);
         anyhow::Ok(film && permission::ask(Kind::Camera).await.inspect_err(|e| hub.complain(e)).is_ok())
     }
@@ -362,7 +402,7 @@ pub async fn answer(hub: &Arc<Hub>, client: &Client, with_camera: bool) -> Resul
         let mut line = hub.calls.line();
         let offer = line.offer.take().context(t!("La chiamata è già finita", "The call is already over"))?;
         let call = line.call.as_mut().context(t!("La chiamata è già finita", "The call is already over"))?;
-        call.stage = Stage::Connecting;
+        (call.stage, call.agent) = (Stage::Connecting, agent);
         (call.number, offer, call.account.clone(), call.video)
     };
     notify::call_over();
@@ -664,6 +704,9 @@ impl Sound {
         // Il componente audio resta sul filo che lo ha creato.
         std::thread::spawn(move || {
             let open = || {
+                if hub.calls.agent_on() {
+                    return Ok(speak_for(&hub, &voice, &heard, &apart));
+                }
                 let unit = turn_on(&voice, &heard, &apart, true);
                 let trouble = match &unit {
                     Err(e) => Some(format!("{e:#}")),
@@ -698,7 +741,7 @@ impl Sound {
                 match wishes.recv_timeout(Duration::from_secs(3)) {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     // Cuffie collegate o staccate: si continua con quello che c'è.
-                    Err(mpsc::RecvTimeoutError::Timeout) if devices::in_use() == used => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout) if matches!(unit, Some(Unit::Agent(_))) || devices::in_use() == used => continue,
                     _ => {}
                 }
                 if let Some(mut old) = unit.take() {
@@ -777,6 +820,8 @@ enum Unit {
     Together(AudioUnit),
     /// Ingresso e uscita separati, ciascuno alla sua frequenza. Senza ingresso si ascolta soltanto, e si sa perché.
     Separate { input: Result<cpal::Stream>, output: cpal::Stream },
+    /// Nessun dispositivo: parla e ascolta un agente, finché il segno resta acceso.
+    Agent(Arc<AtomicBool>),
 }
 
 impl Unit {
@@ -793,6 +838,7 @@ impl Unit {
                 }
                 output.play()?;
             }
+            Unit::Agent(_) => {}
         }
         Ok(())
     }
@@ -808,6 +854,7 @@ impl Unit {
                 }
                 output.pause()?;
             }
+            Unit::Agent(on) => on.store(false, Ordering::Relaxed),
         }
         Ok(())
     }
@@ -819,6 +866,42 @@ impl Unit {
             _ => None,
         }
     }
+}
+
+/// Scambia l'audio con l'agente un blocco alla volta, al ritmo di una voce vera.
+fn speak_for(hub: &Arc<Hub>, voice: &async_channel::Sender<Vec<i16>>, heard: &async_channel::Receiver<Vec<i16>>, apart: &Voices) -> Unit {
+    let on = Arc::new(AtomicBool::new(true));
+    let (hub, voice, heard, apart, going) = (hub.clone(), voice.clone(), heard.clone(), apart.clone(), on.clone());
+    std::thread::spawn(move || {
+        let beat = Duration::from_millis(FRAME as u64 * 1000 / u64::from(RATE));
+        let mut playout = Playout::default();
+        let mut voices: HashMap<String, Playout> = HashMap::new();
+        let mut due = Instant::now();
+        while going.load(Ordering::Relaxed) && !voice.is_closed() {
+            due += beat;
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            // Dopo una sospensione non si recupera il tempo perso.
+            if due.elapsed() > Duration::from_secs(1) {
+                due = Instant::now();
+            }
+            // Con il microfono spento l'agente tace, ma non perde ciò che stava dicendo.
+            // E finché nessuno ha risposto non c'è chi lo senta.
+            let speaks = hub.calls.current().is_some_and(|c| c.stage == Stage::Talking && !c.muted);
+            let _ = voice.try_send(if speaks { hub.calls.wire.next(FRAME) } else { vec![0; FRAME] });
+            while let Ok(more) = heard.try_recv() {
+                playout.push(&more);
+            }
+            while let Ok((who, more)) = apart.try_recv() {
+                voices.entry(who).or_default().push(&more);
+            }
+            let mut out = [0.0; FRAME];
+            for voice in voices.values_mut().chain([&mut playout]) {
+                voice.add(&mut out);
+            }
+            hub.calls.wire.hear(&out.map(|s| (s * 32767.0) as i16));
+        }
+    });
+    Unit::Agent(on)
 }
 
 type Voices = async_channel::Receiver<(String, Vec<i16>)>;
@@ -1017,6 +1100,33 @@ mod tests {
         calls.open("a", "2", "Bruno", Stage::Calling, "", false).unwrap();
         calls.show(first, OTHER, image());
         assert!(calls.take_pictures().is_empty());
+    }
+
+    #[test]
+    fn un_agente_prende_il_posto_del_microfono() {
+        let hub = Hub::new(crate::store::Store::in_memory().unwrap(), std::env::temp_dir(), Default::default());
+        let number = hub.calls.open("a", "1", "Anna", Stage::Ringing, "x", false).unwrap();
+        hub.calls.change(number, |c| c.agent = true);
+        let (voice, spoken) = async_channel::bounded(8);
+        let (theirs, heard) = async_channel::bounded(8);
+        let (_others, apart) = async_channel::bounded(8);
+        hub.calls.wire.say(&[900; FRAME]).unwrap();
+        let mut unit = speak_for(&hub, &voice, &heard, &apart);
+        let next = || spoken.recv_blocking().unwrap();
+        assert!(next().iter().all(|s| *s == 0), "finché squilla non parla");
+        hub.calls.change(number, |c| c.stage = Stage::Talking);
+        assert!((0..4).any(|_| next() == vec![900; FRAME]), "quando rispondono comincia dall'inizio");
+        assert!(!hub.calls.wire.waiting());
+        for _ in 0..4 {
+            theirs.send_blocking(vec![700; FRAME]).unwrap();
+        }
+        // Serve lo spazio per i blocchi in uscita, come nella chiamata vera.
+        (0..8).for_each(|_| drop(next()));
+        assert!(hub.calls.wire.after(0).0.iter().filter(|s| **s > 600).count() >= FRAME * 3);
+        unit.stop().unwrap();
+        while spoken.recv_blocking().is_ok_and(|_| !spoken.is_empty()) {}
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(spoken.is_empty(), "spento, non manda più niente");
     }
 
     #[test]

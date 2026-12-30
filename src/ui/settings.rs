@@ -590,7 +590,21 @@ impl App {
                 crate::mcp::WRITES,
                 false,
                 t!("Permettile anche di inviare messaggi", "Also let it send messages"),
-                t!("Può scrivere, reagire, modificare i tuoi messaggi e segnare le chat come lette. Un messaggio che ricevi può provare a ingannarla: fai in modo che ti chieda conferma prima di ogni invio.", "It can write, react, edit your messages and mark chats as read. A message you receive may try to trick it: have it ask you before every send."),
+                t!("Può scrivere, inoltrare, reagire, creare sondaggi e gruppi, e ordinare le chat. Non può eliminare, bloccare o uscire dai gruppi. Un messaggio che ricevi può provare a ingannarla: fai in modo che ti chieda conferma prima di ogni invio.", "It can write, forward, react, create polls and groups, and tidy up chats. It can't delete, block or leave groups. A message you receive may try to trick it: have it ask you before every send."),
+            );
+            self.switch(
+                ui,
+                crate::mcp::FILES,
+                false,
+                t!("Permettile di inviare file e vocali", "Let it send files and voice messages"),
+                t!("Può inviare le foto, i documenti e gli audio di questo computer, anche una voce generata. I file nascosti e quelli di sistema restano esclusi.", "It can send this computer's photos, documents and audio, a generated voice too. Hidden and system files stay out."),
+            );
+            self.switch(
+                ui,
+                crate::mcp::CALLS,
+                false,
+                t!("Permettile di chiamare e rispondere", "Let it make and answer calls"),
+                t!("Parla e ascolta al posto tuo, e la voce dell'altra persona arriva al suo fornitore. Puoi riprendere la chiamata in ogni momento. Per capire ciò che sente le serve la trascrizione, in \"Audio e foto\".", "It speaks and listens in your place, and the other person's voice reaches its provider. You can take the call back at any time. To understand what it hears it needs transcription, under \"Audio and photos\"."),
             );
         }
         if self.setting(crate::mcp::ENABLED, false)
@@ -668,8 +682,8 @@ impl App {
             ui,
             api::ENABLED,
             false,
-            t!("Permetti ad altri programmi di leggere e inviare messaggi", "Let other programs read and send messages"),
-            t!("Vale per tutti gli account. Risponde solo a questo computer e a chi ha la chiave.", "It covers every account. It only answers this computer, and only programs that have the key."),
+            t!("Permetti ad altri programmi di usare le tue chat", "Let other programs use your chats"),
+            t!("Possono fare ciò che fai tu, chiamate comprese, con tutti gli account. Risponde solo a questo computer e a chi ha la chiave.", "They can do what you do, calls included, with every account. It only answers this computer, and only programs that have the key."),
         );
         let store = self.hub.store.clone();
         let mut port = api::port(&store);

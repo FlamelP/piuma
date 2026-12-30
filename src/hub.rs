@@ -170,6 +170,11 @@ pub enum Notice {
     Open { account: String, chat: String },
 }
 
+tokio::task_local! {
+    /// Gli avvisi dell'azione in corso, quando l'ha chiesta un altro programma.
+    static HEARD: Arc<Mutex<Vec<Notice>>>;
+}
+
 pub struct Hub {
     pub store: Store,
     pub dir: PathBuf,
@@ -184,6 +189,9 @@ pub struct Hub {
     /// File che i server non hanno più: inutile riprovare o mostrarne il posto vuoto.
     missing: Mutex<HashSet<String>>,
     outbox: Mutex<HashMap<String, mpsc::UnboundedSender<Action>>>,
+    /// Chi aspetta l'esito di un'azione chiesta da fuori, e il numero della prossima.
+    asked: Mutex<HashMap<u64, std::sync::mpsc::Sender<Vec<Notice>>>>,
+    tickets: AtomicU64,
     /// Suona quando c'è qualcosa da inviare.
     bell: watch::Sender<()>,
     pub calls: Calls,
@@ -205,6 +213,8 @@ impl Hub {
             notices: Mutex::default(),
             missing: Mutex::default(),
             outbox: Mutex::default(),
+            asked: Mutex::default(),
+            tickets: AtomicU64::new(1),
             bell: watch::Sender::new(()),
             calls: Calls::default(),
             scribe: Scribe::default(),
@@ -430,7 +440,35 @@ impl Hub {
         }
     }
 
+    /// Come `act`, ma aspetta: restituisce gli avvisi che la finestra avrebbe mostrato. Niente se il tempo non basta.
+    pub fn ask(&self, account: &str, action: Action, patience: Duration) -> Option<Vec<Notice>> {
+        let ticket = self.tickets.fetch_add(1, Ordering::Relaxed);
+        let (tell, told) = std::sync::mpsc::channel();
+        self.asked.lock().unwrap_or_else(|p| p.into_inner()).insert(ticket, tell);
+        let action = Action::Asked { ticket, action: Box::new(action) };
+        let sent = self.outbox.lock().unwrap_or_else(|p| p.into_inner()).get(account).is_some_and(|s| s.send(action).is_ok());
+        let heard = if sent { told.recv_timeout(patience).ok() } else { None };
+        self.asked.lock().unwrap_or_else(|p| p.into_inner()).remove(&ticket);
+        heard
+    }
+
+    /// Esegue un'azione raccogliendo i suoi avvisi, che vanno a chi l'ha chiesta e non alla finestra.
+    pub async fn hear(&self, ticket: u64, work: impl Future<Output = ()>) {
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        HEARD.scope(heard.clone(), work).await;
+        let heard = std::mem::take(&mut *heard.lock().unwrap_or_else(|p| p.into_inner()));
+        if let Some(tell) = self.asked.lock().unwrap_or_else(|p| p.into_inner()).remove(&ticket) {
+            let _ = tell.send(heard);
+        } else {
+            // Chi aspettava ha rinunciato: lo dice la finestra.
+            heard.into_iter().filter(|n| matches!(n, Notice::Failed(_))).for_each(|n| self.notify(n));
+        }
+    }
+
     pub fn notify(&self, notice: Notice) {
+        let mut notice = Some(notice);
+        let _ = HEARD.try_with(|heard| heard.lock().unwrap_or_else(|p| p.into_inner()).extend(notice.take()));
+        let Some(notice) = notice else { return };
         if let Notice::Call { from } = &notice
             && self.alerts()
         {

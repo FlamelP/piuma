@@ -1,13 +1,11 @@
-//! Le GIF di WhatsApp sono brevi video muti: qui si leggono un fotogramma alla volta, e le .gif diventano mp4.
+//! Video e audio letti con macOS, un fotogramma alla volta; le .gif diventano mp4.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use eframe::egui::{self, ColorImage, TextureHandle};
+use eframe::egui::ColorImage;
 use image::AnimationDecoder;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
@@ -17,60 +15,6 @@ use objc2_core_video as cv;
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 
 pub const BGRA: u32 = 0x4247_5241;
-/// Lato più lungo a cui si riducono i fotogrammi.
-const SIDE: f64 = 540.0;
-
-type Slot = Arc<Mutex<Option<ColorImage>>>;
-
-/// Una GIF in movimento. In memoria c'è un fotogramma solo; se nessuno lo guarda, si ferma.
-pub struct Clip {
-    slot: Slot,
-    stop: Arc<AtomicBool>,
-    texture: Option<TextureHandle>,
-    /// Disegnata in questo giro: se resta falso, si butta.
-    pub used: bool,
-}
-
-impl Clip {
-    pub fn start(path: PathBuf, repaint: impl Fn() + Send + 'static) -> Self {
-        let slot = Slot::default();
-        let stop = Arc::new(AtomicBool::new(false));
-        let shared = (slot.clone(), stop.clone());
-        std::thread::spawn(move || {
-            while !shared.1.load(Ordering::Relaxed) {
-                match autoreleasepool(|_| once_through(&path, &shared.0, &shared.1, &repaint)) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(e) => {
-                        eprintln!("gif: {e:#}");
-                        break;
-                    }
-                }
-            }
-        });
-        Self { slot, stop, texture: None, used: true }
-    }
-
-    pub fn texture(&mut self, ctx: &egui::Context, moving: bool) -> Option<TextureHandle> {
-        self.used = true;
-        if (moving || self.texture.is_none())
-            && let Some(frame) = self.slot.lock().unwrap_or_else(|p| p.into_inner()).take()
-        {
-            match &mut self.texture {
-                Some(texture) => texture.set(frame, egui::TextureOptions::LINEAR),
-                None => self.texture = Some(ctx.load_texture("gif", frame, egui::TextureOptions::LINEAR)),
-            }
-        }
-        self.texture.clone()
-    }
-}
-
-impl Drop for Clip {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-}
-
 /// Un percorso vuoto farebbe cadere macOS, non dare un errore.
 pub fn file_url(path: &Path) -> Result<Retained<NSURL>> {
     if path.as_os_str().is_empty() {
@@ -104,54 +48,28 @@ pub fn frames(asset: &av::AVAsset, side: f64) -> Result<(Retained<av::AVAssetTra
     }
 }
 
-/// Un giro completo del filmato; falso se non c'è niente da mostrare.
-fn once_through(path: &Path, slot: &Slot, stop: &AtomicBool, repaint: &impl Fn()) -> Result<bool> {
+/// Passa in rassegna i fotogrammi di un filmato con il loro momento, finché `see` ne vuole.
+pub fn walk(path: &Path, side: u32, see: &mut dyn FnMut(Duration, ColorImage) -> bool) -> Result<()> {
     let url = file_url(path)?;
     // SAFETY: oggetti usati solo da questo thread e tenuti in vita dalle variabili locali.
-    unsafe {
+    autoreleasepool(|_| unsafe {
         let asset = av::AVURLAsset::URLAssetWithURL_options(&url, None);
-        let (track, (options, turned)) = frames(&asset, SIDE)?;
+        let (track, (options, turned)) = frames(&asset, side.into())?;
         let output = av::AVAssetReaderTrackOutput::assetReaderTrackOutputWithTrack_outputSettings(&track, Some(&options));
         let reader = av::AVAssetReader::assetReaderWithAsset_error(&asset).map_err(|e| anyhow::anyhow!("{}", e.localizedDescription()))?;
         reader.addOutput(&output);
         if !reader.startReading() {
             bail!(t!("video non leggibile", "couldn't read the video"));
         }
-        let start = Instant::now();
-        let mut late = Duration::ZERO;
-        let mut shown = 0;
         while let Some(sample) = output.copyNextSampleBuffer() {
             let Some(frame) = pixels(&sample) else { continue };
-            let frame = crate::camera::upright(frame, turned);
-            let due = Duration::try_from_secs_f64(sample.presentation_time_stamp().seconds()).unwrap_or_default() + late;
-            loop {
-                if stop.load(Ordering::Relaxed) {
-                    return Ok(false);
-                }
-                let waiting = slot.lock().unwrap_or_else(|p| p.into_inner()).is_some();
-                let left = due.saturating_sub(start.elapsed());
-                if !waiting && left.is_zero() {
-                    break;
-                }
-                // Con la finestra nascosta nessuno prende il fotogramma: si aspetta senza lavorare.
-                std::thread::sleep(if waiting { Duration::from_millis(15) } else { left.min(Duration::from_millis(100)) });
+            let at = Duration::try_from_secs_f64(sample.presentation_time_stamp().seconds()).unwrap_or_default();
+            if !see(at, crate::camera::upright(frame, turned)) {
+                break;
             }
-            late += start.elapsed().saturating_sub(due);
-            *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(frame);
-            shown += 1;
-            repaint();
         }
-        Ok(shown > 1)
-    }
-}
-
-/// Primo fotogramma di un video, per l'anteprima.
-pub fn still(path: &Path) -> Option<ColorImage> {
-    let slot = Slot::default();
-    let stop = AtomicBool::new(false);
-    // Appena arriva il primo fotogramma ci si ferma.
-    let _ = autoreleasepool(|_| once_through(path, &slot, &stop, &|| stop.store(true, Ordering::Relaxed)));
-    slot.lock().unwrap_or_else(|p| p.into_inner()).take()
+        Ok(())
+    })
 }
 
 /// Legge musica e registrazioni con i lettori del Mac: mono, 16 bit.
@@ -365,7 +283,6 @@ mod tests {
     #[test]
     fn un_file_mancante_da_un_errore_e_non_ferma_niente() {
         assert!(read_sound(Path::new(""), 48_000).is_err());
-        assert!(still(Path::new("")).is_none() && still(Path::new("/non/esiste.mp4")).is_none());
     }
 
     #[test]
@@ -380,19 +297,17 @@ mod tests {
             }
         }
         gif_to_mp4(&gif, &mp4).unwrap();
-        let (sender, frames) = std::sync::mpsc::channel();
-        let slot = Slot::default();
-        let taken = slot.clone();
-        let more = once_through(&mp4, &slot, &AtomicBool::new(false), &move || {
-            let _ = sender.send(taken.lock().unwrap().take().unwrap());
-        });
-        assert!(more.unwrap());
-        let frames: Vec<ColorImage> = frames.iter().collect();
+        let mut frames = Vec::new();
+        walk(&mp4, 540, &mut |_, frame| {
+            frames.push(frame);
+            true
+        })
+        .unwrap();
         assert_eq!(frames.len(), 4);
         assert_eq!(frames[0].resolution(), [64, 48]);
         let [r, _, b, _] = frames[0].pixels()[100].to_array();
         assert!(r > 150 && b < 100, "il primo fotogramma è rosso");
-        assert_eq!(still(&mp4).unwrap().resolution(), [64, 48]);
+        assert_eq!(crate::clip::still(&mp4).unwrap().resolution(), [64, 48]);
         let _ = (std::fs::remove_file(gif), std::fs::remove_file(mp4));
     }
 }

@@ -91,6 +91,15 @@ pub fn fill(store: &Store) -> Result<()> {
         eprintln!("gif: {e:#}");
     }
     let _ = std::fs::remove_file(own.with_extension("gif"));
+    let (raw, sound) = crate::whatsapp::demo_sticker();
+    let sticker = folder.join("piuma-demo-adesivo.webp");
+    if !sticker.exists() {
+        crate::audio::demo_beeps(&own.with_extension("ogg"))?;
+        std::fs::rename(own.with_extension("ogg"), folder.join(crate::actions::sound_file(&sound)))?;
+        std::fs::write(own.with_extension("webp"), crate::sticker::demo()?)?;
+        std::fs::rename(own.with_extension("webp"), &sticker)?;
+    }
+    put(0, Msg { kind: Kind::Sticker, file: sticker.to_string_lossy().into(), raw, ..text("") })?;
     put(3, Msg { kind: Kind::Voice, file: voice.to_string_lossy().into(), ..text("0:14") })?;
     put(4, Msg { kind: Kind::Document, ..text("Preventivo cucina.pdf") })?;
     put(5, Msg { kind: Kind::Image, once: once::SEALED, ..text("") })?;

@@ -19,7 +19,7 @@ use whatsapp_rust::{
 use crate::hub::{EVERYONE, GroupInfo, Hub, Member, Notice, Status, Subgroup};
 use crate::queue::{self, Carried, Letter, Refused};
 use crate::store::{self, Kind, ME, Msg, PollOption, STATUS_CHAT, Shelf, Store, delivery, once};
-use crate::whatsapp::{Content, LinkCard, interpret, phone_first};
+use crate::whatsapp::{Content, LinkCard, enclose, interpret, phone_first, sound_name, sound_of};
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Action {
@@ -30,8 +30,14 @@ pub enum Action {
     Voice { chat: String, path: PathBuf, seconds: u32, waveform: Vec<u8> },
     /// `raw` è il riferimento di WhatsApp; con il file sul Mac si ricarica, così non è mai scaduto.
     Sticker { chat: String, raw: Vec<u8>, file: String, quote: Option<String> },
-    /// Un'immagine del Mac che diventa un adesivo.
-    NewSticker { chat: String, path: PathBuf, quote: Option<String> },
+    /// Un'immagine o un video del Mac che diventa un adesivo. `sound` è un file audio, oppure lo stesso `path` per il suono del video.
+    NewSticker {
+        chat: String,
+        path: PathBuf,
+        quote: Option<String>,
+        #[serde(default)]
+        sound: Option<PathBuf>,
+    },
     Contact { chat: String, id: String },
     Poll { chat: String, question: String, options: Vec<String>, multiple: bool },
     /// Riprova un messaggio non inviato.
@@ -70,8 +76,12 @@ pub enum Action {
     DeleteChat { chat: String },
     Block { chat: String, on: bool },
     /// Con `link` si crea un link da mandare, invece di far squillare tutti.
-    Call { chat: String, video: bool, link: bool },
-    Answer { camera: bool },
+    Call { chat: String, video: bool, link: bool, agent: bool },
+    Answer { camera: bool, agent: bool },
+    /// Fa parlare un agente al posto della persona, o il contrario.
+    Agent { on: bool },
+    /// Un'azione chiesta da un altro programma, che aspetta di sapere com'è andata.
+    Asked { ticket: u64, action: Box<Action> },
     /// Riaggancia, oppure rifiuta una chiamata in arrivo.
     HangUp,
     Microphone { on: bool },
@@ -133,7 +143,12 @@ pub async fn run(hub: Arc<Hub>, account: String, client: Arc<Client>, mut action
     }
     while let Some(action) = actions.recv().await {
         let worker = worker.clone();
-        tokio::spawn(async move { worker.execute(action).await });
+        tokio::spawn(async move {
+            match action {
+                Action::Asked { ticket, action } => worker.hub.hear(ticket, worker.execute(*action)).await,
+                action => worker.execute(action).await,
+            }
+        });
     }
 }
 
@@ -401,6 +416,27 @@ impl Worker {
         Ok(())
     }
 
+    async fn upload_sound(&self, sticker: &mut wa::message::StickerMessage, data: Vec<u8>, seconds: u32) -> Result<()> {
+        let upload = self.client.upload(data, MediaType::Audio, Default::default()).await?;
+        let options = AudioOptions::default().with_mimetype("audio/ogg; codecs=opus").with_duration_seconds(seconds);
+        let audio = media::audio_message(upload, options).audio_message.take().context("audio")?;
+        sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(audio)));
+        // Il telefono lo scrive sempre accanto al suono.
+        sticker.premium = Some(0);
+        Ok(())
+    }
+
+    /// Scarica un file intero, oppure niente.
+    async fn fetch(&self, item: &dyn Downloadable, path: &Path) -> Result<()> {
+        let partial = path.with_extension("part");
+        let file = std::fs::File::create(&partial)?;
+        if let Err(e) = self.client.download_to_writer(item, file, DownloadLimits::new(MAX_FILE, MAX_FILE)).await {
+            let _ = std::fs::remove_file(&partial);
+            bail!(tf!("adesivo non scaricato: {e}", "sticker not downloaded: {e}"));
+        }
+        Ok(std::fs::rename(&partial, path)?)
+    }
+
     /// Una .gif diventa un breve video, come le vuole WhatsApp.
     async fn moving(&self, path: PathBuf) -> Result<PathBuf> {
         if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif")) {
@@ -427,10 +463,11 @@ impl Worker {
             Action::File { chat, path, caption, as_document, once, quote, mentions } => {
                 let path = if *as_document { path.clone() } else { self.moving(path.clone()).await? };
                 message = self.upload(&path, caption, *as_document).await?;
+                // Prima della busta: il messaggio citato va scritto dentro, o si perde.
+                self.address(chat, &mut message, quote.as_deref(), mentions.clone())?;
                 if *once {
                     message = seal(message)?;
                 }
-                self.address(chat, &mut message, quote.as_deref(), mentions.clone())?;
                 Ok((message, path.to_string_lossy().into()))
             }
             Action::Sticker { chat, raw, file, quote } => {
@@ -439,22 +476,44 @@ impl Worker {
                 if let Ok(data) = tokio::fs::read(file).await {
                     self.upload_sticker(&mut sticker, data).await?;
                 }
+                if let Some(audio) = sound_of(&sticker)
+                    && let Some(name) = sound_name(audio)
+                {
+                    let (path, seconds) = (sound_path(&self.hub, &self.account, &name)?, audio.seconds.unwrap_or(1));
+                    if !path.exists() {
+                        let _ = self.fetch(audio, &path).await;
+                    }
+                    if let Ok(data) = tokio::fs::read(&path).await {
+                        self.upload_sound(&mut sticker, data, seconds).await?;
+                    }
+                }
                 message.sticker_message = MessageField::some(sticker);
                 self.address(chat, &mut message, quote.as_deref(), Vec::new())?;
-                Ok((message, file.clone()))
+                Ok((enclose(message), file.clone()))
             }
-            Action::NewSticker { chat, path, quote } => {
-                let source = path.clone();
-                let data = tokio::task::spawn_blocking(move || make_sticker(&source)).await??;
+            Action::NewSticker { chat, path, quote, sound } => {
+                let (source, sound) = (path.clone(), sound.clone());
+                let draft = crate::sticker::draft(&self.hub.media_dir(&self.account)?);
+                let noise = draft.clone();
+                // Riprovare non servirebbe: il file resterebbe quello.
+                let made = tokio::task::spawn_blocking(move || crate::sticker::make(&source, sound.as_deref(), &noise)).await?.map_err(|e| Refused(format!("{e:#}")))?;
+                let data = made.image;
                 let target = self.hub.media_dir(&self.account)?.join(format!("adesivo-{}.webp", jiff::Timestamp::now().as_millisecond()));
                 tokio::fs::write(&target, &data).await?;
                 let mut sticker = wa::message::StickerMessage::default();
                 (sticker.width, sticker.height) = (Some(512), Some(512));
                 sticker.mimetype = Some("image/webp".into());
+                sticker.is_animated = Some(made.moving);
                 self.upload_sticker(&mut sticker, data).await?;
+                if let Some(seconds) = made.sound {
+                    self.upload_sound(&mut sticker, tokio::fs::read(&draft).await?, seconds).await?;
+                    if let Some(name) = sound_of(&sticker).and_then(sound_name) {
+                        tokio::fs::rename(&draft, sound_path(&self.hub, &self.account, &name)?).await?;
+                    }
+                }
                 message.sticker_message = MessageField::some(sticker);
                 self.address(chat, &mut message, quote.as_deref(), Vec::new())?;
-                Ok((message, target.to_string_lossy().into()))
+                Ok((enclose(message), target.to_string_lossy().into()))
             }
             Action::Voice { path, seconds, waveform, .. } => {
                 let data = tokio::fs::read(path).await.map_err(gone)?;
@@ -490,14 +549,7 @@ impl Worker {
             }
             Action::StickerFile { hash, raw } => {
                 let sticker = wa::message::StickerMessage::decode_from_slice(&raw).context(t!("adesivo illeggibile", "couldn't read the sticker"))?;
-                let path = sticker_path(&self.hub, account, &hash)?;
-                let partial = path.with_extension("part");
-                let file = std::fs::File::create(&partial)?;
-                if let Err(e) = client.download_to_writer(&sticker, file, DownloadLimits::new(MAX_FILE, MAX_FILE)).await {
-                    let _ = std::fs::remove_file(&partial);
-                    bail!(tf!("adesivo non scaricato: {e}", "sticker not downloaded: {e}"));
-                }
-                std::fs::rename(&partial, &path)?;
+                self.fetch(&sticker, &sticker_path(&self.hub, account, &hash)?).await?;
             }
             Action::Poll { chat, question, options, multiple } => {
                 let limit = if multiple { 0 } else { 1 };
@@ -594,14 +646,24 @@ impl Worker {
                 if self.message(&chat, &id)?.once > 0 {
                     bail!(t!("I messaggi da vedere una volta non si possono salvare", "View once messages can't be saved"));
                 }
-                let raw = |id: &str| self.original(&chat, id).map(|m| m.encode_to_vec());
-                let before = raw(&id)?;
-                let mut path = self.download(&chat, &id, "", !auto).await?;
-                // Nel frattempo può essere arrivata la copia in HD.
-                if raw(&id)? != before {
-                    path = self.download(&chat, &id, "", !auto).await.unwrap_or(path);
+                // Il suono di un adesivo è un file in più: può mancare anche solo quello.
+                let original = self.original(&chat, &id)?;
+                let audio = original.get_base_message().sticker_message.as_option().and_then(sound_of);
+                let sound = audio.and_then(sound_name).map(|name| sound_path(&self.hub, account, &name)).transpose()?.filter(|path| !path.exists());
+                if sound.is_none() || self.message(&chat, &id)?.file.is_empty() {
+                    let raw = |id: &str| self.original(&chat, id).map(|m| m.encode_to_vec());
+                    let before = raw(&id)?;
+                    let mut path = self.download(&chat, &id, "", !auto).await?;
+                    // Nel frattempo può essere arrivata la copia in HD.
+                    if raw(&id)? != before {
+                        path = self.download(&chat, &id, "", !auto).await.unwrap_or(path);
+                    }
+                    store.set_file(account, &chat, &id, &path.to_string_lossy())?;
                 }
-                store.set_file(account, &chat, &id, &path.to_string_lossy())?;
+                if let (Some(audio), Some(path)) = (audio, sound) {
+                    self.fetch(audio, &path).await?;
+                    self.hub.changed();
+                }
             }
             Action::LinkPicture { chat, id } => {
                 let original = self.original(&chat, &id)?;
@@ -728,8 +790,24 @@ impl Worker {
                 client.chat_actions().delete_chat(&jid(&chat)?, false, None).await?;
                 store.clear_chat(account, &chat, true)?;
             }
-            Action::Call { chat, video, link } => crate::calls::dial(&self.hub, client, account, &chat, video, link).await?,
-            Action::Answer { camera } => crate::calls::answer(&self.hub, client, camera).await?,
+            Action::Call { chat, video, link, agent } => {
+                let done = crate::calls::dial(&self.hub, client, account, &chat, video, link, agent).await;
+                *self.hub.calls.trouble() = done.as_ref().err().map(|e| format!("{e:#}"));
+                done?;
+            }
+            Action::Answer { camera, agent } => {
+                let done = crate::calls::answer(&self.hub, client, camera, agent).await;
+                *self.hub.calls.trouble() = done.as_ref().err().map(|e| format!("{e:#}"));
+                done?;
+            }
+            Action::Agent { on } => {
+                if !on {
+                    crate::permission::ask(crate::devices::Kind::Microphone).await?;
+                }
+                self.hub.calls.hand(on);
+                self.hub.changed();
+            }
+            Action::Asked { .. } => bail!("si apre prima di arrivare qui"),
             Action::Camera { on } => crate::calls::look(&self.hub, on).await?,
             Action::OtherCamera => crate::calls::change_camera(&self.hub).await?,
             Action::HangUp => crate::calls::hang_up(&self.hub, client).await?,
@@ -1243,14 +1321,12 @@ pub fn sticker_path(hub: &Hub, account: &str, hash: &str) -> Result<PathBuf> {
     Ok(hub.media_dir(account)?.join(format!("adesivo-{}.webp", safe_name(hash))))
 }
 
-/// Come li vuole WhatsApp: WebP di 512 punti per lato, sfondo trasparente, entro 100 KB.
-fn make_sticker(path: &Path) -> Result<Vec<u8>> {
-    let image = image::ImageReader::open(path)?.with_guessed_format()?.decode().context(t!("immagine non leggibile", "couldn't read the image"))?;
-    let image = image.resize(512, 512, image::imageops::FilterType::Lanczos3).to_rgba8();
-    let mut page = image::RgbaImage::new(512, 512);
-    image::imageops::overlay(&mut page, &image, (512 - image.width() as i64) / 2, (512 - image.height() as i64) / 2);
-    let encode = |quality| webp::Encoder::from_rgba(&page, 512, 512).encode(quality).to_vec();
-    Ok([85.0, 65.0, 45.0].into_iter().map(encode).find(|data| data.len() <= 100_000).unwrap_or_else(|| encode(25.0)))
+pub fn sound_path(hub: &Hub, account: &str, name: &str) -> Result<PathBuf> {
+    Ok(hub.media_dir(account)?.join(sound_file(name)))
+}
+
+pub fn sound_file(name: &str) -> String {
+    format!("suono-{}.ogg", safe_name(name))
 }
 
 pub fn fetch(url: &str, path: &Path) -> Result<()> {
@@ -1294,7 +1370,7 @@ fn is_gif(path: &Path) -> bool {
 
 /// Miniatura JPEG di un video, che chi lo riceve vede prima di scaricarlo.
 fn poster(path: &Path) -> Option<Vec<u8>> {
-    let frame = crate::video::still(path)?;
+    let frame = crate::clip::still(path)?;
     let bytes = frame.pixels().iter().flat_map(|p| [p.r(), p.g(), p.b()]).collect();
     let image = image::RgbImage::from_raw(frame.width() as u32, frame.height() as u32, bytes)?;
     let mut out = std::io::Cursor::new(Vec::new());
@@ -1352,17 +1428,6 @@ fn square_jpeg(path: &Path) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn una_foto_diventa_un_adesivo() {
-        let path = std::env::temp_dir().join(format!("piuma-adesivo-{}.png", std::process::id()));
-        image::RgbaImage::from_fn(900, 300, |x, y| image::Rgba([x as u8, y as u8, (x * y) as u8, 255])).save(&path).unwrap();
-        let data = make_sticker(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
-        let made = image::load_from_memory_with_format(&data, image::ImageFormat::WebP).unwrap().to_rgba8();
-        assert!(data.len() <= 100_000, "{}", data.len());
-        assert_eq!((made.dimensions(), made.get_pixel(5, 5)[3], made.get_pixel(256, 256)[3]), ((512, 512), 0, 255));
-    }
 
     #[test]
     #[ignore = "usa la rete"]

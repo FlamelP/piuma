@@ -294,7 +294,12 @@ async fn connect(
                 Some(Command::Act(action)) => {
                     let work = Work { hub: hub.clone(), account: account.into(), client: client.clone(), peers: peers.clone() };
                     // Uno scaricamento lungo non deve fermare l'arrivo dei messaggi.
-                    tokio::spawn(async move { work.execute(action).await });
+                    tokio::spawn(async move {
+                        match action {
+                            Action::Asked { ticket, action } => work.hub.hear(ticket, work.execute(*action)).await,
+                            action => work.execute(action).await,
+                        }
+                    });
                 }
                 None => return Ok(()),
             },
@@ -787,7 +792,7 @@ impl Work {
             attributes.push(Attribute::Voice { duration: Duration::from_secs(seconds.into()), waveform: Some(five_bits(wave)) }.into());
         } else if kind == Kind::Video {
             let source = path.to_path_buf();
-            let frame = tokio::task::spawn_blocking(move || crate::video::still(&source)).await?;
+            let frame = tokio::task::spawn_blocking(move || crate::clip::still(&source)).await?;
             let (w, h) = frame.map_or((0, 0), |f| (f.width() as i32, f.height() as i32));
             attributes.push(Attribute::Video { round_message: false, supports_streaming: true, duration: Duration::ZERO, w, h }.into());
         }

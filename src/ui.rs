@@ -46,7 +46,7 @@ use crate::film::Film;
 use crate::scribe::Work;
 use crate::permission::Blocked;
 use crate::preview::Previews;
-use crate::video::Clip;
+use crate::clip::Clip;
 use crate::whatsapp::{self, LinkCard, Sticker};
 use pictures::Pictures;
 use theme::{COVERS, Theme};
@@ -90,6 +90,15 @@ impl Panel {
     }
 }
 
+/// Il suono di un adesivo da creare.
+#[derive(Clone, PartialEq)]
+enum Noise {
+    Silent,
+    /// Quello del video da cui nasce.
+    Own,
+    File(PathBuf),
+}
+
 /// Campi dei moduli nel pannello laterale: si azzerano a ogni apertura.
 #[derive(Default)]
 struct Form {
@@ -102,6 +111,8 @@ struct Form {
     /// Nome e cognome del contatto da salvare.
     contact: Option<(String, String)>,
     confirm: Option<&'static str>,
+    /// L'adesivo che si sta creando.
+    sticker: Option<(PathBuf, Noise)>,
     /// L'indirizzo da aggiungere ai richiami dell'API.
     hook: String,
     /// Il programma AI da collegare.
@@ -175,7 +186,7 @@ pub struct App {
     devices_seen: Option<Instant>,
     /// Nella finestra della chiamata si stanno scegliendo i dispositivi.
     call_devices: bool,
-    /// Il video che si sta scaricando per guardarlo.
+    /// Il video, o il suono di un adesivo, che si sta scaricando per aprirlo.
     awaited: Option<String>,
     previews: Previews,
     /// Il link nel campo, da quando è lì e se se ne vuole l'anteprima.
@@ -200,6 +211,8 @@ pub struct App {
     waves: Waves,
     /// Anteprime dei collegamenti già lette, per messaggio.
     cards: HashMap<String, Option<Rc<LinkCard>>>,
+    /// I suoni degli adesivi già guardati.
+    sounds: HashMap<String, Option<PathBuf>>,
     /// GIF che si stanno muovendo a schermo, per file.
     clips: HashMap<String, Clip>,
     /// Messaggi da salvare appena finiti di scaricare: account, chat, messaggio e nome.
@@ -322,6 +335,7 @@ impl App {
             }),
             clips: HashMap::new(),
             cards: HashMap::new(),
+            sounds: HashMap::new(),
             saving: Vec::new(),
             recorder: None,
             once: None,
@@ -512,20 +526,31 @@ impl App {
                     }
                 });
             }
+            "chiamata-ai" => {
+                if let Some(chat) = self.chats.iter().find(|c| c.title == "Anna Rossi").cloned() {
+                    let number = self.hub.calls.open(&chat.account, &chat.id, &chat.title, crate::calls::Stage::Talking, "demo", false);
+                    self.hub.calls.change(number.unwrap_or_default(), |c| (c.agent, c.since) = (true, Some(Instant::now())));
+                    self.open_chat(chat);
+                }
+            }
             "chiamata" => {
                 if let Some(chat) = self.chats.iter().find(|c| c.title == "Anna Rossi").cloned() {
                     self.hub.calls.open(&chat.account, &chat.id, &chat.title, crate::calls::Stage::Incoming, "demo", false);
                     self.open_chat(chat);
                 }
             }
-            "gif" | "audio" | "adesivi" | "emoji" => {
+            "gif" | "audio" | "adesivi" | "nuovo-adesivo" | "emoji" => {
                 if let Some(chat) = self.chats.iter().find(|c| c.title == "Anna Rossi").cloned() {
                     self.open_chat(chat);
                 }
                 if scene == "emoji" {
                     self.show_panel(Panel::Emoji);
-                } else if scene == "adesivi" {
+                } else if scene == "adesivi" || scene == "nuovo-adesivo" {
                     self.show_panel(Panel::Stickers);
+                    if scene == "nuovo-adesivo" {
+                        self.form.sticker = Some((std::env::temp_dir().join("gif-piuma-demo.mp4"), Noise::Own));
+                    }
+                    self.scroll_to = Some("vario-0".into());
                 } else if scene == "gif" {
                     self.show_panel(Panel::Gifs);
                 } else if let Some(msg) = self.messages.iter().find(|m| m.kind == Kind::Voice).cloned() {
@@ -646,7 +671,7 @@ impl App {
             "avvisi" => (self.view, self.topic) = (View::General, settings::Topic::Alerts),
             "api" => {
                 (self.view, self.topic) = (View::General, settings::Topic::Programs);
-                for key in [crate::mcp::ENABLED, crate::mcp::WRITES, crate::api::ENABLED] {
+                for key in [crate::mcp::ENABLED, crate::mcp::WRITES, crate::mcp::FILES, crate::mcp::CALLS, crate::api::ENABLED] {
                     let _ = self.hub.store.set_setting(key, "1");
                 }
                 let _ = crate::api::add_hook(&self.hub.store, "http://localhost:3000/piuma", &[]);
@@ -1514,9 +1539,13 @@ impl App {
             }
         }
         if let Some(id) = &self.awaited
-            && let Some(msg) = self.messages.iter().find(|m| m.id == *id)
+            && let Some(msg) = self.messages.iter().find(|m| m.id == *id).cloned()
         {
-            if !msg.file.is_empty() && crate::film::is_film(&msg.file) {
+            if msg.kind == Kind::Sticker {
+                if self.open.clone().is_some_and(|chat| self.play_sticker(ui.ctx(), &chat, &msg)) {
+                    self.awaited = None;
+                }
+            } else if !msg.file.is_empty() && crate::film::is_film(&msg.file) {
                 self.photo = Some(msg.file.clone());
                 self.awaited = None;
             }
@@ -1835,6 +1864,51 @@ mod tests {
     }
 
     #[test]
+    fn un_tocco_fa_suonare_lo_sticker_e_un_altro_lo_ferma() {
+        let mut bench = Bench::new();
+        // Una cartella propria: il suono all'inizio manca, poi arriva, ed è muto per non disturbare.
+        let folder = std::env::temp_dir().join(format!("piuma-suona-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.webp"), crate::sticker::demo().unwrap()).unwrap();
+        let silence = folder.join("zitto.wav");
+        std::fs::write(&silence, crate::audio::wav(&vec![0; 48_000 * 3], 48_000)).unwrap();
+        let chat = bench.app.open.clone().unwrap();
+        let (raw, name) = crate::whatsapp::demo_sticker();
+        let msg = |id: &str, raw| Msg { id: id.into(), ts: jiff::Timestamp::now().as_second(), kind: Kind::Sticker, file: folder.join("a.webp").to_string_lossy().into(), raw, sender: "Anna Rossi".into(), ..Default::default() };
+        for (id, raw) in [("muto", Vec::new()), ("suona", raw)] {
+            bench.app.hub.store.put_message(&chat.account, &chat.id, &msg(id, raw), false).unwrap();
+        }
+        bench.app.hub.changed();
+        bench.frames(2);
+        let place = |b: &mut Bench, id: &str| {
+            b.app.scroll_to = Some(id.into());
+            // L'immagine si legge in un altro filo.
+            for _ in 0..20 {
+                b.frames(3);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            b.ctx.read_response(egui::Id::unique(("adesivo in chat", &id.to_string()))).map(|r| r.rect.center()).unwrap()
+        };
+        let at = place(&mut bench, "suona");
+        bench.click(at);
+        bench.frames(2);
+        assert!(bench.app.player.is_none(), "il suono non c'è ancora");
+        assert_eq!(bench.app.awaited.as_deref(), Some("suona"));
+        crate::audio::to_clip(&silence, &folder.join(crate::actions::sound_file(&name)), 9.9).unwrap();
+        bench.frames(2);
+        assert_eq!(bench.app.player.as_ref().map(|p| p.id.as_str()), Some("suona"), "appena arriva parte da solo");
+        assert!(bench.app.awaited.is_none());
+        bench.click(at);
+        bench.frames(2);
+        assert!(bench.app.player.is_none(), "un altro tocco lo ferma");
+        let at = place(&mut bench, "muto");
+        bench.click(at);
+        bench.frames(2);
+        assert!(bench.app.player.is_none() && bench.app.awaited.is_none(), "uno sticker senza suono resta com'era");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
     fn doppio_clic_sulla_riga_risponde() {
         let mut bench = Bench::new();
         bench.app.stage("sopra", None);
@@ -1915,6 +1989,12 @@ mod tests {
         b.app.show_panel(Panel::Stickers);
         b.frames(3);
         assert_eq!(b.app.panel, Some(Panel::Stickers));
+        // Lo sticker da creare si vede con le sue scelte, e chiudendo il pannello si azzera.
+        b.app.form.sticker = Some((std::env::temp_dir().join("gif-piuma-demo.mp4"), Noise::Own));
+        b.frames(3);
+        assert!(b.app.form.sticker.is_some());
+        b.app.show_panel(Panel::Stickers);
+        assert!(b.app.form.sticker.is_none());
         // Su Telegram gli sticker non ci sono: si torna alle emoji.
         let telegram = chat(&b, Network::Telegram);
         b.app.open_chat(telegram);
@@ -2276,8 +2356,19 @@ mod tests {
     fn il_testo_di_un_messaggio_si_seleziona() {
         let mut b = Bench::new();
         b.app.stage("formati", None);
-        b.frames(6);
-        let rect = b.ctx.read_response(egui::Id::unique(("testo", "formati-2"))).unwrap().rect;
+        // La chat scorre in fondo un po' alla volta: si comincia quando è ferma.
+        let place = |b: &Bench| b.ctx.read_response(egui::Id::unique(("testo", "formati-2"))).map(|r| r.rect);
+        let (mut rect, mut still) = (None, 0);
+        for _ in 0..200 {
+            b.frames(1);
+            let now = place(&b);
+            still = if now.is_some() && now == rect { still + 1 } else { 0 };
+            rect = now;
+            if still == 10 {
+                break;
+            }
+        }
+        let rect = rect.unwrap();
         let chosen = |b: &Bench| b.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
         let (from, to) = (rect.left_top() + vec2(4.0, 8.0), rect.left_top() + vec2(60.0, 8.0));
         b.send(vec![Event::PointerMoved(from)], Modifiers::NONE);

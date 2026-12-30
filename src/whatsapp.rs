@@ -431,6 +431,40 @@ pub struct Sticker {
     pub raw: Vec<u8>,
     pub file: String,
     pub favorite: bool,
+    /// Suona, quando chi lo riceve lo tocca.
+    pub sound: bool,
+}
+
+/// Il suono che accompagna un adesivo.
+pub fn sound_of(sticker: &wa::message::StickerMessage) -> Option<&wa::message::AudioMessage> {
+    match sticker.audio.as_ref()? {
+        wa::message::sticker_message::Audio::AudioMessage(audio) => Some(audio),
+        _ => None,
+    }
+}
+
+/// Il nome con cui il suono sta sul disco, preso dal suo contenuto.
+pub fn sound_name(audio: &wa::message::AudioMessage) -> Option<String> {
+    let hash = audio.file_sha256.as_ref().filter(|h| !h.is_empty())?;
+    Some(hash.iter().take(16).map(|b| format!("{b:02x}")).collect())
+}
+
+/// Il nome del suono di un messaggio già ricevuto, se è un adesivo che ne ha uno.
+pub fn sticker_sound(raw: &[u8]) -> Option<String> {
+    let message = wa::Message::decode_from_slice(raw).ok()?;
+    sound_name(sound_of(message.get_base_message().sticker_message.as_option()?)?)
+}
+
+/// Gli adesivi con il suono viaggiano in una busta apposta. Va chiusa per ultima: citazioni e menzioni stanno dentro.
+pub fn enclose(message: wa::Message) -> wa::Message {
+    if message.sticker_message.as_option().is_none_or(|sticker| sticker.audio.is_none()) {
+        return message;
+    }
+    let mut envelope = wa::message::FutureProofMessage::default();
+    envelope.message = MessageField::some(message);
+    let mut sealed = wa::Message::default();
+    sealed.audio_sticker_message = MessageField::some(envelope);
+    sealed
 }
 
 fn favorite(hash: &str, action: &wa::sync_action_value::StickerAction) -> Option<Vec<u8>> {
@@ -456,12 +490,18 @@ pub fn stickers(hub: &Hub, account: &str) -> Vec<Sticker> {
     let mut places: HashMap<String, usize> = HashMap::new();
     for (hash, raw) in hub.store.favorite_stickers(account).unwrap_or_default() {
         places.insert(hash.clone(), found.len());
-        found.push(Sticker { hash, raw, file: String::new(), favorite: true });
+        let sound = wa::message::StickerMessage::decode_from_slice(&raw).is_ok_and(|s| sound_of(&s).is_some());
+        found.push(Sticker { hash, raw, file: String::new(), favorite: true, sound });
     }
     for (raw, file) in hub.store.sticker_messages(account, 1500).unwrap_or_default() {
         let Ok(message) = wa::Message::decode_from_slice(&raw) else { continue };
         let Some(sticker) = message.get_base_message().sticker_message.as_option() else { continue };
-        let Some(hash) = sticker.file_sha256.as_ref().map(|h| BASE64.encode(h)) else { continue };
+        let Some(mut hash) = sticker.file_sha256.as_ref().map(|h| BASE64.encode(h)) else { continue };
+        // La stessa immagine con un altro suono, o senza, è un altro adesivo.
+        let sound = sound_of(sticker).and_then(sound_name);
+        if let Some(name) = &sound {
+            hash = format!("{hash} {name}");
+        }
         if sticker.is_lottie == Some(true) {
             continue;
         }
@@ -471,7 +511,7 @@ pub fn stickers(hub: &Hub, account: &str) -> Vec<Sticker> {
             }
         } else if found.len() < 240 {
             places.insert(hash.clone(), found.len());
-            found.push(Sticker { hash, raw: sticker.encode_to_vec(), file, favorite: false });
+            found.push(Sticker { hash, raw: sticker.encode_to_vec(), file, favorite: false, sound: sound.is_some() });
         }
     }
     for sticker in &mut found {
@@ -549,6 +589,20 @@ pub fn demo_video(thumb: &[u8]) -> Vec<u8> {
     let mut message = wa::Message::default();
     message.video_message = video.into();
     message.encode_to_vec()
+}
+
+/// Un adesivo con il suono, come arriva da WhatsApp, e il nome del suo suono.
+pub fn demo_sticker() -> (Vec<u8>, String) {
+    let mut audio = wa::message::AudioMessage::default();
+    audio.file_sha256 = Some(vec![7; 32]);
+    audio.seconds = Some(2);
+    let name = sound_name(&audio).unwrap_or_default();
+    let mut sticker = wa::message::StickerMessage::default();
+    sticker.file_sha256 = Some(vec![9; 32]);
+    sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(audio)));
+    let mut message = wa::Message::default();
+    message.sticker_message = MessageField::some(sticker);
+    (enclose(message).encode_to_vec(), name)
 }
 
 /// La miniatura che accompagna foto e video, visibile prima di scaricarli.
@@ -773,6 +827,37 @@ mod tests {
         assert_eq!(mute_end(u64::MAX as i64), -1);
         assert_eq!(mute_end(1_800_000_000), 1_800_000_000_000);
         assert_eq!(mute_end(1_800_000_000_000), 1_800_000_000_000);
+    }
+
+    #[test]
+    fn un_adesivo_con_il_suono_si_riconosce_e_resta_nella_sua_busta() {
+        let (raw, name) = demo_sticker();
+        let message = wa::Message::decode_from_slice(&raw).unwrap();
+        // La forma sul filo: 134 { 1 { 26 { ... 26 audio } } }.
+        assert_eq!(raw[..2], [0xb2, 0x08]);
+        assert!(message.audio_sticker_message.is_set() && !message.sticker_message.is_set());
+        let Some(Content::Message(msg)) = interpret(&message) else { panic!("non è un messaggio") };
+        assert_eq!(msg.kind, Kind::Sticker);
+        assert_eq!(sticker_sound(&msg.raw), Some(name.clone()), "il suono si ritrova in ciò che si conserva");
+        // Inoltrato, il suono non si perde.
+        let sent = message.prepare_for_forward();
+        assert!(sent.audio_sticker_message.is_set());
+        assert_eq!(sticker_sound(&sent.encode_to_vec()).as_ref(), Some(&name));
+        // Rispondendo con uno sticker, il messaggio citato sta dentro la busta.
+        let mut answer = wa::Message::default();
+        answer.sticker_message = message.get_base_message().sticker_message.clone();
+        let mut context = wa::ContextInfo::default();
+        context.stanza_id = Some("A1".into());
+        assert!(answer.set_context_info(context));
+        let answer = enclose(answer);
+        assert_eq!(answer.context_info().and_then(|c| c.stanza_id.as_deref()), Some("A1"));
+        assert_eq!(sticker_sound(&answer.encode_to_vec()), Some(name));
+        // Senza suono la busta non serve.
+        let mut plain = wa::Message::default();
+        plain.sticker_message = MessageField::some(Default::default());
+        let plain = enclose(plain);
+        assert!(plain.sticker_message.is_set() && !plain.audio_sticker_message.is_set());
+        assert_eq!(sticker_sound(&plain.encode_to_vec()), None);
     }
 
     #[test]

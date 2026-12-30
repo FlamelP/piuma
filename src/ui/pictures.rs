@@ -87,7 +87,7 @@ pub fn from_memory(bytes: &[u8]) -> Option<ColorImage> {
 pub fn decode(path: &str, side: u32) -> Option<ColorImage> {
     // Di un video si mostra il primo fotogramma.
     if [".mp4", ".mov", ".m4v"].iter().any(|e| path.ends_with(e)) {
-        return crate::video::still(std::path::Path::new(path));
+        return crate::clip::still(std::path::Path::new(path));
     }
     let mut reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
     // Un'immagine ricevuta non deve poter esaurire la memoria.

@@ -11,6 +11,7 @@ mod audio;
 mod calls;
 #[cfg_attr(not(target_os = "macos"), path = "altrove/camera.rs")]
 mod camera;
+mod clip;
 mod demo;
 mod devices;
 #[path = "altrove/eco.rs"]
@@ -39,11 +40,13 @@ mod hub;
 mod mcp;
 #[cfg_attr(not(target_os = "macos"), path = "altrove/notify.rs")]
 mod notify;
+mod orders;
 mod permission;
 mod preview;
 mod pulse;
 mod queue;
 mod scribe;
+mod sticker;
 mod store;
 mod system;
 mod telegram;
@@ -52,6 +55,7 @@ mod update;
 #[cfg_attr(not(target_os = "macos"), path = "altrove/video.rs")]
 mod video;
 mod whatsapp;
+mod wire;
 
 use anyhow::Result;
 use eframe::egui;
