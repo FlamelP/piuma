@@ -6,6 +6,7 @@ mod chat;
 mod devices;
 mod emoji;
 mod format;
+mod guide;
 #[cfg_attr(target_os = "macos", path = "ui/emoji_mac.rs")]
 #[cfg_attr(not(target_os = "macos"), path = "ui/emoji_altrove.rs")]
 mod emoji_draw;
@@ -103,6 +104,10 @@ struct Form {
     confirm: Option<&'static str>,
     /// L'indirizzo da aggiungere ai richiami dell'API.
     hook: String,
+    /// Il programma AI da collegare.
+    client: crate::mcp::Client,
+    /// La documentazione delle API è aperta.
+    guide: bool,
     /// Sezioni aperte per intero nelle informazioni.
     wide: Vec<&'static str>,
 }
@@ -146,6 +151,8 @@ pub struct App {
     searching: bool,
     open: Option<ChatRow>,
     view: View,
+    /// L'argomento aperto nelle impostazioni generali.
+    topic: settings::Topic,
     panel: Option<Panel>,
     form: Form,
     toast: Option<Toast>,
@@ -236,7 +243,7 @@ pub struct App {
     /// Si cerca anche in tutto Telegram: il testo scritto, e da quando.
     wide: Option<(String, Instant)>,
     /// Da quando si è detto a Telegram che si è in linea.
-    present: Option<Instant>,
+    present: Option<(Instant, usize)>,
     /// La chat aperta ha uno sfondo: ciò che di solito sta sul foglio nudo prende un fondo suo.
     walled: bool,
 
@@ -281,6 +288,7 @@ impl App {
             searching: false,
             open: None,
             view: View::Chat,
+            topic: Default::default(),
             panel: None,
             form: Form::default(),
             toast: None,
@@ -431,7 +439,7 @@ impl App {
                 }
             }
             // Mio ultimo messaggio già letto, con l'ultimo accesso; "nascosto" quando WhatsApp non lo dice.
-            "letto" | "letto-nascosto" => {
+            "letto" | "letto-nascosto" | "accesso-spento" => {
                 if let Some(chat) = self.chats.iter().find(|c| c.title == "Anna Rossi").cloned() {
                     let now = Timestamp::now().as_second();
                     let mine = Msg { id: "letto-demo".into(), ts: now + 1, from_me: true, text: "Allora a dopo!".into(), status: crate::store::delivery::READ, ..Default::default() };
@@ -442,13 +450,17 @@ impl App {
                         live.last_seen = (scene == "letto").then_some(now - 540);
                     });
                     self.open_chat(chat);
-                    self.show_panel(Panel::Info);
+                    if scene != "accesso-spento" {
+                        self.show_panel(Panel::Info);
+                    }
                 }
             }
             "dispositivi" => {
-                self.view = View::General;
-                self.form.wide.push("dispositivi");
+                (self.view, self.topic) = (View::General, settings::Topic::Media);
                 self.offer_devices();
+            }
+            "permesso" => {
+                let _ = crate::permission::pose(crate::devices::Kind::Camera);
             }
             "bloccato" => self.blocked = Some(Blocked(crate::devices::Kind::Microphone)),
             "video-due" | "video-gruppo" | "video-piccolo" | "video-dispositivi" => {
@@ -626,14 +638,29 @@ impl App {
             "stati" => self.view = View::Statuses(wa),
             "account" => self.view = View::Account(wa),
             "impostazioni" => self.view = View::General,
+            "impostazioni-strette" => {
+                (self.view, self.topic) = (View::General, settings::Topic::Privacy);
+                self.hub.ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(700.0, 640.0)));
+            }
+            "privacy" => (self.view, self.topic) = (View::General, settings::Topic::Privacy),
+            "avvisi" => (self.view, self.topic) = (View::General, settings::Topic::Alerts),
             "api" => {
-                self.view = View::General;
+                (self.view, self.topic) = (View::General, settings::Topic::Programs);
                 for key in [crate::mcp::ENABLED, crate::mcp::WRITES, crate::api::ENABLED] {
                     let _ = self.hub.store.set_setting(key, "1");
                 }
                 let _ = crate::api::add_hook(&self.hub.store, "http://localhost:3000/piuma", &[]);
                 let _ = crate::api::add_hook(&self.hub.store, "https://example.com/hooks/piuma", &[]);
                 let _ = self.hub.store.run("UPDATE hooks SET error='timeout: global' WHERE url LIKE 'https%'", []);
+            }
+            "documentazione" => {
+                (self.view, self.topic) = (View::General, settings::Topic::Programs);
+                self.form.guide = true;
+            }
+            "ai" => {
+                (self.view, self.topic) = (View::General, settings::Topic::Programs);
+                self.form.client = crate::mcp::Client::ChatGpt;
+                let _ = self.hub.store.set_setting(crate::mcp::ENABLED, "1");
             }
             "aggiornamento" => self.hub.update.set(update::State::Ready(update::Release::sample())),
             "aggiornamento-corso" => {
@@ -750,6 +777,10 @@ impl App {
         }
     }
 
+    fn say(&mut self, text: String) {
+        self.toast = Some(Toast { text, failed: false, since: Instant::now() });
+    }
+
     fn fail(&mut self, text: String) {
         self.toast = Some(Toast { text, failed: true, since: Instant::now() });
     }
@@ -768,31 +799,38 @@ impl App {
         self.accounts.iter().find(|a| a.id == account).map_or("", |a| a.label.as_str())
     }
 
-    /// Primo account che aspetta qualcosa dall'utente.
-    /// Su Telegram si risulta in linea con la finestra davanti, come nelle altre app: nasconderlo è vietato dalle sue regole.
-    /// Chi può vederlo si sceglie in Telegram, tra le impostazioni di privacy.
+    /// Si risulta in linea con la finestra davanti, come nelle altre app. Su WhatsApp solo se la persona lo vuole;
+    /// su Telegram sempre, perché nasconderlo è vietato dalle sue regole: chi può vederlo si sceglie nelle sue impostazioni di privacy.
     fn presence(&mut self, ctx: &egui::Context, on: bool) {
         const AGAIN: Duration = Duration::from_secs(120);
+        if self.demo {
+            return;
+        }
+        let ready: Vec<_> = self.accounts.iter().filter(|a| matches!(self.hub.status(&a.id), Some(Status::Online))).map(|a| (a.id.clone(), a.network)).collect();
+        // Un account appena collegato non aspetta il giro seguente.
         let due = match self.present {
-            Some(at) => !on || at.elapsed() >= AGAIN,
-            None => on,
+            Some((at, count)) => !on || at.elapsed() >= AGAIN || ready.len() > count,
+            None => on && !ready.is_empty(),
         };
-        if self.demo || !due {
+        if !due {
+            if let Some((_, count)) = &mut self.present {
+                *count = ready.len();
+            }
             return;
         }
-        let ready: Vec<_> = self.accounts.iter().filter(|a| a.network == Network::Telegram && matches!(self.hub.status(&a.id), Some(Status::Online))).map(|a| a.id.clone()).collect();
-        if on && ready.is_empty() {
-            return;
+        let shown = self.setting("show_online", false);
+        for (account, network) in &ready {
+            if *network == Network::Telegram || shown {
+                self.act(account, Action::ShowOnline { on });
+            }
         }
-        for account in ready {
-            self.act(&account, Action::ShowOnline { on });
-        }
-        self.present = on.then(Instant::now);
+        self.present = on.then(|| (Instant::now(), ready.len()));
         if on {
             ctx.request_repaint_after(AGAIN);
         }
     }
 
+    /// Primo account che aspetta qualcosa dall'utente.
     fn waiting_account(&self) -> Option<String> {
         let waiting = |a: &&Account| {
             !matches!(self.hub.status(&a.id), None | Some(Status::Online | Status::Connecting | Status::Syncing(_)))
@@ -855,7 +893,7 @@ impl App {
         if !ready && installed {
             self.offer_whisper = Some(work.cloned());
         } else if !ready {
-            self.view = View::General;
+            self.settings_topic(settings::Topic::Media);
             self.fail(t!("In questa copia di Piuma manca whisper-cli: guarda qui, sotto Trascrizione", "This copy of Piuma is missing whisper-cli: see Transcription here").into());
         }
         ready
@@ -1543,6 +1581,8 @@ impl App {
         self.viewer(ui);
         self.whisper_offer(ui);
         self.microphone_answer(ui);
+        self.guide_card(ui);
+        self.question_card(ui);
         self.blocked_card(ui);
         self.call_card(ui);
         self.toast(ui);
@@ -1836,12 +1876,17 @@ mod tests {
         bench.click(pos2(30.0, 692.0));
         assert_eq!(bench.app.view, View::General);
         bench.app.form.name = "a metà".into();
-        // La seconda scheda è il primo account.
-        bench.click(pos2(530.0, 86.0));
+        // Gli argomenti stanno in alto nel menu, gli account sotto.
+        bench.click(pos2(470.0, 316.0));
         assert_eq!(bench.app.view, View::Account(bench.app.accounts[0].id.clone()));
         assert!(bench.app.form.name.is_empty());
-        bench.click(pos2(434.0, 86.0));
-        assert_eq!(bench.app.view, View::General);
+        bench.app.form.name = "a metà".into();
+        bench.click(pos2(470.0, 164.0));
+        assert_eq!((&bench.app.view, bench.app.topic), (&View::General, settings::Topic::Alerts));
+        assert!(bench.app.form.name.is_empty());
+        // L'ingranaggio riporta all'inizio.
+        bench.click(pos2(30.0, 692.0));
+        assert_eq!(bench.app.topic, settings::Topic::General);
     }
 
     #[test]

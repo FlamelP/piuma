@@ -95,15 +95,8 @@ async fn handle(hub: &Arc<Hub>, account: &str, event: &Event, client: Arc<Client
             if let Some(me) = client.pn() {
                 hub.save(account, hub.store.set_setting(&format!("me {account}"), &me.to_non_ad().to_string()));
             }
-            if hub.store.setting("show_online").as_deref() == Some("1") {
-                let _ = client.presence().set_available().await;
-            }
-            // WhatsApp dimentica le richieste a ogni collegamento.
-            if let Some(chat) = hub.forget_online(account)
-                && let Ok(chat) = chat.parse::<Jid>()
-            {
-                let _ = client.presence().subscribe(chat).await;
-            }
+            // Se la persona vuole mostrarsi in linea lo dice la finestra, quando è davanti: vedi `App::presence`.
+            hub.forget_online(account);
             learn_people(hub, account);
             mark_gifs(hub, account);
             merge_copies(hub, account);
@@ -616,6 +609,20 @@ fn learn_people(hub: &Hub, account: &str) {
     match read() {
         Ok(pairs) => hub.save(account, hub.store.link_people(account, &pairs)),
         Err(e) => eprintln!("whatsapp: elenco dei numeri non letto: {e}"),
+    }
+}
+
+/// Chiede se la persona della chat aperta è in linea, e quando lo è stata. WhatsApp risponde solo a chi si mostra in linea,
+/// e dimentica la richiesta a ogni collegamento.
+pub async fn follow(hub: &Hub, client: &Client, account: &str) {
+    let Some(chat) = hub.watched(account).filter(|c| c.ends_with("@s.whatsapp.net") || c.ends_with("@lid")) else { return };
+    // Per alcune persone risponde al numero, per altre al codice anonimo: si chiede con tutti e due.
+    let other = hub.store.anonymous(account, &chat);
+    for id in [Some(chat), other].into_iter().flatten() {
+        let Ok(id) = id.parse::<Jid>() else { continue };
+        if let Err(e) = client.presence().subscribe(id).await {
+            eprintln!("ultimo accesso: {e}");
+        }
     }
 }
 

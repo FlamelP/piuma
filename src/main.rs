@@ -108,6 +108,7 @@ fn main() -> Result<()> {
         Box::new(move |cc| {
             devices::load(&store);
             let hub = hub::Hub::new(store, dir, cc.egui_ctx.clone());
+            permission::load(&hub);
             match theme.as_deref() {
                 Some("chiaro") => cc.egui_ctx.set_theme(egui::Theme::Light),
                 Some("scuro") => cc.egui_ctx.set_theme(egui::Theme::Dark),

@@ -269,10 +269,15 @@ impl Hub {
         live.entry((account.into(), chat.into())).or_default().watched = true;
     }
 
-    /// Senza collegamento non si sa più chi è in linea. Restituisce la chat di cui richiederlo.
-    pub fn forget_online(&self, account: &str) -> Option<String> {
+    /// Senza collegamento non si sa più chi è in linea.
+    pub fn forget_online(&self, account: &str) {
         let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
         live.iter_mut().filter(|((a, _), _)| a == account).for_each(|(_, l)| l.online = false);
+    }
+
+    /// La chat aperta, di cui interessa sapere se l'altra persona è in linea.
+    pub fn watched(&self, account: &str) -> Option<String> {
+        let live = self.live.lock().unwrap_or_else(|p| p.into_inner());
         live.iter().find(|((a, _), l)| a == account && l.watched).map(|((_, chat), _)| chat.clone())
     }
 

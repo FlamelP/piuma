@@ -61,10 +61,7 @@ impl App {
     /// Nelle impostazioni: un menu per ciascuno.
     pub(super) fn device_menus(&mut self, ui: &mut Ui) {
         self.look_for_devices(ui);
-        let title = ui.label(bold(t!("Audio e video", "Audio and video"), 16.0));
-        if self.form.wide.contains(&"dispositivi") {
-            title.scroll_to_me(Some(egui::Align::TOP));
-        }
+        ui.label(bold(t!("Dispositivi", "Devices"), 15.0));
         for kind in Kind::ALL {
             let now = devices::chosen(kind);
             let options = options(kind);
@@ -77,7 +74,7 @@ impl App {
                     ui.label(kind.title())
                 });
                 let label = label.inner;
-                let menu = egui::ComboBox::from_id_salt(kind.title()).width(300.0).truncate().selected_text(shown).show_ui(ui, |ui| {
+                let menu = egui::ComboBox::from_id_salt(kind.title()).width((ui.available_width() - 8.0).min(300.0)).truncate().selected_text(shown).show_ui(ui, |ui| {
                     for (device, name) in &options {
                         if ui.selectable_label(same(device, &now), name).clicked() {
                             picked = Some(device.clone());
@@ -129,11 +126,42 @@ impl App {
         let Some(answer) = &self.asked_microphone else { return };
         match answer.try_recv() {
             Err(async_channel::TryRecvError::Empty) => return ui.ctx().request_repaint_after(Duration::from_millis(200)),
+            // Dopo il sì a Piuma il sistema può ancora dire di no.
+            _ if permission::state(Kind::Microphone) == State::Blocked => self.blocked = Some(Blocked(Kind::Microphone)),
             Ok(true) if self.open.is_some() => self.record(),
             Ok(true) => {}
-            _ => self.blocked = Some(Blocked(Kind::Microphone)),
+            _ => self.fail(permission::refused(Kind::Microphone).into()),
         }
         self.asked_microphone = None;
+    }
+
+    /// La domanda di Piuma, dove il sistema non ne fa una sua.
+    pub(super) fn question_card(&mut self, ui: &mut Ui) {
+        let Some(kind) = permission::question() else { return };
+        let camera = kind == Kind::Camera;
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::unique("domanda")).frame(super::theme::sheet(ui)).show(ui.ctx(), |ui| {
+            ui.set_width(340.0);
+            ui.label(bold(if camera { t!("Piuma può usare la fotocamera?", "Can Piuma use the camera?") } else { t!("Piuma può usare il microfono?", "Can Piuma use the microphone?") }, 16.0));
+            ui.add_space(6.0);
+            ui.label(if camera {
+                t!("Serve per farti vedere nelle videochiamate. Si accende solo durante una videochiamata.", "It's needed so others can see you in video calls. It only turns on during a video call.")
+            } else {
+                t!("Serve per le chiamate, i vocali e la dettatura. Si accende solo mentre li usi.", "It's needed for calls, voice messages and dictation. It only turns on while you use them.")
+            });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if super::theme::primary(ui, t!("Consenti", "Allow"), super::theme::COVERS[0].1, true) {
+                    answer = Some(true);
+                }
+                if ui.button(t!("Non ora", "Not now")).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if let Some(yes) = answer.or(modal.should_close().then_some(false)) {
+            permission::reply(yes);
+        }
     }
 
     pub(super) fn blocked_card(&mut self, ui: &mut Ui) {

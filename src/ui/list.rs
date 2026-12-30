@@ -89,7 +89,7 @@ impl App {
         let (rect, response) = slot(&mut corner, t!("Impostazioni", "Settings"), on);
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon::GEAR_SIX, FontId::proportional(21.0), if on { t.ink } else { t.soft });
         if response.clicked() {
-            self.settings_tab(View::General);
+            self.settings_topic(super::settings::Topic::General);
         }
         if dirty {
             self.reload();
@@ -234,7 +234,7 @@ impl App {
             State::Downloading(..) | State::Installing(_) | State::Failed(_) => true,
             _ => false,
         };
-        if shown && self.view != View::General {
+        if shown && !self.at_updates() {
             Frame::new().fill(Theme::of(ui).wash(false)).corner_radius(10).inner_margin(egui::Margin::same(12)).outer_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 // Sul riquadro i pulsanti normali si confonderebbero con lo sfondo.

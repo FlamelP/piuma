@@ -685,6 +685,11 @@ impl Store {
         canonical(&self.db(), account, id)
     }
 
+    /// Il codice anonimo di chi ha questo numero, se si conosce.
+    pub fn anonymous(&self, account: &str, phone: &str) -> Option<String> {
+        self.db().query_row("SELECT lid FROM aliases WHERE account=?1 AND phone=?2", [account, phone], |r| r.get(0)).ok()
+    }
+
     /// Unisce i doppioni: ogni coppia è (codice anonimo, numero).
     pub fn link_people(&self, account: &str, pairs: &[(String, String)]) -> Result<()> {
         self.batch(|c| link_people(c, account, pairs))
@@ -2018,5 +2023,13 @@ mod tests {
         assert!(status("-1009", "0000000002").is_some());
         store.forget_ids("t", Some("-1009"), &["0000000002".into()]).unwrap();
         assert_eq!(status("-1009", "0000000002"), None);
+    }
+
+    #[test]
+    fn dal_numero_si_risale_al_codice_anonimo() {
+        let s = Store::in_memory().unwrap();
+        s.link_people("wa-1", &[("77@lid".into(), "39333@s.whatsapp.net".into())]).unwrap();
+        assert_eq!(s.anonymous("wa-1", "39333@s.whatsapp.net").as_deref(), Some("77@lid"));
+        assert_eq!(s.anonymous("wa-2", "39333@s.whatsapp.net"), None);
     }
 }

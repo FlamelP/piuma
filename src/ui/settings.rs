@@ -11,10 +11,53 @@ use crate::store::{Account, Kind, Network, STATUS_CHAT};
 use crate::telegram::Command;
 use crate::update::{self, State};
 
+/// Gli argomenti delle impostazioni che valgono per tutti gli account.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Topic {
+    #[default]
+    General,
+    Privacy,
+    Alerts,
+    Media,
+    Programs,
+}
+
+impl Topic {
+    pub const ALL: [Topic; 5] = [Topic::General, Topic::Privacy, Topic::Alerts, Topic::Media, Topic::Programs];
+
+    fn name(self) -> &'static str {
+        match self {
+            Topic::General => t!("Generali", "General"),
+            Topic::Privacy => t!("Privacy", "Privacy"),
+            Topic::Alerts => t!("Avvisi", "Alerts"),
+            Topic::Media => t!("Audio e foto", "Audio and photos"),
+            Topic::Programs => t!("AI e programmi", "AI and programs"),
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Topic::General => icon::SLIDERS_HORIZONTAL,
+            Topic::Privacy => icon::LOCK_SIMPLE,
+            Topic::Alerts => icon::BELL,
+            Topic::Media => icon::MICROPHONE,
+            Topic::Programs => icon::PLUGS,
+        }
+    }
+}
+
+/// Oltre questa larghezza il menu sta di fianco; sotto, in alto.
+const SPLIT: f32 = 600.0;
+const MENU: f32 = 176.0;
+
 fn page(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        Frame::new().inner_margin(Margin::symmetric(32, 28)).show(ui, |ui| {
-            ui.set_max_width(460.0);
+    column(ui, "pagina", Margin::symmetric(32, 28), add);
+}
+
+fn column(ui: &mut Ui, name: &str, margin: Margin, add: impl FnOnce(&mut Ui)) {
+    ScrollArea::vertical().id_salt(name).auto_shrink(false).show(ui, |ui| {
+        Frame::new().inner_margin(margin).show(ui, |ui| {
+            ui.set_max_width(ui.available_width().min(460.0));
             // I campi si staccano dalla pagina bianca.
             let t = Theme::of(ui);
             ui.visuals_mut().extreme_bg_color = t.incoming;
@@ -24,23 +67,40 @@ fn page(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn tab(ui: &mut Ui, name: &str, account: Option<(Color32, Network)>, on: bool) -> bool {
+/// Il titolo di un gruppo di scelte, più vicino a ciò che introduce che a ciò che lo precede.
+fn heading(ui: &mut Ui, text: &str) -> egui::Response {
+    ui.add_space(14.0);
+    ui.label(bold(text, 15.0))
+}
+
+enum Mark {
+    Icon(&'static str),
+    Account(Color32, Network),
+}
+
+/// Una voce del menu; `width` se le voci stanno una sotto l'altra.
+fn tab(ui: &mut Ui, name: &str, mark: Mark, on: bool, width: Option<f32>) -> bool {
     let t = Theme::of(ui);
     let ink = if on { t.ink } else { t.soft };
-    let text = ui.painter().layout_no_wrap(name.into(), egui::FontId::proportional(14.0), ink);
-    let badge = if account.is_some() { 26.0 } else { 0.0 };
-    let (rect, response) = ui.allocate_exact_size(vec2(text.size().x + badge + 24.0, 34.0), Sense::click());
+    let mut job = egui::text::LayoutJob::simple_singleline(name.into(), egui::FontId::proportional(14.0), ink);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.map_or(220.0, |w| w - 46.0));
+    let text = ui.painter().layout_job(job);
+    let (rect, response) = ui.allocate_exact_size(vec2(width.unwrap_or(text.size().x + 48.0), 34.0), Sense::click());
     if on || response.hovered() {
         ui.painter().rect_filled(rect, 8.0, if on { t.incoming } else { t.incoming.gamma_multiply(0.5) });
     }
     if response.has_focus() {
         ui.painter().rect_stroke(rect, 8.0, egui::Stroke::new(2.0, t.ink), egui::StrokeKind::Inside);
     }
-    let left = rect.left_center() + vec2(12.0, 0.0);
-    if let Some((cover, network)) = account {
-        super::theme::tile(ui.painter(), Rect::from_center_size(left + vec2(9.0, 0.0), vec2(18.0, 18.0)), cover, network);
+    let left = rect.left_center() + vec2(10.0, 0.0);
+    let spot = left + vec2(9.0, 0.0);
+    match mark {
+        Mark::Icon(glyph) => {
+            ui.painter().text(spot, egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(17.0), ink);
+        }
+        Mark::Account(cover, network) => super::theme::tile(ui.painter(), Rect::from_center_size(spot, vec2(18.0, 18.0)), cover, network),
     }
-    ui.painter().galley(left + vec2(badge, -text.size().y / 2.0), text, ink);
+    ui.painter().galley(left + vec2(26.0, -text.size().y / 2.0), text, ink);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, name));
     response.clicked()
 }
@@ -51,16 +111,13 @@ impl App {
             self.view = View::Chat;
             return;
         };
-        page(ui, |ui| {
-            self.tabs(ui);
-            match self.hub.status(id) {
-                Some(Status::Online | Status::Syncing(_)) => self.preferences(ui, &account),
-                status => {
-                    self.sign_in(ui, &account, status);
-                    ui.add_space(20.0);
-                    self.cover_picker(ui, &account);
-                    self.removal(ui, &account);
-                }
+        self.settings_page(ui, id, &account.label, |app, ui| match app.hub.status(id) {
+            Some(Status::Online | Status::Syncing(_)) => app.preferences(ui, &account),
+            status => {
+                app.sign_in(ui, &account, status);
+                ui.add_space(20.0);
+                app.cover_picker(ui, &account);
+                app.removal(ui, &account);
             }
         });
     }
@@ -76,57 +133,118 @@ impl App {
         self.panel = None;
     }
 
-    /// Una scheda per ciò che vale ovunque, poi una per ogni account.
-    fn tabs(&mut self, ui: &mut Ui) {
-        ui.label(bold(t!("Impostazioni", "Settings"), 22.0));
+    pub(super) fn settings_topic(&mut self, topic: Topic) {
+        // La scheda generale è una sola: cambia l'argomento, e quello che era a metà si lascia lì.
+        if self.topic != topic {
+            self.view = View::Chat;
+        }
+        self.topic = topic;
+        self.settings_tab(View::General);
+    }
+
+    /// Il menu: prima gli argomenti che valgono ovunque, poi gli account.
+    fn menu(&mut self, ui: &mut Ui, width: Option<f32>) {
+        let mut topic = None;
+        for one in Topic::ALL {
+            if tab(ui, one.name(), Mark::Icon(one.icon()), self.view == View::General && self.topic == one, width) {
+                topic = Some(one);
+            }
+        }
+        if width.is_some() && !self.accounts.is_empty() {
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.label(RichText::new(t!("Account", "Accounts")).size(12.5).color(Theme::of(ui).soft));
+            });
+        }
         let mut chosen = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-            if tab(ui, t!("Generali", "General"), None, self.view == View::General) {
-                chosen = Some(View::General);
+        for account in &self.accounts {
+            let view = View::Account(account.id.clone());
+            if tab(ui, &account.label, Mark::Account(self.cover(&account.id), account.network), self.view == view, width) {
+                chosen = Some(view);
             }
-            for account in &self.accounts {
-                let view = View::Account(account.id.clone());
-                if tab(ui, &account.label, Some((self.cover(&account.id), account.network)), self.view == view) {
-                    chosen = Some(view);
-                }
-            }
-        });
-        ui.add_space(10.0);
+        }
+        if let Some(topic) = topic {
+            self.settings_topic(topic);
+        }
         if let Some(view) = chosen {
             self.settings_tab(view);
         }
     }
 
-    pub(super) fn general(&mut self, ui: &mut Ui) {
-        page(ui, |ui| {
-            self.tabs(ui);
-            ui.label(bold(t!("Lingua", "Language"), 16.0));
-            let choice = self.hub.store.setting(crate::lang::SETTING).unwrap_or_default();
-            ui.horizontal(|ui| {
-                for (code, name) in [("", t!("Come il Mac", "Same as the Mac")), ("it", "Italiano"), ("en", "English")] {
-                    if ui.selectable_label(choice == code, name).clicked() && choice != code {
-                        if let Err(e) = self.hub.store.set_setting(crate::lang::SETTING, code) {
-                            self.fail(tf!("Scelta non salvata: {e}", "Choice not saved: {e}"));
-                        }
-                        crate::lang::apply(Some(code));
-                        crate::notify::relabel();
-                        self.hub.changed();
-                    }
-                }
+    /// Il menu di fianco e la pagina scelta; in una finestra stretta il menu sta in alto.
+    fn settings_page(&mut self, ui: &mut Ui, name: &str, title: &str, add: impl FnOnce(&mut Self, &mut Ui)) {
+        let area = ui.available_rect_before_wrap();
+        if area.width() < SPLIT {
+            return column(ui, name, Margin::symmetric(24, 24), |ui| {
+                ui.label(bold(t!("Impostazioni", "Settings"), 22.0));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    self.menu(ui, None);
+                });
+                ui.add_space(10.0);
+                ui.label(bold(title, 18.0));
+                ui.add_space(5.0);
+                add(self, ui);
             });
-            self.updates(ui);
-            ui.add_space(14.0);
-            ui.label(bold(t!("Sfondo delle chat", "Chat wallpaper"), 16.0));
-            self.wall_picker(ui, super::wall::EVERYWHERE);
-            ui.weak(t!("Per una sola chat si cambia dalle sue informazioni.", "To change it for a single chat, open that chat's info."));
-            self.everywhere(ui);
+        }
+        let (left, right) = area.split_left_right_at_x(area.left() + MENU + 40.0);
+        let mut side = ui.new_child(egui::UiBuilder::new().id_salt("menu").max_rect(left));
+        ScrollArea::vertical().id_salt("menu").auto_shrink(false).show(&mut side, |ui| {
+            Frame::new().inner_margin(Margin { left: 20, right: 0, top: 28, bottom: 20 }).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                Frame::new().inner_margin(Margin { left: 10, ..Margin::ZERO }).show(ui, |ui| ui.label(bold(t!("Impostazioni", "Settings"), 18.0)));
+                ui.add_space(12.0);
+                self.menu(ui, Some(MENU));
+            });
+        });
+        let mut main = ui.new_child(egui::UiBuilder::new().id_salt("scelte").max_rect(right));
+        column(&mut main, name, Margin { left: 20, right: 32, top: 28, bottom: 28 }, |ui| {
+            ui.label(bold(title, 18.0));
+            ui.add_space(5.0);
+            add(self, ui);
         });
     }
 
+    pub(super) fn general(&mut self, ui: &mut Ui) {
+        let topic = self.topic;
+        self.settings_page(ui, topic.name(), topic.name(), |app, ui| match topic {
+            Topic::General => app.basics(ui),
+            Topic::Privacy => app.privacy(ui),
+            Topic::Alerts => app.alerts(ui),
+            Topic::Media => app.media_choices(ui),
+            Topic::Programs => app.ai_and_programs(ui),
+        });
+    }
+
+    fn basics(&mut self, ui: &mut Ui) {
+        ui.label(bold(t!("Lingua", "Language"), 15.0));
+        let choice = self.hub.store.setting(crate::lang::SETTING).unwrap_or_default();
+        ui.horizontal(|ui| {
+            for (code, name) in [("", t!("Come il sistema", "Same as the system")), ("it", "Italiano"), ("en", "English")] {
+                if ui.selectable_label(choice == code, name).clicked() && choice != code {
+                    if let Err(e) = self.hub.store.set_setting(crate::lang::SETTING, code) {
+                        self.fail(tf!("Scelta non salvata: {e}", "Choice not saved: {e}"));
+                    }
+                    crate::lang::apply(Some(code));
+                    crate::notify::relabel();
+                    self.hub.changed();
+                }
+            }
+        });
+        self.updates(ui);
+        heading(ui, t!("Sfondo delle chat", "Chat wallpaper"));
+        self.wall_picker(ui, super::wall::EVERYWHERE);
+        ui.weak(t!("Per una sola chat si cambia dalle sue informazioni.", "To change it for a single chat, open that chat's info."));
+    }
+
+    /// La versione nuova si vede già nella pagina: il riquadro sopra l'elenco sarebbe un doppione.
+    pub(super) fn at_updates(&self) -> bool {
+        self.view == View::General && self.topic == Topic::General
+    }
+
     fn updates(&mut self, ui: &mut Ui) {
-        ui.add_space(14.0);
-        ui.label(bold(t!("Aggiornamenti", "Updates"), 16.0));
+        heading(ui, t!("Aggiornamenti", "Updates"));
         let state = self.hub.update.state();
         if !self.update_step(ui, &state) {
             ui.label(match &state {
@@ -160,7 +278,7 @@ impl App {
                     } else if ui.button(t!("Scaricala da GitHub", "Download it from GitHub")).clicked() {
                         crate::system::open_url(update::PAGE);
                     }
-                    if self.view != View::General && ui.button(t!("Più tardi", "Later")).clicked() {
+                    if !self.at_updates() && ui.button(t!("Più tardi", "Later")).clicked() {
                         self.update_hidden = Some(release.version.clone());
                     }
                 });
@@ -181,7 +299,7 @@ impl App {
                     if ui.button(t!("Scaricala da GitHub", "Download it from GitHub")).clicked() {
                         crate::system::open_url(update::PAGE);
                     }
-                    if self.view != View::General && ui.button(t!("Chiudi", "Close")).clicked() {
+                    if !self.at_updates() && ui.button(t!("Chiudi", "Close")).clicked() {
                         self.hub.update.set(State::Quiet);
                     }
                 });
@@ -379,8 +497,7 @@ impl App {
         self.cover_picker(ui, account);
 
         if account.network == Network::WhatsApp {
-            ui.add_space(14.0);
-            ui.label(bold(t!("Il tuo profilo", "Your profile"), 16.0));
+            heading(ui, t!("Il tuo profilo", "Your profile"));
             let cover = self.cover(&account.id);
             ui.horizontal(|ui| {
                 ui.add(TextEdit::singleline(&mut self.form.name).hint_text(t!("Nuovo nome", "New name")).char_limit(25).desired_width(260.0));
@@ -406,22 +523,23 @@ impl App {
         self.removal(ui, account);
     }
 
-    /// Ciò che vale per tutti gli account.
-    fn everywhere(&mut self, ui: &mut Ui) {
-        ui.add_space(14.0);
-        ui.label(bold(t!("Privacy", "Privacy"), 16.0));
-        self.switch(ui, "read_receipts", true, t!("Manda le conferme di lettura su WhatsApp", "Send read receipts on WhatsApp"), t!("Se le togli, sul telefono le chat restano da leggere.", "If you turn them off, chats stay unread on your phone."));
-        let online = self.switch(ui, "show_online", false, t!("Mostrami in linea su WhatsApp mentre Piuma è aperta", "Show me online on WhatsApp while Piuma is open"), t!("Serve anche per vedere quando gli altri sono in linea e il loro ultimo accesso.", "Also needed to see when others are online and when they were last seen."));
-        ui.weak(t!("Telegram non permette alle app di nasconderle: lì decidi chi ti vede in linea dalle sue impostazioni di privacy.", "Telegram doesn't let apps hide these: choose who sees you online in its privacy settings."));
+    fn privacy(&mut self, ui: &mut Ui) {
+        ui.label(bold("WhatsApp", 15.0));
+        self.switch(ui, "read_receipts", true, t!("Manda le conferme di lettura", "Send read receipts"), t!("Se le togli, sul telefono le chat restano da leggere.", "If you turn them off, chats stay unread on your phone."));
+        let online = self.switch(ui, "show_online", false, t!("Mostrami in linea mentre uso Piuma", "Show me online while I'm using Piuma"), t!("Serve anche per vedere quando gli altri sono in linea e il loro ultimo accesso.", "Also needed to see when others are online and when they were last seen."));
         if let Some(on) = online {
             self.show_online(on);
         }
+        heading(ui, "Telegram");
+        ui.label(t!("Telegram non permette alle app di nascondere conferme e presenza: chi ti vede in linea lo decidi nelle sue impostazioni di privacy.", "Telegram doesn't let apps hide read receipts or when you're online: choose who sees you online in its privacy settings."));
+        heading(ui, t!("Link", "Links"));
         self.switch(ui, "link_previews", true, t!("Mostra l'anteprima dei link", "Show link previews"), t!("Titolo e immagine si chiedono al sito del link.", "Title and image are requested from the link's site."));
         if self.setting("link_previews", true) {
             self.switch(ui, "link_previews_received", true, t!("Anche dei link che ricevi", "Also for links you receive"), t!("Il sito vede il tuo indirizzo di rete anche se non apri il link. Se la togli, resta solo per YouTube e Vimeo.", "The site sees your network address even if you don't open the link. If you turn this off, only YouTube and Vimeo keep it."));
         }
-        ui.add_space(14.0);
-        ui.label(bold(t!("Avvisi", "Alerts"), 16.0));
+    }
+
+    fn alerts(&mut self, ui: &mut Ui) {
         self.switch(ui, "notifications", true, t!("Avvisami dei messaggi nuovi", "Alert me to new messages"), t!("Le chat silenziate e archiviate non avvisano mai.", "Muted and archived chats never alert you."));
         if self.setting("notifications", true) {
             if crate::notify::denied() {
@@ -435,17 +553,13 @@ impl App {
             self.switch(ui, "notify_sound", true, t!("Fai un suono", "Play a sound"), "");
         }
         self.switch(ui, "dock_badge", true, t!("Mostra sull'icona quanti messaggi ho da leggere", "Show the number of unread messages on the icon"), "");
-        ui.add_space(14.0);
-        self.device_menus(ui);
-        ui.add_space(14.0);
-        ui.label(bold(t!("Foto e vocali", "Photos and voice messages"), 16.0));
-        self.switch(ui, "auto_download", true, t!("Scarica da sole foto e vocali", "Download photos and voice messages automatically"), "");
-        self.voice_and_ai(ui);
     }
 
-    fn voice_and_ai(&mut self, ui: &mut Ui) {
-        ui.add_space(14.0);
-        ui.label(bold(t!("Trascrizione", "Transcription"), 16.0));
+    fn media_choices(&mut self, ui: &mut Ui) {
+        self.device_menus(ui);
+        heading(ui, t!("Foto e vocali", "Photos and voice messages"));
+        self.switch(ui, "auto_download", true, t!("Scarica da sole foto e vocali", "Download photos and voice messages automatically"), "");
+        heading(ui, t!("Trascrizione", "Transcription"));
         if !crate::scribe::installed() {
             ui.label(t!("In questa copia di Piuma manca il programma whisper-cli. Le versioni scaricate da GitHub lo contengono già.", "This copy of Piuma is missing the whisper-cli program. The versions downloaded from GitHub already include it."));
         } else if crate::scribe::ready(&self.hub.dir) {
@@ -459,8 +573,10 @@ impl App {
                 crate::scribe::fetch(self.hub.clone());
             }
         }
-        ui.add_space(14.0);
-        ui.label(bold(t!("Collegamento alle AI", "AI connection"), 16.0));
+    }
+
+    fn ai_and_programs(&mut self, ui: &mut Ui) {
+        ui.label(bold(t!("Collegamento alle AI", "AI connection"), 15.0));
         self.switch(
             ui,
             crate::mcp::ENABLED,
@@ -480,20 +596,74 @@ impl App {
         if self.setting(crate::mcp::ENABLED, false)
             && let Ok(program) = std::env::current_exe()
         {
-            ui.label(t!("Per Claude Code, copia il comando e incollalo nel Terminale. Per le altre app il programma da avviare è lo stesso, con --mcp.", "For Claude Code, copy the command and paste it into the Terminal. Other apps start the same program, with --mcp."));
-            if ui.button(t!("Copia il comando", "Copy the command")).clicked() {
-                ui.ctx().copy_text(format!("claude mcp add --scope user piuma -- '{}' --mcp", program.display()));
-            }
+            self.connect_ai(ui, &program.display().to_string());
         }
         self.programs(ui);
+    }
+
+    /// Ogni programma AI si collega a modo suo: si sceglie quale, e si fa quel che serve a lui.
+    fn connect_ai(&mut self, ui: &mut Ui, program: &str) {
+        use crate::mcp::{Client, Setup};
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let label = ui.label(t!("Collega", "Connect"));
+            let client = &mut self.form.client;
+            let menu = egui::ComboBox::from_id_salt("programma-ai").width(200.0).selected_text(client.name()).show_ui(ui, |ui| {
+                for one in Client::ALL {
+                    ui.selectable_value(client, one, one.name());
+                }
+            });
+            menu.response.labelled_by(label.id);
+        });
+        let client = self.form.client;
+        let name = client.name();
+        match client.setup(program) {
+            Setup::Command(command) => {
+                ui.label(tf!("Copia il comando e incollalo nel Terminale. Poi riapri {name}.", "Copy the command and paste it into the Terminal. Then reopen {name}."));
+                self.copy(ui, t!("Copia il comando", "Copy the command"), command);
+            }
+            Setup::Link(url) => {
+                ui.label(tf!("{name} si apre e ti chiede conferma.", "{name} opens and asks you to confirm."));
+                if ui.button(tf!("Aggiungi a {name}", "Add to {name}")).clicked() && !self.demo && !crate::system::open_url(&url) {
+                    self.fail(tf!("{name} non si è aperto: controlla che sia installato", "{name} didn't open: check that it's installed"));
+                }
+            }
+            Setup::Path(path) => {
+                ui.label(t!(
+                    "Nell'app ChatGPT per computer apri Impostazioni, poi Server MCP, e aggiungine uno di tipo STDIO. Come comando incolla il percorso, come argomento scrivi --mcp. Dal sito e dal telefono non funziona: Piuma risponde solo a questo computer.",
+                    "In the ChatGPT desktop app open Settings, then MCP servers, and add one of type STDIO. Paste the path as the command and type --mcp as the argument. It doesn't work from the website or your phone: Piuma only answers this computer."
+                ));
+                self.copy(ui, t!("Copia il percorso", "Copy the path"), path);
+            }
+            Setup::Config(config) => {
+                ui.label(if client == Client::Claude {
+                    t!(
+                        "Nell'app Claude apri Impostazioni, Sviluppatore, Modifica configurazione. Incolla il testo nel file che si apre, salva e riavvia Claude. Se nel file c'è già \"mcpServers\", aggiungi solo la parte \"piuma\".",
+                        "In the Claude app open Settings, Developer, Edit Config. Paste the text into the file it shows, save and restart Claude. If the file already has \"mcpServers\", add only the \"piuma\" part."
+                    )
+                } else {
+                    t!(
+                        "Va bene per i programmi che usano server MCP locali. Incolla il testo nella loro configurazione MCP.",
+                        "It works with apps that use local MCP servers. Paste the text into their MCP configuration."
+                    )
+                });
+                self.copy(ui, t!("Copia la configurazione", "Copy the configuration"), config);
+            }
+        }
+    }
+
+    fn copy(&mut self, ui: &mut Ui, label: &str, text: String) {
+        if ui.button(label).clicked() {
+            ui.ctx().copy_text(text);
+            self.say(t!("Copiato", "Copied").into());
+        }
     }
 
     /// L'API locale: l'interruttore, la chiave e gli indirizzi richiamati a ogni evento.
     fn programs(&mut self, ui: &mut Ui) {
         use crate::api;
         let t = Theme::of(ui);
-        ui.add_space(14.0);
-        ui.label(bold(t!("API per altri programmi", "API for other programs"), 16.0));
+        heading(ui, t!("API per altri programmi", "API for other programs"));
         self.switch(
             ui,
             api::ENABLED,
@@ -501,11 +671,12 @@ impl App {
             t!("Permetti ad altri programmi di leggere e inviare messaggi", "Let other programs read and send messages"),
             t!("Vale per tutti gli account. Risponde solo a questo computer e a chi ha la chiave.", "It covers every account. It only answers this computer, and only programs that have the key."),
         );
+        let store = self.hub.store.clone();
+        let mut port = api::port(&store);
+        self.guide_buttons(ui, port);
         if !self.setting(api::ENABLED, false) {
             return;
         }
-        let store = self.hub.store.clone();
-        let mut port = api::port(&store);
         ui.horizontal(|ui| {
             let name = ui.label(t!("Porta", "Port"));
             let field = ui.add(egui::DragValue::new(&mut port).range(1024..=65535).speed(0.2).update_while_editing(false)).labelled_by(name.id);
@@ -530,9 +701,6 @@ impl App {
                 && let Err(e) = api::new_token(&store)
             {
                 self.fail(tf!("Chiave non creata: {e}", "Key not created: {e}"));
-            }
-            if ui.button(t!("Apri la guida", "Open the guide")).clicked() {
-                self.browse("https://github.com/FlamelP/piuma/blob/main/docs/api.md");
             }
         });
         ui.label(t!("Indirizzi da chiamare quando succede qualcosa", "Addresses to call when something happens"));

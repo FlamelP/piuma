@@ -25,9 +25,9 @@ A lightweight desktop app for macOS, Windows and Linux that keeps several WhatsA
 - Replies, edits, mentions, polls, stickers, GIFs, voice messages, photos and videos
 - Search across all of Telegram, and link previews for every site
 - Group details: people, permissions, shared media, communities, who read your message (WhatsApp)
-- When your messages were read and when people were last seen, unless they hide it. WhatsApp only shares last seen if you also show when you're online, which you can turn on in Settings
+- When your messages were read and when people were last seen, unless they hide it. WhatsApp only shares last seen if you also show when you're online while using Piuma, which you can turn on in Settings
 - WhatsApp voice calls with echo cancellation and experimental video calls
-- Choose your microphone, speakers and camera, even during a call. Without a microphone you can still listen. macOS asks for permission before the first call; Windows and Linux don't prompt for apps like Piuma, but if access is blocked Piuma tells you where to allow it
+- Choose your microphone, speakers and camera, even during a call. Without a microphone you can still listen. You're asked for permission before the first call: by the system on macOS, by Piuma on Windows and Linux. If the system blocks access, Piuma tells you where to allow it
 - Built-in video player for H.264 video in MP4, MOV and M4V files on Windows and Linux
 - Click any photo or profile picture to zoom in
 - A filter that shows only unread chats
@@ -35,8 +35,8 @@ A lightweight desktop app for macOS, Windows and Linux that keeps several WhatsA
 - Updates from inside the app, with one click
 - A wallpaper for all chats, or a different one for each
 - Voice message transcription and dictation, done on your computer with [Whisper](https://github.com/ggml-org/whisper.cpp)
-- Optional MCP server that lets an AI read your WhatsApp chats and prepare drafts. With a separate permission it can also send messages, react and edit. Both are off by default
-- [Local API](docs/api.md) for your own programs: read, send and get a webhook for every new message. Off by default
+- Optional MCP server that lets an AI read your WhatsApp chats and prepare drafts. With a separate permission it can also send messages, react and edit. Both are off by default. Settings has the steps for Claude, Claude Code, ChatGPT, Codex, Gemini CLI, Cursor, VS Code and LM Studio; any other app that runs local MCP servers can use it too
+- [Local API](docs/api.md) for your own programs: read, send and get a webhook for every new message. The docs can also be read in the app or downloaded. Off by default
 - Interface in English and Italian, light and dark
 
 With real accounts linked it uses roughly 110 to 310 MB of memory on macOS, measured on one Apple silicon Mac. It hasn't been measured on Windows or Linux.

@@ -25,9 +25,9 @@ Un'app leggera per macOS, Windows e Linux che tiene più account WhatsApp e Tele
 - Risposte, modifiche, menzioni, sondaggi, sticker, GIF, vocali, foto e video
 - Ricerca in tutto Telegram, e anteprima dei link di ogni sito
 - Dettagli dei gruppi: persone, permessi, media, community, chi ha letto (WhatsApp)
-- Ora di lettura dei tuoi messaggi e ultimo accesso, quando l’altra persona non li nasconde. WhatsApp dice l’ultimo accesso solo se anche tu ti mostri in linea: si accende nelle impostazioni
+- Ora di lettura dei tuoi messaggi e ultimo accesso, quando l’altra persona non li nasconde. WhatsApp dice l’ultimo accesso solo se anche tu ti mostri in linea mentre usi Piuma: si accende nelle impostazioni
 - Chiamate WhatsApp con cancellazione dell’eco e videochiamate sperimentali
-- Microfono, altoparlanti e fotocamera a scelta, anche durante una chiamata. Senza microfono puoi comunque ascoltare. Il Mac chiede il permesso prima della prima chiamata; Windows e Linux non mostrano richieste alle app come Piuma, ma se l’accesso è bloccato Piuma dice dove sbloccarlo
+- Microfono, altoparlanti e fotocamera a scelta, anche durante una chiamata. Senza microfono puoi comunque ascoltare. Il permesso si chiede prima della prima chiamata: sul Mac lo chiede il sistema, su Windows e Linux lo chiede Piuma. Se il sistema blocca l’accesso, Piuma dice dove sbloccarlo
 - Lettore interno per video H.264 in file MP4, MOV e M4V su Windows e Linux
 - Foto dei messaggi e del profilo da ingrandire con un clic
 - Un filtro per vedere solo le chat da leggere
@@ -35,8 +35,8 @@ Un'app leggera per macOS, Windows e Linux che tiene più account WhatsApp e Tele
 - Aggiornamenti dall'app, con un clic
 - Uno sfondo per tutte le chat, o uno diverso per ognuna
 - Trascrizione dei vocali e dettatura, fatte sul tuo computer con [Whisper](https://github.com/ggml-org/whisper.cpp)
-- Server MCP facoltativo: un'AI può leggere le chat WhatsApp e preparare bozze. Con un permesso a parte può anche inviare, reagire e modificare. Sono tutti e due spenti finché non li accendi
-- [API locale](docs/api.md) per i tuoi programmi: leggere, inviare e farsi avvisare a ogni messaggio nuovo (guida in inglese). Spenta finché non la accendi
+- Server MCP facoltativo: un'AI può leggere le chat WhatsApp e preparare bozze. Con un permesso a parte può anche inviare, reagire e modificare. Sono tutti e due spenti finché non li accendi. Nelle Impostazioni ci sono i passaggi per Claude, Claude Code, ChatGPT, Codex, Gemini CLI, Cursor, VS Code e LM Studio; vale anche per gli altri programmi che usano server MCP locali
+- [API locale](docs/api.it.md) per i tuoi programmi: leggere, inviare e farsi avvisare a ogni messaggio nuovo. La documentazione si legge anche in Piuma, o si scarica. Spenta finché non la accendi
 - Interfaccia in italiano e inglese, chiara e scura
 
 Con account veri collegati usa all'incirca da 110 a 310 MB di memoria su macOS, misurati su un solo Mac Apple silicon. Su Windows e Linux non è stata misurata.

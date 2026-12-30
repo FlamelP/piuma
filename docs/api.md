@@ -2,7 +2,7 @@
 
 Other programs on your computer can read your chats, send messages and get a call whenever something happens. It covers every WhatsApp and Telegram account linked to Piuma.
 
-It's off by default. Turn it on in Settings, under "API for other programs", and copy the key from there. Piuma has to be open.
+It's off by default. Turn it on in Settings, under "AI and programs", and copy the key from there. Piuma has to be open.
 
 ```sh
 KEY="paste the key here"

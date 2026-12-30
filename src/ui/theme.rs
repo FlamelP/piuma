@@ -93,6 +93,11 @@ impl Theme {
         self.cover_text(COVERS[0].1)
     }
 
+    /// L'azzurro delle spunte di lettura: si stacca dal bianco delle altre e da ogni colore di nuvoletta.
+    pub fn read(&self, dyed: bool) -> Color32 {
+        if dyed || self.dark { Color32::from_rgb(0x62, 0xD2, 0xFF) } else { Color32::from_rgb(0x0B, 0x74, 0xD1) }
+    }
+
     /// Colore della copertina leggibile come testo.
     pub fn cover_text(&self, cover: Color32) -> Color32 {
         if self.dark { cover.lerp_to_gamma(Color32::WHITE, 0.55) } else { cover }

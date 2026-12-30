@@ -211,7 +211,7 @@ fn now() -> i64 {
 impl Worker {
     async fn execute(&self, action: Action) {
         // Le azioni automatiche non devono disturbare con un errore.
-        let quiet = matches!(action, Action::Open { .. } | Action::Picture { .. } | Action::Read { .. } | Action::Typing { .. } | Action::LinkPicture { .. } | Action::StickerFile { .. } | Action::Download { auto: true, .. });
+        let quiet = matches!(action, Action::Open { .. } | Action::ShowOnline { .. } | Action::Picture { .. } | Action::Read { .. } | Action::Typing { .. } | Action::LinkPicture { .. } | Action::StickerFile { .. } | Action::Download { auto: true, .. });
         let file = match &action {
             Action::Download { id, .. } => Some(id.clone()),
             Action::StickerFile { hash, .. } => Some(hash.clone()),
@@ -654,9 +654,7 @@ impl Worker {
 
             Action::Open { chat } => {
                 self.hub.watch(account, &chat);
-                if chat.ends_with("@s.whatsapp.net") {
-                    let _ = client.presence().subscribe(jid(&chat)?).await;
-                }
+                crate::whatsapp::follow(&self.hub, client, account).await;
             }
             Action::Read { chat } => {
                 let unread = store.unread_messages(account, &chat)?;
@@ -904,10 +902,7 @@ impl Worker {
             Action::ShowOnline { on } => {
                 if on {
                     client.presence().set_available().await?;
-                    // Chi si mostra può vedere l'ultimo accesso degli altri: si parte dalla chat aperta.
-                    if let Some(chat) = self.hub.forget_online(account) {
-                        client.presence().subscribe(jid(&chat)?).await?;
-                    }
+                    crate::whatsapp::follow(&self.hub, client, account).await;
                 } else {
                     client.presence().set_unavailable().await?;
                     self.hub.forget_online(account);

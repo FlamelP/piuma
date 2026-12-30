@@ -159,7 +159,10 @@ impl App {
                 n => tf!("{n} persone", "{n} people"),
             }
         } else {
-            super::presence(&live, true)
+            let known = super::presence(&live, true);
+            // Finché non si sceglie, si dice perché manca; un clic sul nome porta al pulsante per accenderlo.
+            let off = known.is_empty() && chat.id.ends_with("@s.whatsapp.net") && self.hub.store.setting("show_online").is_none();
+            if off { t!("Ultimo accesso spento", "Last seen is off").into() } else { known }
         };
         // Foto e nome al centro, uno sotto l'altro; il nome apre le informazioni.
         let circle = Rect::from_center_size(pos2(area.center().x, area.top() + 20.0), vec2(40.0, 40.0));
@@ -1049,8 +1052,7 @@ impl App {
             delivery::PENDING => (icon::CLOCK, soft, t!("In attesa: parte da solo appena c'è rete", "Waiting: it goes out as soon as you're online")),
             delivery::SENT => (icon::CHECK, soft, t!("Inviato", "Sent")),
             delivery::DELIVERED => (icon::CHECKS, soft, t!("Consegnato", "Delivered")),
-            _ if loose => (icon::CHECKS, t.accent(), t!("Letto", "Read")),
-            _ => (icon::CHECKS, Color32::from_rgb(0xA6, 0xE1, 0xFF), t!("Letto", "Read")),
+            _ => (icon::CHECKS, t.read(dyed), t!("Letto", "Read")),
         });
         let who = first && !msg.from_me && (chat.is_group() || chat.is_channel()) && !msg.sender_name.is_empty();
         let small = FontId::proportional(11.5);

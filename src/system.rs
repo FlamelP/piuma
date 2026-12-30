@@ -91,7 +91,7 @@ pub fn open_settings(page: &str) {
     }
 }
 
-/// `url` comincia con http:// o https://: lo garantisce chi chiama.
+/// `url` comincia con http:// o https://, o è un collegamento fatto da Piuma (`mcp::Client`): lo garantisce chi chiama.
 pub fn open_url(url: &str) -> bool {
     launch(url.as_ref())
 }
