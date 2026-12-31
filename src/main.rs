@@ -49,6 +49,7 @@ mod scribe;
 mod sticker;
 mod store;
 mod system;
+mod tacitus;
 mod telegram;
 mod ui;
 mod update;

@@ -390,7 +390,7 @@ fn quoted(hub: &Hub, account: &str, chat: &str, message: &Message, msg: &mut Msg
     }
 }
 
-async fn ask(hub: &Hub, account: &str, status: Status, commands: &mut mpsc::UnboundedReceiver<Command>) -> Result<String> {
+pub async fn ask(hub: &Hub, account: &str, status: Status, commands: &mut mpsc::UnboundedReceiver<Command>) -> Result<String> {
     hub.set_status(account, status);
     loop {
         match commands.recv().await.context(t!("accesso annullato", "sign-in cancelled"))? {

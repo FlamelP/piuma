@@ -12,18 +12,32 @@ pub enum Network {
     #[default]
     WhatsApp,
     Telegram,
+    Tacitus,
 }
 
 impl Network {
+    pub fn name(self) -> &'static str {
+        match self {
+            Network::WhatsApp => "WhatsApp",
+            Network::Telegram => "Telegram",
+            Network::Tacitus => "Tacitus",
+        }
+    }
+
     pub fn code(self) -> &'static str {
         match self {
             Network::WhatsApp => "wa",
             Network::Telegram => "tg",
+            Network::Tacitus => "tc",
         }
     }
 
     fn from_code(code: &str) -> Self {
-        if code == "tg" { Network::Telegram } else { Network::WhatsApp }
+        match code {
+            "tg" => Network::Telegram,
+            "tc" => Network::Tacitus,
+            _ => Network::WhatsApp,
+        }
     }
 }
 
@@ -68,6 +82,12 @@ pub mod role {
     pub const TELEGRAM_GROUP: i64 = 3;
     pub const TELEGRAM_CHANNEL: i64 = 4;
     pub const TELEGRAM_BOT: i64 = 5;
+    pub const TACITUS_GROUP: i64 = 6;
+    /// Una persona chiede di poter scrivere: aspetta un sì o un no.
+    pub const TACITUS_REQUEST: i64 = 7;
+    /// La richiesta mandata da qui, finché non viene accettata.
+    pub const TACITUS_WAITING: i64 = 8;
+    pub const TACITUS_INVITE: i64 = 9;
 }
 
 /// Raccolte del pannello informazioni.
@@ -80,7 +100,7 @@ pub enum Shelf {
 
 impl ChatRow {
     pub fn is_group(&self) -> bool {
-        self.id.ends_with("@g.us") || self.role == role::TELEGRAM_GROUP
+        self.id.ends_with("@g.us") || matches!(self.role, role::TELEGRAM_GROUP | role::TACITUS_GROUP)
     }
 
     pub fn is_channel(&self) -> bool {
@@ -278,7 +298,7 @@ CREATE TABLE IF NOT EXISTS names(
 ";
 
 /// Modifiche successive allo schema iniziale, una voce per versione.
-const MIGRATIONS: [&str; 10] = ["
+const MIGRATIONS: [&str; 11] = ["
 ALTER TABLE chats ADD COLUMN draft TEXT NOT NULL DEFAULT '';
 ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE chats ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
@@ -388,6 +408,13 @@ CREATE TABLE copies(
   account TEXT NOT NULL, chat TEXT NOT NULL, id TEXT NOT NULL, parent TEXT NOT NULL, better INTEGER NOT NULL,
   PRIMARY KEY(account, chat, id)) WITHOUT ROWID;
 CREATE INDEX copies_parent ON copies(account, chat, parent);
+", "
+-- identità, contatti, gruppi e chiavi di Tacitus: il telefono qui non c'è, stanno solo in questo archivio
+CREATE TABLE tacitus(
+  account TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL,
+  PRIMARY KEY(account, kind, id)) WITHOUT ROWID;
+-- l'ordine di arrivo tra messaggi dello stesso secondo; dove la rete non lo garantisce resta zero
+ALTER TABLE messages ADD COLUMN place INTEGER NOT NULL DEFAULT 0;
 "];
 
 const MESSAGE_COLUMNS: &str = "m.id, m.ts, m.from_me, m.sender, COALESCE(n.name, m.sender), m.text, m.kind, m.status,
@@ -554,10 +581,7 @@ impl Store {
         let number = (1..)
             .find(|n| !existing.iter().any(|a| a.id == format!("{}-{n}", network.code())))
             .unwrap_or(1);
-        let name = match network {
-            Network::WhatsApp => "WhatsApp",
-            Network::Telegram => "Telegram",
-        };
+        let name = network.name();
         let account = Account {
             id: format!("{}-{number}", network.code()),
             network,
@@ -699,7 +723,8 @@ impl Store {
     pub fn people(&self, account: &str, search: &str, limit: usize) -> Result<Vec<(String, String)>> {
         let conn = self.db();
         let mut stmt = conn.prepare_cached(
-            "SELECT id, name FROM names WHERE account=?1 AND id LIKE '%@s.whatsapp.net'
+            "SELECT id, name FROM names WHERE account=?1 AND (id LIKE '%@s.whatsapp.net'
+              OR EXISTS(SELECT 1 FROM tacitus t WHERE t.account=?1 AND t.kind='contact' AND t.id=names.id AND json_extract(t.value,'$.active')))
              AND (?2='' OR instr(lower(name), lower(?2))>0 OR instr(id, ?2)>0) ORDER BY rank DESC, lower(name) LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![account, search, limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -707,9 +732,10 @@ impl Store {
     }
 
     /// Ultimi `limit` messaggi della chat, in ordine cronologico.
+    /// Nello stesso secondo, su Tacitus, vale l'ordine di arrivo: il server consegna in fila.
     pub fn messages(&self, account: &str, chat: &str, limit: usize) -> Result<Vec<Msg>> {
         let mut messages = self.select_messages(
-            "m.account=?1 AND m.chat=?2 AND m.loose=0 ORDER BY m.ts DESC, m.id DESC LIMIT ?3",
+            "m.account=?1 AND m.chat=?2 AND m.loose=0 ORDER BY m.ts DESC, m.place DESC, m.id DESC LIMIT ?3",
             params![account, chat, limit as i64],
         )?;
         messages.reverse();
@@ -722,6 +748,13 @@ impl Store {
 
     pub fn message(&self, account: &str, chat: &str, id: &str) -> Option<Msg> {
         self.select_messages("m.account=?1 AND m.chat=?2 AND m.id=?3", params![account, chat, id]).ok()?.pop()
+    }
+
+    /// Le risposte di un sondaggio, in ordine.
+    pub fn poll_options(&self, account: &str, chat: &str, id: &str) -> Vec<PollOption> {
+        let Some(mut msg) = self.message(account, chat, id).filter(|m| m.kind == Kind::Poll) else { return Vec::new() };
+        let _ = load_extras(&self.db(), account, chat, &mut msg);
+        msg.poll
     }
 
     /// Ricerca nel testo di una chat, dal più recente.
@@ -1110,6 +1143,10 @@ impl Store {
         self.batch(|c| react(c, account, chat, msg, sender, emoji).map(drop))
     }
 
+    pub fn own_reaction(&self, account: &str, chat: &str, msg: &str) -> Option<String> {
+        own_reaction(&self.db(), account, chat, msg).ok().flatten()
+    }
+
     pub fn vote(&self, account: &str, chat: &str, msg: &str, voter: &str, names: &[String]) -> Result<()> {
         self.batch(|c| {
             c.execute("DELETE FROM poll_votes WHERE account=?1 AND chat=?2 AND msg=?3 AND voter=?4", [account, chat, msg, voter])?;
@@ -1126,7 +1163,7 @@ impl Store {
 
     pub fn remove_account(&self, id: &str) -> Result<()> {
         self.batch(|c| {
-            for table in ["messages", "chats", "names", "reactions", "poll_options", "poll_votes", "queue", "events", "copies"] {
+            for table in ["messages", "chats", "names", "reactions", "poll_options", "poll_votes", "queue", "events", "copies", "tacitus"] {
                 c.execute(&format!("DELETE FROM {table} WHERE account=?1"), [id])?;
             }
             c.execute("DELETE FROM settings WHERE instr(key, 'wall:' || ?1 || ':')=1", [id])?;
@@ -1217,8 +1254,9 @@ pub fn put_message(
         .exists([account, chat, &msg.id])?;
     // Se il messaggio c'è già non si toccano modifiche, eliminazioni e stelle.
     c.prepare_cached(
-        "INSERT INTO messages(account,chat,id,ts,from_me,sender,text,kind,status,starred,quote_id,quote_sender,quote_text,file,raw,once)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+        "INSERT INTO messages(account,chat,id,ts,from_me,sender,text,kind,status,starred,quote_id,quote_sender,quote_text,file,raw,once,place)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,
+           CASE WHEN ?1 LIKE 'tc%' THEN (SELECT COALESCE(MAX(place),0)+1 FROM messages WHERE account=?1 AND chat=?2 AND ts=?4) ELSE 0 END)
          ON CONFLICT DO UPDATE SET loose=0, status=MAX(status, excluded.status),
            kind=CASE WHEN status<=0 THEN excluded.kind ELSE kind END,
            file=CASE WHEN status<=0 AND excluded.file<>'' THEN excluded.file ELSE file END,

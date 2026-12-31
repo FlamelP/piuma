@@ -23,6 +23,9 @@ pub enum Status {
     NeedPhone,
     NeedCode,
     NeedPassword(String),
+    /// Tacitus: su quale server, e con che nome.
+    NeedServer,
+    NeedName,
     Syncing(String),
     Online,
     /// Scollegato dal telefono: serve un nuovo abbinamento.

@@ -13,6 +13,9 @@ use crate::store::{self, Kind, ME, Msg, Store, delivery, once};
 
 /// Oltre un giorno un messaggio può non avere più senso: si ferma, e decide la persona.
 const LIFE: i64 = 24 * 3600;
+/// Su Tacitus un messaggio può dover aspettare che l'altra persona si colleghi.
+const PATIENT_LIFE: i64 = 7 * 24 * 3600;
+const AGAIN: i64 = 30;
 /// Tentativi falliti con la rete che funziona.
 const TRIES: i64 = 3;
 /// Invii senza conferma prima di arrendersi, e secondi di attesa per ciascuno.
@@ -51,6 +54,8 @@ pub enum Carried {
     Sent,
     /// Consegnato alla rete: la conferma arriva a parte.
     Handed,
+    /// Chi lo riceve ora non si raggiunge: aspetta, senza fermare le altre chat.
+    Later,
 }
 
 /// Chi sa inviare su una rete.
@@ -64,6 +69,10 @@ fn now() -> i64 {
 
 fn telegram(account: &str) -> bool {
     account.starts_with("tg")
+}
+
+fn tacitus(account: &str) -> bool {
+    account.starts_with("tc")
 }
 
 /// I messaggi finiscono in coda e compaiono subito nella chat. Restituisce le azioni che non la riguardano.
@@ -106,6 +115,8 @@ fn put(store: &Store, account: &str, action: &Action) -> Result<Option<String>> 
             let Some((chat, mut msg, quote)) = sketch(store, account, action) else { return Ok(None) };
             msg.id = if telegram(account) {
                 format!("{PLACE}{}", jiff::Timestamp::now().as_nanosecond())
+            } else if tacitus(account) {
+                crate::tacitus::message_id()
             } else {
                 let me = store.setting(&format!("me {account}")).and_then(|me| me.parse().ok());
                 whatsapp_rust::wacore::request::RequestUtils::message_id_at(me.as_ref(), now() as u64)
@@ -293,14 +304,19 @@ pub async fn run<C: Carrier>(hub: Arc<Hub>, account: String, carrier: Arc<C>, bu
 /// Un giro della coda. Dice fra quanto conviene riguardarla.
 async fn round<C: Carrier>(hub: &Hub, account: &str, carrier: &C, bulky: bool) -> Duration {
     let mut pause = 60;
+    let mut held = std::collections::HashSet::new();
+    let life = if tacitus(account) { PATIENT_LIFE } else { LIFE };
     let online = || matches!(hub.status(account), Some(Status::Online));
     let found = letters(&hub.store, account).unwrap_or_else(|e| {
         eprintln!("coda: {e:#}");
         Vec::new()
     });
     for letter in found.iter().filter(|l| l.state != STOPPED && heavy(&l.action) == bulky) {
-        if now() - letter.born > LIFE {
-            stop(hub, account, letter, t!("è rimasto in attesa più di un giorno", "it waited for more than a day"));
+        if now() - letter.born > life {
+            stop(hub, account, letter, t!("è rimasto in attesa troppo a lungo", "it waited too long"));
+            continue;
+        }
+        if held.contains(&letter.chat) {
             continue;
         }
         if !online() {
@@ -323,6 +339,10 @@ async fn round<C: Carrier>(hub: &Hub, account: &str, carrier: &C, bulky: bool) -
             Ok(Carried::Handed) => {
                 pause = pause.min(HEARING);
                 hub.save(account, note(&hub.store, account, letter, now() + HEARING, letter.tries + 1, HANDED));
+            }
+            Ok(Carried::Later) => {
+                pause = pause.min(AGAIN);
+                held.insert(&letter.chat);
             }
             // La rete è caduta durante l'invio: il tentativo non conta.
             Err(e) if !online() => {

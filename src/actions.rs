@@ -90,6 +90,8 @@ pub enum Action {
     Camera { on: bool },
     Ephemeral { chat: String, seconds: u32 },
     NewChat { phone: String },
+    /// Risponde a chi chiede di scrivere, o a un invito in un gruppo.
+    Respond { chat: String, accept: bool },
     // gruppi
     Info { chat: String },
     CreateGroup { name: String, people: Vec<String> },
@@ -808,6 +810,7 @@ impl Worker {
                 self.hub.changed();
             }
             Action::Asked { .. } => bail!("si apre prima di arrivare qui"),
+            Action::Respond { .. } => bail!("riguarda solo Tacitus"),
             Action::Camera { on } => crate::calls::look(&self.hub, on).await?,
             Action::OtherCamera => crate::calls::change_camera(&self.hub).await?,
             Action::HangUp => crate::calls::hang_up(&self.hub, client).await?,

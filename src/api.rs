@@ -308,6 +308,7 @@ fn tag(mut words: String, tagged: &[(String, String)], network: Network) -> (Str
     }
     match network {
         Network::WhatsApp => crate::ui::address(words, tagged),
+        Network::Tacitus => (words, tagged.iter().map(|(_, id)| id.clone()).collect()),
         Network::Telegram => (words, tagged.iter().map(|(name, id)| format!("{name}\u{1f}{id}")).collect()),
     }
 }
@@ -431,7 +432,7 @@ fn kind(kind: Kind) -> &'static str {
 
 pub fn show_chat(c: &ChatRow) -> Value {
     json!({
-        "account": c.account, "id": c.id, "network": if c.network == Network::WhatsApp { "whatsapp" } else { "telegram" },
+        "account": c.account, "id": c.id, "network": c.network.name().to_lowercase(),
         "name": c.title, "group": c.is_group(), "channel": c.is_channel(), "unread": c.unread.max(0), "marked_unread": c.unread < 0,
         "muted": c.muted(), "archived": c.archived, "last_message": c.preview, "time": when(c.ts),
     })

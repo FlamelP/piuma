@@ -2,7 +2,7 @@
 
 # Piuma
 
-Un'app leggera per macOS, Windows e Linux che tiene più account WhatsApp e Telegram in una sola finestra. È scritta in Rust e non contiene un browser.
+Un'app leggera per macOS, Windows e Linux che tiene più account WhatsApp, Telegram e Tacitus in una sola finestra. È scritta in Rust e non contiene un browser.
 
 [Read in English](README.md)
 
@@ -12,7 +12,7 @@ Un'app leggera per macOS, Windows e Linux che tiene più account WhatsApp e Tele
 
 ## Cosa fa
 
-- Più account WhatsApp e Telegram insieme, ognuno con il suo colore: sai sempre da quale scrivi
+- Più account WhatsApp, Telegram e [Tacitus](https://github.com/ethos-adamas/tacitus) insieme, ognuno con il suo colore: sai sempre da quale scrivi
 - Accesso a entrambi con il codice QR
 - Si ricollega da sola dopo una sospensione o una caduta di rete, e recupera i messaggi persi
 - I messaggi scritti senza rete aspettano e partono da soli quando torna. Dopo un giorno, o se vengono rifiutati, decidi tu se riprovare
@@ -100,9 +100,11 @@ cargo run --release -- --demo
 
 Non condividere la chiave: è legata al tuo account Telegram.
 
+**Tacitus:** premi +, scegli Tacitus, conferma l'indirizzo del server e scegli un nome utente. Il tuo ID Tacitus è poi nelle impostazioni dell'account: dallo a chi vuole scriverti, oppure incolla quello di un'altra persona in una nuova chat. L'identità esiste solo su questo computer, nell'archivio di Piuma: se togli l'account o perdi il computer non si recupera.
+
 ## I tuoi dati
 
-Piuma parla direttamente con WhatsApp e Telegram. Non ci sono server di Piuma, registrazioni o statistiche. Chat, chiavi di accesso e file scaricati restano sul tuo computer, in una cartella riservata al tuo utente:
+Piuma parla direttamente con WhatsApp, Telegram e il server Tacitus che scegli. Non ci sono server di Piuma, registrazioni o statistiche. Chat, chiavi di accesso e file scaricati restano sul tuo computer, in una cartella riservata al tuo utente:
 
 - macOS: `~/Library/Application Support/Piuma`
 - Windows: `%APPDATA%\Piuma`
@@ -130,7 +132,8 @@ Altri siti vengono contattati solo per queste funzioni:
 
 ## Cosa manca
 
-- Chiamate Telegram
+- Chiamate su Telegram e Tacitus
+- La stessa identità Tacitus su più dispositivi
 - Chiamate di gruppo WhatsApp sugli account per cui WhatsApp non le ha attivate dai computer
 - Emoji personalizzate di Telegram Premium nelle reazioni: al loro posto compare ✨
 - Versioni firmate e autenticate
@@ -149,3 +152,5 @@ Commenti e nomi dei test sono in italiano. Ogni testo dell'interfaccia sta accan
 ## Licenza
 
 [MIT](LICENSE). WhatsApp e Telegram sono marchi dei rispettivi proprietari.
+
+Tacitus funziona grazie alla libreria del protocollo [Tacitus](https://github.com/ethos-adamas/tacitus), inclusa con il permesso di chi l'ha creata. Resta di sua proprietà e non è coperta dalla licenza MIT.

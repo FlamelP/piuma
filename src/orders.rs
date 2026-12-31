@@ -67,7 +67,7 @@ fn fit_for_ai(own: &Path, file: &Path) -> bool {
 
 /// L'indirizzo di una persona: così com'è, oppure ricavato dal numero di telefono.
 pub fn person(network: Network, given: &str) -> Outcome<String> {
-    if network == Network::Telegram || given.contains('@') {
+    if network != Network::WhatsApp || given.contains('@') {
         return Ok(given.trim().into());
     }
     let digits: String = given.chars().filter(char::is_ascii_digit).collect();
@@ -86,6 +86,9 @@ fn network(store: &Store, by: By, arguments: &Value) -> Outcome<(String, Network
     let Some(account) = store.accounts()?.into_iter().find(|a| a.id == id) else {
         return fault(404, t!("account non trovato", "account not found"));
     };
+    if by == By::Ai && account.network == Network::Tacitus {
+        return fault(403, t!("Le chat di Tacitus non sono aperte alle AI.", "Tacitus chats aren't open to AIs."));
+    }
     if by == By::Ai && account.network == Network::Telegram {
         return fault(403, t!("Le regole di Telegram non permettono di usare le sue chat con le AI.", "Telegram's rules don't allow using its chats with AIs."));
     }
@@ -385,7 +388,7 @@ fn call(hub: &Hub, by: By, name: &str, arguments: &Value) -> Outcome {
         "" => {}
         "start" => {
             let chat = place(store, arguments)?;
-            if chat.network == Network::Telegram {
+            if chat.network != Network::WhatsApp {
                 return fault(409, t!("le chiamate ci sono solo su WhatsApp", "calls only work on WhatsApp"));
             }
             let (video, link) = (flag(arguments, "video").unwrap_or(false), flag(arguments, "link").unwrap_or(false));

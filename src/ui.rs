@@ -704,6 +704,34 @@ impl App {
                 self.open = None;
                 self.messages.clear();
             }
+            "tacitus-server" | "tacitus-nome" | "tacitus-id" | "tacitus-richiesta" | "tacitus-nuova" => {
+                let Ok(account) = self.hub.store.add_account(Network::Tacitus) else { return };
+                let (id, who) = (account.id.clone(), "7K3QD-M2XVA-9TBRE-4HWNC-P8JZG5");
+                self.answer = if scene == "tacitus-server" { crate::tacitus::SERVER.into() } else { String::new() };
+                self.hub.set_status(&id, match scene {
+                    "tacitus-server" => Status::NeedServer,
+                    "tacitus-nome" => Status::NeedName,
+                    _ => Status::Online,
+                });
+                let _ = self.hub.store.set_setting(&format!("me {id}"), who);
+                let _ = self.hub.store.batch(|c| {
+                    crate::store::put_chat(c, &id, who, Some("luca_neri"), jiff::Timestamp::now().as_second(), Some(1))?;
+                    crate::store::put_role(c, &id, who, crate::store::role::TACITUS_REQUEST, "")
+                });
+                self.accounts = self.hub.store.accounts().unwrap_or_default();
+                self.reload();
+                self.view = View::Account(id.clone());
+                if scene == "tacitus-richiesta"
+                    && let Some(chat) = self.hub.store.chat(&id, who)
+                {
+                    self.open_chat(chat);
+                }
+                if scene == "tacitus-nuova" {
+                    self.filter = Some(id);
+                    self.show_panel(Panel::NewChat);
+                    self.form.search = who.into();
+                }
+            }
             "telegram" => {
                 if let Some(chat) = self.chats.iter().find(|c| c.network == Network::Telegram).cloned() {
                     self.open_chat(chat);
@@ -737,7 +765,7 @@ impl App {
                 let task = self.runtime.spawn(whatsapp::run(self.hub.clone(), account.id.clone(), receiver));
                 Link { actions: Some(sender), commands: None, task }
             }
-            Network::Telegram => {
+            Network::Telegram | Network::Tacitus => {
                 let (sender, receiver) = mpsc::unbounded_channel();
                 // Le risposte date da una notifica passano di qui.
                 let (quick, mut replies) = mpsc::unbounded_channel();
@@ -750,7 +778,12 @@ impl App {
                         }
                     }
                 });
-                let task = self.runtime.spawn(telegram::run(self.hub.clone(), account.id.clone(), receiver));
+                let (hub, id) = (self.hub.clone(), account.id.clone());
+                let task = if account.network == Network::Tacitus {
+                    self.runtime.spawn(crate::tacitus::run(hub, id, receiver))
+                } else {
+                    self.runtime.spawn(telegram::run(hub, id, receiver))
+                };
                 Link { actions: None, commands: Some(sender), task }
             }
         };
@@ -1053,8 +1086,9 @@ impl App {
     /// Account su cui agiscono "nuova chat" e "nuovo gruppo".
     fn writing_account(&self) -> Option<Account> {
         let wanted = self.filter.as_deref().or(self.open.as_ref().map(|c| c.account.as_str()));
-        let whatsapp = || self.accounts.iter().filter(|a| a.network == Network::WhatsApp);
-        whatsapp().find(|a| Some(a.id.as_str()) == wanted).or_else(|| whatsapp().next()).cloned()
+        // Telegram le chat nuove le trova con la ricerca.
+        let able = || self.accounts.iter().filter(|a| a.network != Network::Telegram);
+        able().find(|a| Some(a.id.as_str()) == wanted).or_else(|| able().next()).cloned()
     }
 
     fn notices(&mut self) {

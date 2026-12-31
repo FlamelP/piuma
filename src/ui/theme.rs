@@ -295,6 +295,7 @@ pub fn tile(painter: &Painter, rect: Rect, cover: Color32, network: Network) {
     let glyph = match network {
         Network::WhatsApp => icon::WHATSAPP_LOGO,
         Network::Telegram => icon::TELEGRAM_LOGO,
+        Network::Tacitus => icon::SHIELD_CHECK,
     };
     painter.text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(rect.height() * 0.68), Color32::WHITE);
 }

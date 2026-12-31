@@ -1,0 +1,349 @@
+use std::future::Future;
+
+use super::*;
+use crate::store::Network;
+
+#[test]
+fn gli_indirizzi_del_server() {
+    let ok = |given: &str| server_address(given);
+    assert_eq!(ok(" tacitus.example.com/ ").as_deref(), Some("https://tacitus.example.com"));
+    assert_eq!(ok("https://tacitus.example.com:8443/app#x").as_deref(), Some("https://tacitus.example.com:8443"));
+    assert_eq!(ok("http://127.0.0.1:3000").as_deref(), Some("http://127.0.0.1:3000"));
+    // Fuori da questo computer solo con la cifratura.
+    for bad in ["http://tacitus.example.com", "ftp://tacitus.example.com", "tacitus", "", "a b.com", "utente@example.com"] {
+        assert_eq!(ok(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn gli_id_anche_dentro_un_link() {
+    let id = wire::format_tacitus_id(&[7; 16]);
+    assert_eq!(person_id(&format!(" {id} ")), Some(id.clone()));
+    assert_eq!(person_id(&format!("https://tacitus.example.com/#add={id}")), Some(id.clone()));
+    assert_eq!(person_id(&id.to_lowercase()), Some(id));
+    assert_eq!(person_id("Anna"), None);
+    assert_eq!(person_id("+39 333 1234567"), None);
+}
+
+/// Una persona con la sua copia di Piuma.
+struct Someone {
+    hub: Arc<Hub>,
+    account: String,
+    me: String,
+    send: mpsc::UnboundedSender<Command>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn wait<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(found) = ready() {
+            return found;
+        }
+        assert!(Instant::now() < until, "non è successo: {what}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+impl Someone {
+    async fn new(name: &str) -> Self {
+        let server = std::env::var("PIUMA_TACITUS").expect("PIUMA_TACITUS: l'indirizzo di un server di prova");
+        let dir = std::env::temp_dir().join(format!("piuma-tacitus-{name}-{}", uuid().unwrap()));
+        let hub = Hub::new(Store::in_memory().unwrap(), dir, Default::default());
+        let account = hub.store.add_account(Network::Tacitus).unwrap().id;
+        let (send, commands) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run(hub.clone(), account.clone(), commands));
+        let mut one = Self { hub, account, me: String::new(), send, task };
+        wait("chiede il server", || matches!(one.hub.status(&one.account), Some(Status::NeedServer)).then_some(())).await;
+        one.send.send(Command::Input(server)).unwrap();
+        wait("chiede il nome", || matches!(one.hub.status(&one.account), Some(Status::NeedName)).then_some(())).await;
+        one.send.send(Command::Input(name.into())).unwrap();
+        one.online().await;
+        one.me = one.hub.store.setting(&format!("me {}", one.account)).unwrap();
+        one
+    }
+
+    async fn online(&self) {
+        wait("in linea", || matches!(self.hub.status(&self.account), Some(Status::Online)).then_some(())).await;
+    }
+
+    async fn off(&mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+        self.hub.set_status(&self.account, Status::Connecting);
+        // Il server si accorge di chi se ne va.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    async fn on(&mut self) {
+        let (send, commands) = mpsc::unbounded_channel();
+        self.send = send;
+        self.task = tokio::spawn(run(self.hub.clone(), self.account.clone(), commands));
+        self.online().await;
+    }
+
+    /// Come dall'interfaccia: i messaggi passano dalla coda, il resto va subito.
+    fn act(&self, action: Action) {
+        if let Some(action) = queue::accept(&self.hub, &self.account, action) {
+            self.send.send(Command::Act(action)).unwrap();
+        }
+    }
+
+    fn write(&self, chat: &str, text: &str) {
+        self.act(Action::Text { chat: chat.into(), text: text.into(), quote: None, mentions: Vec::new(), card: None });
+    }
+
+    fn role(&self, chat: &str) -> Option<i64> {
+        self.hub.store.chat(&self.account, chat).map(|c| c.role)
+    }
+
+    async fn becomes(&self, chat: &str, role: i64) {
+        wait(&format!("ruolo {role}"), || (self.role(chat) == Some(role)).then_some(())).await;
+    }
+
+    async fn finds(&self, chat: &str, what: &str, like: impl Fn(&Msg) -> bool) -> Msg {
+        wait(what, || self.hub.store.messages(&self.account, chat, 100).unwrap().into_iter().find(|m| like(m))).await
+    }
+
+    async fn reads(&self, chat: &str, text: &str) -> Msg {
+        self.finds(chat, text, |m| m.text == text && m.status != delivery::PENDING).await
+    }
+
+    /// Scarica un file e ne restituisce il contenuto.
+    async fn opens(&self, chat: &str, msg: &Msg) -> Vec<u8> {
+        self.act(Action::Download { chat: chat.into(), id: msg.id.clone(), auto: false });
+        let got = self.finds(chat, "file scaricato", |m| m.id == msg.id && !m.file.is_empty()).await;
+        std::fs::read(got.file).unwrap()
+    }
+}
+
+impl Drop for Someone {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_dir_all(&self.hub.dir);
+    }
+}
+
+async fn befriend(a: &Someone, b: &Someone) {
+    a.act(Action::NewChat { phone: b.me.clone() });
+    a.becomes(&b.me, role::TACITUS_WAITING).await;
+    b.becomes(&a.me, role::TACITUS_REQUEST).await;
+    b.act(Action::Respond { chat: a.me.clone(), accept: true });
+    a.becomes(&b.me, role::PLAIN).await;
+    b.becomes(&a.me, role::PLAIN).await;
+}
+
+fn play(scene: impl Future<Output = ()>) {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(3).enable_all().build().unwrap().block_on(scene);
+}
+
+#[test]
+#[ignore = "serve un server Tacitus di prova"]
+fn richieste_e_messaggi() {
+    play(async {
+        let (mut anna, mut luca) = (Someone::new("anna").await, Someone::new("luca").await);
+        // Un no non lascia tracce.
+        anna.act(Action::NewChat { phone: luca.me.clone() });
+        luca.becomes(&anna.me, role::TACITUS_REQUEST).await;
+        luca.act(Action::Respond { chat: anna.me.clone(), accept: false });
+        wait("richiesta tolta", || luca.role(&anna.me).is_none().then_some(())).await;
+        anna.act(Action::DeleteChat { chat: luca.me.clone() });
+        wait("richiesta annullata", || anna.role(&luca.me).is_none().then_some(())).await;
+
+        befriend(&anna, &luca).await;
+        assert_eq!(anna.hub.store.chat(&anna.account, &luca.me).unwrap().title, "luca");
+
+        anna.write(&luca.me, "ciao");
+        let got = luca.reads(&anna.me, "ciao").await;
+        assert!(!got.from_me);
+        anna.finds(&luca.me, "consegnato", |m| m.text == "ciao" && m.status == delivery::DELIVERED).await;
+        luca.act(Action::Text { chat: anna.me.clone(), text: "eccomi".into(), quote: Some(got.id.clone()), mentions: Vec::new(), card: None });
+        let reply = anna.reads(&luca.me, "eccomi").await;
+        assert_eq!((reply.quote_id.as_str(), reply.quote_text.as_str()), (got.id.as_str(), "ciao"));
+
+        luca.act(Action::React { chat: anna.me.clone(), id: got.id.clone(), emoji: "👍".into() });
+        anna.finds(&luca.me, "reazione", |m| m.reactions.iter().any(|r| r.emoji == "👍" && !r.mine)).await;
+        luca.act(Action::React { chat: anna.me.clone(), id: got.id.clone(), emoji: "👍".into() });
+        anna.finds(&luca.me, "reazione tolta", |m| m.id == got.id && m.reactions.is_empty()).await;
+        anna.act(Action::Edit { chat: luca.me.clone(), id: got.id.clone(), text: "ciao Luca".into() });
+        luca.reads(&anna.me, "ciao Luca").await;
+
+        // Chi è scollegato riceve tutto quando torna, nell'ordine giusto.
+        luca.off().await;
+        for text in ["uno", "due", "tre"] {
+            anna.write(&luca.me, text);
+        }
+        anna.finds(&luca.me, "sul server", |m| m.text == "tre" && m.status == delivery::SENT).await;
+        luca.on().await;
+        luca.reads(&anna.me, "tre").await;
+        let texts: Vec<String> = luca.hub.store.messages(&luca.account, &anna.me, 3).unwrap().into_iter().map(|m| m.text).collect();
+        assert_eq!(texts, ["uno", "due", "tre"]);
+
+        // Ciò che si scrive senza rete parte al ritorno, una volta sola.
+        anna.off().await;
+        anna.write(&luca.me, "dal treno");
+        anna.on().await;
+        luca.reads(&anna.me, "dal treno").await;
+        luca.write(&anna.me, "arrivi?");
+        anna.reads(&luca.me, "arrivi?").await;
+        assert_eq!(luca.hub.store.messages(&luca.account, &anna.me, 100).unwrap().iter().filter(|m| m.text == "dal treno").count(), 1);
+
+        // Bloccare vale subito.
+        luca.act(Action::Block { chat: anna.me.clone(), on: true });
+        wait("bloccata", || luca.hub.live(&luca.account, &anna.me).blocked.then_some(())).await;
+        anna.write(&luca.me, "ci sei?");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(luca.hub.store.messages(&luca.account, &anna.me, 100).unwrap().iter().all(|m| m.text != "ci sei?"));
+    });
+}
+
+#[test]
+#[ignore = "serve un server Tacitus di prova"]
+fn foto_vocali_e_file() {
+    play(async {
+        let (anna, luca) = (Someone::new("anna").await, Someone::new("luca").await);
+        befriend(&anna, &luca).await;
+        let dir = anna.hub.media_dir(&anna.account).unwrap();
+        let send = |path: &std::path::Path, caption: &str, as_document| {
+            anna.act(Action::File { chat: luca.me.clone(), path: path.into(), caption: caption.into(), as_document, once: false, quote: None, mentions: Vec::new() })
+        };
+
+        let photo = dir.join("foto.png");
+        image::RgbImage::from_fn(300, 200, |x, y| image::Rgb([x as u8, y as u8, 90])).save(&photo).unwrap();
+        send(&photo, "al mare", false);
+        let got = luca.reads(&anna.me, "al mare").await;
+        assert_eq!(got.kind, Kind::Image);
+        let picture = image::load_from_memory(&luca.opens(&anna.me, &got).await).unwrap();
+        assert_eq!((picture.width(), picture.height()), (300, 200));
+
+        // Più di un blocco, per provare anche i pezzi.
+        let big: Vec<u8> = (0..2_500_000_u32).map(|n| ((n * 31) >> 3) as u8).collect();
+        let document = dir.join("relazione.pdf");
+        std::fs::write(&document, &big).unwrap();
+        send(&document, "", true);
+        let got = luca.finds(&anna.me, "documento", |m| m.kind == Kind::Document).await;
+        assert!(got.text.contains("relazione.pdf"), "{}", got.text);
+        assert!(luca.opens(&anna.me, &got).await == big);
+
+        let voice = dir.join("vocale.ogg");
+        std::fs::write(&voice, b"OggS e il resto").unwrap();
+        anna.act(Action::Voice { chat: luca.me.clone(), path: voice, seconds: 65, waveform: vec![1, 50, 100] });
+        let got = luca.finds(&anna.me, "vocale", |m| m.kind == Kind::Voice).await;
+        assert_eq!(got.text, "1:05");
+        assert_eq!(luca.opens(&anna.me, &got).await, b"OggS e il resto");
+    });
+}
+
+#[test]
+#[ignore = "serve un server Tacitus di prova"]
+fn gruppi() {
+    play(async {
+        let (anna, mut luca, sara) = (Someone::new("anna").await, Someone::new("luca").await, Someone::new("sara").await);
+        tokio::join!(befriend(&anna, &luca), befriend(&anna, &sara));
+        anna.act(Action::CreateGroup { name: "Gita".into(), people: vec![luca.me.clone(), sara.me.clone()] });
+        let group = |one: &Someone, role: i64| {
+            let (hub, account) = (one.hub.clone(), one.account.clone());
+            async move { wait("gruppo", || hub.store.chats(Some(&account), "", store::Section::Chats, 50).unwrap().into_iter().find(|c| c.title == "Gita" && c.role == role).map(|c| c.id)).await }
+        };
+        let gid = group(&anna, role::TACITUS_GROUP).await;
+        for one in [&luca, &sara] {
+            assert_eq!(group(one, role::TACITUS_INVITE).await, gid);
+            one.act(Action::Respond { chat: gid.clone(), accept: true });
+            one.becomes(&gid, role::TACITUS_GROUP).await;
+        }
+        let people = |one: &Someone, count: usize| {
+            let (hub, account, gid) = (one.hub.clone(), one.account.clone(), gid.clone());
+            async move { wait("persone", || hub.live(&account, &gid).group.filter(|g| g.members.len() == count)).await }
+        };
+        for one in [&anna, &luca, &sara] {
+            people(one, 3).await;
+        }
+
+        anna.reads(&gid, "sara ora fa parte del gruppo").await;
+
+        // Luca e Sara non si conoscono, ma nel gruppo si leggono.
+        for (from, text) in [(&anna, "partiamo alle otto"), (&luca, "io porto il pane"), (&sara, "io il vino")] {
+            from.write(&gid, text);
+            for one in [&anna, &luca, &sara] {
+                one.reads(&gid, text).await;
+            }
+        }
+        let said = luca.reads(&gid, "io il vino").await;
+        assert_eq!((said.sender.as_str(), luca.hub.store.name(&luca.account, &said.sender).as_str()), (sara.me.as_str(), "sara"));
+
+        sara.act(Action::Text { chat: gid.clone(), text: "@luca il coltello?".into(), quote: None, mentions: vec![luca.me.clone()], card: None });
+        luca.reads(&gid, "@luca il coltello?").await;
+
+        anna.act(Action::Poll { chat: gid.clone(), question: "Dove?".into(), options: vec!["Mare".into(), "Monti".into()], multiple: false });
+        let poll = luca.reads(&gid, "Dove?").await;
+        luca.act(Action::Vote { chat: gid.clone(), id: poll.id.clone(), options: vec!["Monti".into()] });
+        for one in [&anna, &sara] {
+            one.finds(&gid, "voto", |m| m.id == poll.id && m.poll.iter().any(|o| o.name == "Monti" && o.votes == 1)).await;
+        }
+
+        // La risposta è una sola: cambiando idea la prima sparisce.
+        luca.act(Action::Vote { chat: gid.clone(), id: poll.id.clone(), options: vec!["Mare".into(), "Monti".into()] });
+        sara.finds(&gid, "voto cambiato", |m| m.id == poll.id && m.poll.iter().map(|o| o.votes).eq([1, 0])).await;
+
+        // Chi si ricollega ritrova il gruppo e continua a leggere e a scrivere.
+        luca.off().await;
+        luca.on().await;
+        luca.write(&gid, "eccomi di nuovo");
+        sara.reads(&gid, "eccomi di nuovo").await;
+        sara.write(&gid, "bene");
+        luca.reads(&gid, "bene").await;
+
+        // Chi blocca qualcuno non gli dà più la chiave e non ne legge i messaggi; gli altri continuano.
+        anna.act(Action::Block { chat: sara.me.clone(), on: true });
+        wait("Sara bloccata", || anna.hub.live(&anna.account, &sara.me).blocked.then_some(())).await;
+        anna.write(&gid, "solo per Luca");
+        luca.reads(&gid, "solo per Luca").await;
+        sara.write(&gid, "mi leggi?");
+        luca.reads(&gid, "mi leggi?").await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let has = |one: &Someone, text: &str| one.hub.store.messages(&one.account, &gid, 100).unwrap().iter().any(|m| m.text == text);
+        assert!(!has(&sara, "solo per Luca") && !has(&anna, "mi leggi?"));
+        anna.act(Action::Block { chat: sara.me.clone(), on: false });
+        wait("Sara sbloccata", || (!anna.hub.live(&anna.account, &sara.me).blocked).then_some(())).await;
+        anna.write(&gid, "di nuovo tutti");
+        sara.reads(&gid, "di nuovo tutti").await;
+        sara.write(&gid, "eccomi");
+        anna.reads(&gid, "eccomi").await;
+
+        // I ruoli, e chi viene tolto non legge più.
+        anna.act(Action::SetAdmin { chat: gid.clone(), id: luca.me.clone(), on: true });
+        wait("Luca amministra", || luca.hub.live(&luca.account, &gid).group.filter(|g| g.i_am_admin)).await;
+        luca.act(Action::RemoveMember { chat: gid.clone(), id: sara.me.clone() });
+        for one in [&anna, &luca] {
+            people(one, 2).await;
+        }
+        wait("Sara è fuori", || sara.hub.live(&sara.account, &gid).group.is_none().then_some(())).await;
+        anna.write(&gid, "siamo in due");
+        luca.reads(&gid, "siamo in due").await;
+        assert!(sara.hub.store.messages(&sara.account, &gid, 100).unwrap().iter().all(|m| m.text != "siamo in due"));
+
+        // E può essere invitata di nuovo.
+        anna.act(Action::AddMembers { chat: gid.clone(), people: vec![sara.me.clone()] });
+        sara.becomes(&gid, role::TACITUS_INVITE).await;
+        sara.act(Action::Respond { chat: gid.clone(), accept: true });
+        people(&sara, 3).await;
+        anna.write(&gid, "bentornata");
+        sara.reads(&gid, "bentornata").await;
+
+        luca.act(Action::Leave { chat: gid.clone() });
+        people(&anna, 2).await;
+        anna.act(Action::Leave { chat: gid.clone() });
+        wait("gruppo chiuso", || sara.hub.live(&sara.account, &gid).group.is_none().then_some(())).await;
+    });
+}
+
+/// Solo il primo passo, senza presentarsi: PIUMA_TACITUS_RETE=tacitus.example.com
+#[test]
+#[ignore = "usa la rete"]
+fn un_server_vero_risponde() {
+    play(async {
+        let server = server_address(&std::env::var("PIUMA_TACITUS_RETE").unwrap()).unwrap();
+        let (_, challenge) = dial(&server).await.unwrap();
+        assert_eq!(decode(&challenge["nonce"]).unwrap().len(), 32);
+    });
+}

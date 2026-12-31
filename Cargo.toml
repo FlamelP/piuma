@@ -1,8 +1,8 @@
 [package]
 name = "piuma"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
-description = "Lightweight native desktop client for multiple WhatsApp and Telegram accounts"
+description = "Lightweight native desktop client for multiple WhatsApp, Telegram and Tacitus accounts"
 license = "MIT"
 publish = false
 
@@ -38,6 +38,13 @@ tiny_http = { version = "0.12.0", default-features = false }
 hmac = "0.13"
 form_urlencoded = "1"
 getrandom = "0.4"
+# Tacitus: la cifratura è quella ufficiale, senza le parti per il browser.
+tacitus-protocol = { git = "https://github.com/ethos-adamas/tacitus", rev = "4c7ce4a4091d86bf168dded33c6168351d0cf984", default-features = false, features = ["client-crypto"] }
+tokio-websockets = { version = "0.13", features = ["client", "rustls-webpki-roots", "getrandom", "ring"] }
+# La stessa versione che usano gli altri: qui serve solo a dire quale cifratura adoperare.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+aes-gcm = "0.11"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

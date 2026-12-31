@@ -337,6 +337,11 @@ impl App {
                 let hint = if hint.is_empty() { t!("La password della verifica in due passaggi", "Your two-step verification password").into() } else { tf!("Suggerimento: {hint}", "Hint: {hint}") };
                 self.ask(ui, account, t!("Password di Telegram", "Telegram password"), &hint, true);
             }
+            Some(Status::NeedServer) => self.ask(ui, account, t!("Server Tacitus", "Tacitus server"), t!("L'indirizzo del server su cui vuoi scrivere", "The address of the server you want to use"), false),
+            Some(Status::NeedName) => {
+                self.ask(ui, account, t!("Nome utente", "Username"), t!("Da 3 a 24 lettere minuscole, numeri o _", "3 to 24 lowercase letters, numbers or _"), false);
+                ui.weak(t!("Nasce un'identità nuova, solo su questo computer: se togli l'account da Piuma non si recupera. Se usi già Tacitus nel browser, quella resta separata.", "This creates a new identity, only on this computer: if you remove the account from Piuma it can't be recovered. If you already use Tacitus in a browser, that one stays separate."));
+            }
             Some(Status::LoggedOut) => {
                 ui.label(bold(tf!("{} è scollegato", "{} is disconnected", account.label), 22.0));
                 ui.label(t!("L'hai scollegato dal telefono o da qui. Le chat già scaricate restano sul Mac.", "You disconnected it from your phone or from here. Chats already downloaded stay on this Mac."));
@@ -496,6 +501,19 @@ impl App {
         });
         self.cover_picker(ui, account);
 
+        if account.network == Network::Tacitus
+            && let Some(id) = self.hub.store.setting(&format!("me {}", account.id))
+        {
+            heading(ui, t!("Il tuo ID Tacitus", "Your Tacitus ID"));
+            ui.label(t!("Dallo a chi vuole scriverti.", "Give it to anyone who wants to message you."));
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(bold(&id, 15.0)).selectable(true));
+                if ui.button(t!("Copia", "Copy")).clicked() {
+                    ui.ctx().copy_text(id.clone());
+                    self.say(t!("ID copiato", "ID copied").into());
+                }
+            });
+        }
         if account.network == Network::WhatsApp {
             heading(ui, t!("Il tuo profilo", "Your profile"));
             let cover = self.cover(&account.id);
@@ -759,7 +777,11 @@ impl App {
             }
             return;
         }
-        ui.label(tf!("Tolgo {} e cancello da questo computer le sue chat e i suoi file. Sul telefono non cambia nulla.", "This removes {} and deletes its chats and files from this computer. Nothing changes on your phone.", account.label));
+        if account.network == Network::Tacitus {
+            ui.label(t!("Se lo togli perdi questa identità Tacitus per sempre: non ce n'è una copia altrove. Spariscono anche le chat e i file su questo computer.", "Removing it deletes this Tacitus identity for good: there's no copy anywhere else. Its chats and files on this computer go too."));
+        } else {
+            ui.label(tf!("Tolgo {} e cancello da questo computer le sue chat e i suoi file. Sul telefono non cambia nulla.", "This removes {} and deletes its chats and files from this computer. Nothing changes on your phone.", account.label));
+        }
         ui.horizontal(|ui| {
             let button = egui::Button::new(bold(t!("Togli l'account", "Remove account"), 13.0).color(Color32::WHITE)).fill(Color32::from_rgb(0xB4, 0x23, 0x18));
             if ui.add(button).clicked() {

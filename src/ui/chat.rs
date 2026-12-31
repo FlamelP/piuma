@@ -20,7 +20,7 @@ use crate::audio::{Player, Recorder};
 use crate::hub::{EVERYONE, Live, Member};
 use crate::clip::Clip;
 use crate::whatsapp::LinkCard;
-use crate::store::{ChatRow, Kind, Msg, Network, Reaction, Reader, delivery, once};
+use crate::store::{ChatRow, Kind, Msg, Network, Reaction, Reader, delivery, once, role};
 
 /// "sta scrivendo…", finché l'avviso è recente.
 pub fn typing(live: &Live, group: bool) -> Option<String> {
@@ -249,6 +249,10 @@ impl App {
         if self.messages.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(ui.available_height() * 0.4);
+                // Finché una richiesta è in sospeso non si può scrivere.
+                if matches!(chat.role, role::TACITUS_REQUEST | role::TACITUS_INVITE | role::TACITUS_WAITING) {
+                    return;
+                }
                 ui.weak(t!("Nessun messaggio. Scrivi il primo qui sotto.", "No messages. Write the first one below."));
             });
             return;
@@ -1788,6 +1792,22 @@ impl App {
             });
             return;
         }
+        if matches!(chat.role, role::TACITUS_REQUEST | role::TACITUS_INVITE) {
+            ui.horizontal(|ui| {
+                let note = if chat.role == role::TACITUS_INVITE { t!("Ti invita in questo gruppo.", "You're invited to this group.") } else { t!("Chiede di poterti scrivere.", "Wants to chat with you.") };
+                ui.label(note);
+                for (text, accept) in [(t!("Accetta", "Accept"), true), (t!("Rifiuta", "Decline"), false)] {
+                    if if accept { super::theme::primary(ui, text, cover, true) } else { plain(ui, text) } {
+                        self.act(&chat.account, Action::Respond { chat: chat.id.clone(), accept });
+                    }
+                }
+            });
+            return;
+        }
+        if chat.role == role::TACITUS_WAITING {
+            ui.label(t!("Richiesta inviata: potrai scrivere quando verrà accettata.", "Request sent: you can write once it's accepted."));
+            return;
+        }
         if chat.visiting && (chat.is_channel() || chat.is_group()) {
             ui.horizontal(|ui| {
                 let (note, join) = if chat.is_channel() {
@@ -1881,15 +1901,16 @@ impl App {
                     self.pick(true);
                     ui.close();
                 }
-                // Contatti e sondaggi per ora solo su WhatsApp.
-                if !whatsapp {
+                // Contatti e sondaggi su Telegram per ora non si mandano.
+                if chat.network == Network::Telegram {
                     return;
                 }
                 if ui.button(t!("Contatto", "Contact")).clicked() {
                     self.show_panel(Panel::Contact);
                     ui.close();
                 }
-                if ui.button(t!("Sondaggio", "Poll")).clicked() {
+                // Tacitus ha i sondaggi solo nei gruppi.
+                if (whatsapp || chat.is_group()) && ui.button(t!("Sondaggio", "Poll")).clicked() {
                     self.show_panel(Panel::Poll);
                     ui.close();
                 }
@@ -2116,7 +2137,8 @@ impl App {
             let mut quote = self.reply.take().map(|m| m.id);
             // "@all" vale anche scritto a mano, senza passare dall'elenco.
             let telegram = chat.network == Network::Telegram;
-            let allowed = chat.is_group() && !telegram && self.hub.live(&chat.account, &chat.id).group.is_some_and(|g| g.can_call_everyone());
+            let tacitus = chat.network == Network::Tacitus;
+            let allowed = chat.is_group() && chat.network == Network::WhatsApp && self.hub.live(&chat.account, &chat.id).group.is_some_and(|g| g.can_call_everyone());
             if allowed && !self.mentions.iter().any(|(_, id)| id == EVERYONE) {
                 self.mentions.push((EVERYONE.into(), EVERYONE.into()));
             }
@@ -2125,6 +2147,12 @@ impl App {
                 let mut tagged: Vec<_> = tagged.into_iter().filter(|(name, _)| text.contains(&format!("@{name}"))).collect();
                 tagged.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
                 (text, tagged.iter().map(|(name, id)| format!("{name}\u{1f}{id}")).collect())
+            } else if tacitus {
+                // Qui il nome resta scritto com'è.
+                let mut found: Vec<String> = tagged.into_iter().filter(|(name, _)| text.contains(&format!("@{name}"))).map(|(_, id)| id).collect();
+                found.sort();
+                found.dedup();
+                (text, found)
             } else {
                 address(text, &tagged)
             };
@@ -2383,7 +2411,10 @@ fn message_menu(ui: &mut Ui, chat: &ChatRow, msg: &Msg, wishes: &mut Vec<Wish>) 
     if msg.once == 0 && whatsapp {
         item(ui, if msg.starred { t!("Togli dagli importanti", "Unstar") } else { t!("Segna come importante", "Star") }, Wish::Act(Action::Star { chat: to(), id: id(), on: !msg.starred }));
     }
-    item(ui, if whatsapp { t!("Fissa nella chat per 7 giorni", "Pin in chat for 7 days") } else { t!("Fissa nella chat", "Pin in chat") }, Wish::Act(Action::PinMessage { chat: to(), id: id() }));
+    let tacitus = chat.network == Network::Tacitus;
+    if !tacitus {
+        item(ui, if whatsapp { t!("Fissa nella chat per 7 giorni", "Pin in chat for 7 days") } else { t!("Fissa nella chat", "Pin in chat") }, Wish::Act(Action::PinMessage { chat: to(), id: id() }));
+    }
     if msg.kind.has_file() && msg.once == 0 {
         item(ui, t!("Salva in Download", "Save to Downloads"), Wish::Save(msg.clone()));
         if msg.kind == Kind::Image && !msg.file.is_empty() {
@@ -2413,7 +2444,7 @@ fn message_menu(ui: &mut Ui, chat: &ChatRow, msg: &Msg, wishes: &mut Vec<Wish>) 
     }
     ui.separator();
     item(ui, t!("Elimina per me", "Delete for me"), Wish::Act(Action::DeleteForMe { chat: to(), id: id() }));
-    if msg.from_me && msg.status >= delivery::SENT {
+    if msg.from_me && msg.status >= delivery::SENT && !tacitus {
         // Il sottomenu fa da conferma: per tutti non si torna indietro.
         ui.menu_button(t!("Elimina per tutti", "Delete for everyone"), |ui| {
             if ui.button(RichText::new(t!("Sì, elimina per tutti", "Yes, delete for everyone")).color(Theme::of(ui).danger)).clicked() {

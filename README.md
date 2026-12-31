@@ -2,7 +2,7 @@
 
 # Piuma
 
-A lightweight desktop app for macOS, Windows and Linux that keeps several WhatsApp and Telegram accounts in one window. Written in Rust, with no web view inside.
+A lightweight desktop app for macOS, Windows and Linux that keeps several WhatsApp, Telegram and Tacitus accounts in one window. Written in Rust, with no web view inside.
 
 [Leggi in italiano](README.it.md)
 
@@ -12,7 +12,7 @@ A lightweight desktop app for macOS, Windows and Linux that keeps several WhatsA
 
 ## What it does
 
-- Several WhatsApp and Telegram accounts at once, each with its own colour, so you always know which one you're writing from
+- Several WhatsApp, Telegram and [Tacitus](https://github.com/ethos-adamas/tacitus) accounts at once, each with its own colour, so you always know which one you're writing from
 - Sign in to both by scanning a QR code
 - Reconnects by itself after sleep or a lost connection, and fetches the messages you missed
 - Messages written offline wait and go out by themselves when you're back online. After a day, or if they're rejected, you decide whether to try again
@@ -100,9 +100,11 @@ cargo run --release -- --demo
 
 Keep the key to yourself: it's tied to your Telegram account.
 
+**Tacitus:** press +, choose Tacitus, confirm the server address and pick a username. Your Tacitus ID is then in the account's settings: give it to people who want to write to you, or paste theirs into a new chat. Your identity exists only on this computer, in Piuma's own archive: if you remove the account or lose the computer, it can't be recovered.
+
 ## Your data
 
-Piuma talks directly to WhatsApp and Telegram. There's no Piuma server, no account and no analytics. Chats, session keys and downloaded files stay on your computer, in a folder for your user only:
+Piuma talks directly to WhatsApp, Telegram and the Tacitus server you choose. There's no Piuma server, no account and no analytics. Chats, session keys and downloaded files stay on your computer, in a folder for your user only:
 
 - macOS: `~/Library/Application Support/Piuma`
 - Windows: `%APPDATA%\Piuma`
@@ -130,7 +132,8 @@ Other sites are contacted only for these features:
 
 ## Not there yet
 
-- Telegram calls
+- Telegram and Tacitus calls
+- Using one Tacitus identity on more than one device
 - WhatsApp group calls on accounts where WhatsApp hasn't enabled them for computers
 - Telegram Premium's custom emoji in reactions: ✨ appears in their place
 - Signed and notarised builds
@@ -149,3 +152,5 @@ Code comments and test names are in Italian. Interface text lives next to its tr
 ## Licence
 
 [MIT](LICENSE). WhatsApp and Telegram are trademarks of their owners.
+
+Tacitus support uses the [Tacitus](https://github.com/ethos-adamas/tacitus) protocol library, included with its author's permission. It belongs to its author and isn't covered by the MIT licence.

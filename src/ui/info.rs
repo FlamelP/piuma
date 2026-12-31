@@ -34,7 +34,8 @@ impl App {
     pub(super) fn info(&mut self, ui: &mut Ui, chat: &ChatRow) {
         let live = self.hub.live(&chat.account, &chat.id);
         let whatsapp = chat.network == Network::WhatsApp;
-        let may_edit = live.group.as_ref().is_some_and(|g| g.i_am_admin || !g.only_admins_edit);
+        let tacitus = chat.network == Network::Tacitus;
+        let may_edit = !tacitus && live.group.as_ref().is_some_and(|g| g.i_am_admin || !g.only_admins_edit);
         ui.horizontal(|ui| {
             let muted = chat.muted();
             let (glyph, name) = if muted { (icon::BELL_SLASH, t!("Riattiva le notifiche", "Unmute")) } else { (icon::BELL, t!("Silenzia", "Mute")) };
@@ -64,7 +65,7 @@ impl App {
                 if !group.members.is_empty() || group.i_am_admin {
                     self.members(ui, chat, group);
                 }
-                if group.i_am_admin {
+                if group.i_am_admin && !tacitus {
                     self.permissions(ui, chat, group, whatsapp);
                 }
             } else {
@@ -72,7 +73,9 @@ impl App {
                     section(ui, "Info", None);
                     card(ui, |ui| ui.add(egui::Label::new(&live.about).wrap()));
                 }
-                self.last_seen(ui, chat, &live);
+                if !tacitus {
+                    self.last_seen(ui, chat, &live);
+                }
             }
             section(ui, t!("Sfondo", "Wallpaper"), None);
             card(ui, |ui| self.wall_picker(ui, &super::wall::key(&chat.account, &chat.id)));
@@ -100,7 +103,7 @@ impl App {
             if let Some(phone) = chat.id.strip_suffix("@s.whatsapp.net").filter(|_| !chat.title.starts_with('+')) {
                 ui.label(RichText::new(format!("+{phone}")).color(t.soft));
             }
-            let network = if chat.network == Network::WhatsApp { "WhatsApp" } else { "Telegram" };
+            let network = chat.network.name();
             ui.label(RichText::new(tf!("{network}, da {}", "{network}, from {}", self.label(&chat.account))).size(12.5).color(t.soft));
         });
         self.contact(ui, chat);
@@ -149,7 +152,12 @@ impl App {
                 let danger = Theme::of(ui).danger;
                 let risky: &[&'static str] = match (chat.is_group(), chat.is_channel(), whatsapp) {
                     _ if chat.visiting => &[],
+                    _ if matches!(chat.role, role::TACITUS_REQUEST | role::TACITUS_INVITE) => &[],
+                    _ if chat.role == role::TACITUS_WAITING => &[DELETE],
                     (true, _, true) => &[CLEAR, LEAVE],
+                    (true, ..) if chat.network == Network::Tacitus => &[CLEAR, LEAVE],
+                    _ if chat.network == Network::Tacitus && live.blocked => &[CLEAR, DELETE],
+                    _ if chat.network == Network::Tacitus => &[CLEAR, BLOCK, DELETE],
                     (true, _, false) => &[LEAVE],
                     (_, true, _) => &[UNFOLLOW],
                     (_, _, true) if live.blocked => &[CLEAR, DELETE],
@@ -175,7 +183,12 @@ impl App {
         let id = chat.id.clone();
         let whatsapp = chat.network == Network::WhatsApp;
         let (warning, action) = match text {
+            // Qui non c'è un telefono: tutto sta su questo computer.
+            CLEAR if chat.network == Network::Tacitus => (t!("Cancella tutti i messaggi da questo computer.", "Deletes every message from this computer."), Action::Clear { chat: id }),
+            DELETE if chat.network == Network::Tacitus => (t!("La chat sparisce da questo computer.", "The chat disappears from this computer."), Action::DeleteChat { chat: id }),
+            BLOCK if chat.network == Network::Tacitus => (t!("Non potrà più scriverti.", "They won't be able to message you."), Action::Block { chat: id, on: true }),
             CLEAR => (t!("Cancella tutti i messaggi, anche sul telefono.", "Deletes every message, on your phone too."), Action::Clear { chat: id }),
+            LEAVE if chat.network == Network::Tacitus => (t!("Se il gruppo l'hai creato tu, uscendo lo chiudi per tutti.", "If you own this group, leaving closes it for everyone."), Action::Leave { chat: id }),
             LEAVE => (t!("Gli altri potranno vedere che sei uscito.", "The others will be able to see that you left."), Action::Leave { chat: id }),
             UNFOLLOW if whatsapp => (t!("Non segui più il canale.", "You'll stop following the channel."), Action::LeaveChannel { chat: id }),
             UNFOLLOW => (t!("Non segui più il canale.", "You'll stop following the channel."), Action::Leave { chat: id }),
@@ -201,7 +214,7 @@ impl App {
     /// Salvare la persona in rubrica, o cambiarle nome.
     fn contact(&mut self, ui: &mut Ui, chat: &ChatRow) {
         let telegram = chat.network == Network::Telegram;
-        let person = if telegram { !chat.is_group() && !chat.is_channel() && chat.role != role::TELEGRAM_BOT } else { chat.id.ends_with("@s.whatsapp.net") };
+        let person = if chat.network == Network::Tacitus { chat.role == 0 } else if telegram { !chat.is_group() && !chat.is_channel() && chat.role != role::TELEGRAM_BOT } else { chat.id.ends_with("@s.whatsapp.net") };
         let me = self.hub.store.setting(&format!("me {}", chat.account)).is_some_and(|me| me == chat.id);
         if !person || me {
             return;
@@ -232,7 +245,13 @@ impl App {
             let field = TextEdit::singleline(text).hint_text(name).margin(Margin::symmetric(10, 7)).desired_width(f32::INFINITY);
             ui.add(field).widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
         }
-        ui.label(RichText::new(t!("Si salva anche sul telefono e sugli altri dispositivi collegati.", "Also saved on your phone and other linked devices.")).size(12.5).color(Theme::of(ui).soft));
+        let only_here = self.accounts.iter().any(|a| a.id == account && a.network == Network::Tacitus);
+        let note = if only_here {
+            t!("Il nome lo vedi solo tu, su questo computer.", "Only you see this name, on this computer.")
+        } else {
+            t!("Si salva anche sul telefono e sugli altri dispositivi collegati.", "Also saved on your phone and other linked devices.")
+        };
+        ui.label(RichText::new(note).size(12.5).color(Theme::of(ui).soft));
         let (mut save, mut cancel) = (false, false);
         ui.horizontal(|ui| {
             save = primary(ui, confirm, self.cover(account), !first.trim().is_empty());
@@ -381,7 +400,7 @@ impl App {
     fn members(&mut self, ui: &mut Ui, chat: &ChatRow, group: &GroupInfo) {
         let t = Theme::of(ui);
         let id = chat.id.clone();
-        let whatsapp = chat.network == Network::WhatsApp;
+        let can_add = chat.network != Network::Telegram;
         let total = group.total.max(group.members.len());
         let open = self.form.wide.contains(&"persone");
         let wanted = self.form.search.trim().to_lowercase();
@@ -399,7 +418,7 @@ impl App {
                 });
                 ui.add_space(6.0);
             }
-            if whatsapp && group.i_am_admin && wanted.is_empty() {
+            if can_add && group.i_am_admin && wanted.is_empty() {
                 let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), PERSON), Sense::click());
                 highlight(ui, rect, &response, &t);
                 ui.painter().text(pos2(rect.left() + 15.0, rect.center().y), Align2::CENTER_CENTER, icon::USER_PLUS, FontId::proportional(19.0), t.ink);

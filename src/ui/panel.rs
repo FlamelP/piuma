@@ -6,7 +6,7 @@ use egui_phosphor::regular as icon;
 use super::theme::{Theme, bold_font, check, icon_button, line, primary};
 use super::{App, Panel, local};
 use crate::actions::Action;
-use crate::store::{ChatRow, Msg, Section};
+use crate::store::{Account, ChatRow, Msg, Network, Section};
 
 impl App {
     pub(super) fn side_panel(&mut self, ui: &mut Ui) {
@@ -141,10 +141,13 @@ impl App {
 
     fn new_chat(&mut self, ui: &mut Ui) {
         let Some(account) = self.writing_account() else {
-            ui.weak(t!("Serve un account WhatsApp collegato.", "You need a connected WhatsApp account."));
+            ui.weak(t!("Serve un account WhatsApp o Tacitus collegato.", "You need a connected WhatsApp or Tacitus account."));
             return;
         };
         ui.label(tf!("Scrivi da {}", "Write from {}", account.label));
+        if account.network == Network::Tacitus {
+            return self.new_tacitus(ui, &account);
+        }
         search_field(ui, &mut self.form.search, t!("Nome o numero con prefisso", "Name or number with country code"));
         let search = self.form.search.trim().to_string();
         let digits: String = search.chars().filter(char::is_ascii_digit).collect();
@@ -185,6 +188,28 @@ impl App {
                     self.act(&account.id, Action::NewChat { phone });
                 }
             }
+        }
+    }
+
+    /// Su Tacitus si parte dall'ID: la persona deve accettare prima che ci si possa scrivere.
+    fn new_tacitus(&mut self, ui: &mut Ui, account: &Account) {
+        search_field(ui, &mut self.form.search, t!("Nome, ID o link Tacitus", "Name, Tacitus ID or link"));
+        let search = self.form.search.trim().to_string();
+        if let Some(id) = crate::tacitus::person_id(&search) {
+            if primary(ui, t!("Chiedi di scrivere", "Ask to chat"), self.cover(&account.id), true) {
+                self.act(&account.id, Action::NewChat { phone: id });
+            }
+            return;
+        }
+        if ui.button(tf!("{}  Nuovo gruppo", "{}  New group", icon::USERS)).clicked() {
+            self.show_panel(Panel::NewGroup);
+            return;
+        }
+        let people = self.hub.store.people(&account.id, &search, 200).unwrap_or_default();
+        if let Some(id) = self.people_rows(ui, &account.id, &people, &[], 0.0)
+            && let Some(chat) = self.hub.store.chat(&account.id, &id)
+        {
+            self.open_chat(chat);
         }
     }
 
