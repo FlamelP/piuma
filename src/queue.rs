@@ -116,7 +116,7 @@ fn put(store: &Store, account: &str, action: &Action) -> Result<Option<String>> 
             msg.id = if telegram(account) {
                 format!("{PLACE}{}", jiff::Timestamp::now().as_nanosecond())
             } else if tacitus(account) {
-                crate::tacitus::message_id()
+                crate::tacitus::number_for(action)
             } else {
                 let me = store.setting(&format!("me {account}")).and_then(|me| me.parse().ok());
                 whatsapp_rust::wacore::request::RequestUtils::message_id_at(me.as_ref(), now() as u64)

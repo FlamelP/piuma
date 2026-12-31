@@ -125,6 +125,14 @@ pub fn message_id() -> String {
     random::<16>().map(|bytes| encode(&bytes)).unwrap_or_default()
 }
 
+/// Il numero da dare a ciò che si sta per mandare. Quello di foto e file sta anche dentro il messaggio, in una forma sua.
+pub fn number_for(action: &Action) -> String {
+    match action {
+        Action::File { .. } | Action::Sticker { .. } | Action::NewSticker { .. } => uuid().unwrap_or_default(),
+        _ => message_id(),
+    }
+}
+
 /// Gli avvisi scritti da Piuma stanno solo qui: gli altri non saprebbero a che cosa si risponde.
 fn shared(id: &str) -> bool {
     !id.starts_with("ingresso-")
@@ -850,12 +858,14 @@ impl Line {
         let mut votes = None;
         let result = match item {
             Item::Messages(messages) => {
-                let ready: Vec<Msg> = messages
+                let mut ready: Vec<Msg> = messages
                     .into_iter()
                     .enumerate()
                     .map(|(n, mut msg)| {
                         (msg.ts, msg.sender, msg.status) = (ts, sender.into(), delivery::DELIVERED);
-                        msg.id = if n == 0 { id.into() } else { format!("{id}-{n}") };
+                        // Foto e file hanno un numero loro, scritto dentro.
+                        let first = if msg.id.is_empty() { id } else { &msg.id };
+                        msg.id = if n == 0 { first.into() } else { format!("{first}-{n}") };
                         if let Some(original) = (!msg.quote_id.is_empty()).then(|| known(&msg.quote_id)).flatten() {
                             msg.quote_sender = if original.from_me { ME.into() } else { original.sender };
                         } else if msg.quote_sender == self.me.id {
@@ -864,9 +874,9 @@ impl Line {
                         msg
                     })
                     .collect();
-                if known(id).is_none() {
-                    news = ready.first().cloned();
-                }
+                // Il numero lo sceglie chi scrive: quello di un messaggio altrui non si può riusare per cambiarlo.
+                ready.retain(|msg| known(&msg.id).is_none_or(|old| !old.from_me && old.sender == sender));
+                news = ready.first().filter(|msg| known(&msg.id).is_none()).cloned();
                 hub.store.batch(|c| {
                     advance(c)?;
                     ready.iter().enumerate().try_for_each(|(n, msg)| store::put_message(c, account, chat, msg, n == 0))
@@ -975,12 +985,12 @@ impl Line {
                 content
             }
             Action::Contact { id, .. } => json!({"type": "chat.contact", "tacitusId": id, "nickname": self.nickname(id)}),
-            Action::File { path, caption, as_document, once: false, .. } => self.upload(chat, path, caption, *as_document, false).await?,
-            Action::Sticker { file, .. } if !file.is_empty() => self.upload(chat, std::path::Path::new(file), "", false, true).await?,
+            Action::File { path, caption, as_document, once: false, .. } => self.upload(letter, path, caption, *as_document, false).await?,
+            Action::Sticker { file, .. } if !file.is_empty() => self.upload(letter, std::path::Path::new(file), "", false, true).await?,
             Action::NewSticker { path, sound: None, .. } => {
                 let path = path.clone();
                 let made = tokio::task::spawn_blocking(move || crate::sticker::make(&path, None, std::path::Path::new(""))).await??;
-                self.upload_bytes(chat, "adesivo-piuma.webp", "image/webp", Some("sticker"), "", made.image).await?
+                self.upload_bytes(letter, "adesivo-piuma.webp", "image/webp", Some("sticker"), "", made.image).await?
             }
             Action::Voice { path, seconds, waveform, .. } => self.upload_voice(path, *seconds, waveform).await?,
             _ => bail!(Refused(t!("su Tacitus questo non si può inviare", "this can't be sent on Tacitus").into())),
@@ -1173,7 +1183,7 @@ impl queue::Carrier for Line {
     async fn carry(&self, letter: &Letter) -> Result<Carried> {
         let sent = async {
             let body = self.compose(letter).await?;
-            self.deliver(&letter.chat, &letter.id, &body).await
+            self.deliver(&letter.chat, &content::envelope(&letter.id), &body).await
         };
         match sent.await {
             Ok(status) => {

@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use tacitus_protocol::DecryptedMessage;
 
-use super::{text, texts};
+use super::{encode, text, texts};
 use crate::store::{Kind, Msg, PollOption};
 
 /// Caratteri in un messaggio.
@@ -75,11 +75,12 @@ pub fn read(plain: &DecryptedMessage) -> Item {
 fn attachment(value: &Value, content: &str) -> Item {
     let caption = text(&value["caption"]);
     let raw = content.as_bytes().to_vec();
+    let id = value["id"].as_str().filter(|id| is_uuid(id)).unwrap_or_default().to_string();
     if let Some(sizes) = value["sizes"].as_array() {
         let photo = |n: usize| {
             let mut value = value.clone();
             value["index"] = json!(n);
-            Msg { kind: Kind::Image, text: if n == 0 { caption.clone() } else { String::new() }, raw: value.to_string().into_bytes(), ..Default::default() }
+            Msg { id: id.clone(), kind: Kind::Image, text: if n == 0 { caption.clone() } else { String::new() }, raw: value.to_string().into_bytes(), ..Default::default() }
         };
         return Item::Messages((0..sizes.len().min(10)).map(photo).collect());
     }
@@ -96,7 +97,7 @@ fn attachment(value: &Value, content: &str) -> Item {
         _ => Kind::Document,
     };
     let text = if kind == Kind::Document && caption.is_empty() { text(&file["name"]) } else { caption };
-    Item::Messages(vec![Msg { kind, text, raw, ..Default::default() }])
+    Item::Messages(vec![Msg { id, kind, text, raw, ..Default::default() }])
 }
 
 pub fn reply(words: &str, original: &Msg, sender: &str) -> Value {
@@ -112,8 +113,47 @@ pub fn vote(target: &str, picks: &[usize]) -> Value {
     }
 }
 
+/// I due modi in cui è scritto un numero: quello dei messaggi e, per foto e file, un UUID.
+const PLAIN: usize = 22;
+const UUID: usize = 36;
+
+pub fn is_uuid(id: &str) -> bool {
+    id.len() == UUID && id.bytes().enumerate().all(|(n, b)| if matches!(n, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
 /// Per gli altri un gruppo di foto è un messaggio solo.
 pub fn first_of_album(id: &str) -> &str {
-    // Il numero vero è lungo 22 caratteri e può contenere trattini.
-    if id.len() > 22 { id.get(..22).unwrap_or(id) } else { id }
+    if let Some(first) = id.get(..UUID).filter(|first| is_uuid(first)) {
+        return first;
+    }
+    // Il numero può contenere trattini: conta la lunghezza.
+    if id.len() > PLAIN { id.get(..PLAIN).unwrap_or(id) } else { id }
+}
+
+/// La busta vuole un numero scritto alla maniera dei messaggi: da un UUID si ricava sempre lo stesso.
+pub fn envelope(id: &str) -> String {
+    if !is_uuid(id) {
+        return id.into();
+    }
+    let digits = id.replace('-', "");
+    let bytes: Vec<u8> = (0..digits.len()).step_by(2).filter_map(|n| u8::from_str_radix(&digits[n..n + 2], 16).ok()).collect();
+    encode(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn i_numeri_di_foto_e_messaggi() {
+        let photo = "3f2b8c1e-94d7-4a60-8e15-7bd0c6a9f214";
+        let plain = "Pyy-HpTXSmCOFXvQxqnyFA";
+        assert!(is_uuid(photo) && !is_uuid(plain));
+        assert_eq!(first_of_album(&format!("{photo}-3")), photo);
+        assert_eq!(first_of_album(photo), photo);
+        assert_eq!(first_of_album(&format!("{plain}-3")), plain);
+        assert_eq!(first_of_album(plain), plain);
+        assert_eq!(envelope(plain), plain);
+        assert_eq!(envelope(photo), "PyuMHpTXSmCOFXvQxqnyFA");
+    }
 }

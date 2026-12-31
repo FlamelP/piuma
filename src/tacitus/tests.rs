@@ -133,6 +133,27 @@ async fn befriend(a: &Someone, b: &Someone) {
     b.becomes(&a.me, role::PLAIN).await;
 }
 
+/// Il numero di un messaggio lo sceglie chi lo manda: riusare quello di un altro non deve cambiarne il testo.
+#[test]
+fn nessuno_riscrive_i_messaggi_degli_altri() {
+    play(async {
+        let hub = Hub::new(Store::in_memory().unwrap(), std::env::temp_dir().join(format!("piuma-tacitus-{}", uuid().unwrap())), Default::default());
+        let account = hub.store.add_account(Network::Tacitus).unwrap().id;
+        let key = HybridSigningKey::generate().unwrap();
+        let keys = Keys { server: String::new(), nickname: "anna".into(), born: "anna".into(), p256: encode(key.p256_secret()), mldsa: encode(key.mldsa_seed()), device: wire::generate_device_id().unwrap() };
+        let (out, _kept) = mpsc::unbounded_channel();
+        let line = Line::new(&hub, &account, &Arc::new(Me::new(&keys).unwrap()), out).unwrap();
+        let says = |who: &str, words: &str| {
+            let item = Item::Messages(vec![Msg { text: words.into(), ..Default::default() }]);
+            line.store_item("gruppo", who, "stesso-numero", now_ms(), item, false, |_| Ok(())).unwrap();
+        };
+        says("bruno", "ci vediamo alle otto");
+        says("carla", "non vengo");
+        let all = hub.store.messages(&account, "gruppo", 10).unwrap();
+        assert_eq!(all.iter().map(|m| (m.sender.as_str(), m.text.as_str())).collect::<Vec<_>>(), [("bruno", "ci vediamo alle otto")]);
+    });
+}
+
 fn play(scene: impl Future<Output = ()>) {
     tokio::runtime::Builder::new_multi_thread().worker_threads(3).enable_all().build().unwrap().block_on(scene);
 }
@@ -215,6 +236,10 @@ fn foto_vocali_e_file() {
         assert_eq!(got.kind, Kind::Image);
         let picture = image::load_from_memory(&luca.opens(&anna.me, &got).await).unwrap();
         assert_eq!((picture.width(), picture.height()), (300, 200));
+        // Il numero è lo stesso scritto dentro la foto: chi usa Tacitus nel browser conosce solo quello.
+        assert!(content::is_uuid(&got.id));
+        luca.act(Action::React { chat: anna.me.clone(), id: got.id.clone(), emoji: "👍".into() });
+        anna.finds(&luca.me, "reazione alla foto", |m| m.id == got.id && m.reactions.iter().any(|r| r.emoji == "👍")).await;
 
         // Più di un blocco, per provare anche i pezzi.
         let big: Vec<u8> = (0..2_500_000_u32).map(|n| ((n * 31) >> 3) as u8).collect();

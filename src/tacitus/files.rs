@@ -10,9 +10,9 @@ use image::ImageDecoder;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{B64, Line, encode, random, text, uuid};
+use super::{B64, Line, content, encode, random, text, uuid};
 use crate::actions::{kind_of, mime};
-use crate::queue::Refused;
+use crate::queue::{Letter, Refused};
 use crate::store::Kind;
 
 /// Un pezzo cifrato, con la sua firma, pesa un mebibyte esatto.
@@ -119,13 +119,13 @@ impl Line {
     }
 
     /// Una foto parte come foto, il resto come file.
-    pub(super) async fn upload(&self, chat: &str, path: &Path, caption: &str, as_document: bool, sticker: bool) -> Result<Value> {
+    pub(super) async fn upload(&self, letter: &Letter, path: &Path, caption: &str, as_document: bool, sticker: bool) -> Result<Value> {
         let extension = extension_of(path);
         let source = path.to_path_buf();
         if !sticker && !as_document && kind_of(&extension) == Kind::Image {
             let data = tokio::task::spawn_blocking(move || photo(&source)).await??;
             let size = data.len();
-            return self.upload_blocks(chat, caption, data, |_| json!({"sizes": [size]})).await;
+            return self.upload_blocks(letter, caption, data, |_| json!({"sizes": [size]})).await;
         }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let kind = match extension.as_str() {
@@ -138,13 +138,13 @@ impl Line {
         let data = tokio::fs::read(path).await.with_context(|| tf!("file non leggibile: {}", "couldn't read the file: {}", path.display()))?;
         // Oltre i 10 MB una GIF viaggia come un file qualsiasi.
         let kind = kind.filter(|k| *k != "gif" || data.len() <= 10 * 1024 * 1024);
-        self.upload_bytes(chat, &name, plain_mime(&extension), kind, caption, data).await
+        self.upload_bytes(letter, &name, plain_mime(&extension), kind, caption, data).await
     }
 
-    pub(super) async fn upload_bytes(&self, chat: &str, name: &str, mime: &str, kind: Option<&str>, caption: &str, data: Vec<u8>) -> Result<Value> {
+    pub(super) async fn upload_bytes(&self, letter: &Letter, name: &str, mime: &str, kind: Option<&str>, caption: &str, data: Vec<u8>) -> Result<Value> {
         let name: String = name.chars().filter(|c| !c.is_control() && !"/\\".contains(*c)).take(160).collect();
         let size = data.len();
-        self.upload_blocks(chat, caption, data, |id| {
+        self.upload_blocks(letter, caption, data, |id| {
             let mut file = json!({"id": id, "name": name, "mimeType": mime, "size": size});
             if let Some(kind) = kind {
                 file["kind"] = json!(kind);
@@ -154,12 +154,12 @@ impl Line {
         .await
     }
 
-    async fn upload_blocks(&self, chat: &str, caption: &str, data: Vec<u8>, details: impl FnOnce(&str) -> Value) -> Result<Value> {
-        let largest = if self.state().groups.contains_key(chat) { LARGEST_IN_GROUPS } else { LARGEST };
+    async fn upload_blocks(&self, letter: &Letter, caption: &str, data: Vec<u8>, details: impl FnOnce(&str) -> Value) -> Result<Value> {
+        let largest = if self.state().groups.contains_key(&letter.chat) { LARGEST_IN_GROUPS } else { LARGEST };
         if data.is_empty() || data.len() > largest {
             bail!(Refused(tf!("su Tacitus qui un file può pesare al massimo {} MB", "on Tacitus a file here can be at most {} MB", largest / 1024 / 1024)));
         }
-        let id = uuid()?;
+        let id = if content::is_uuid(&letter.id) { letter.id.clone() } else { uuid()? };
         let mut blocks = Vec::new();
         for plain in data.chunks(BLOCK) {
             let sealed = seal(plain)?;
