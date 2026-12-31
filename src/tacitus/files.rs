@@ -39,7 +39,7 @@ fn seal(plain: &[u8]) -> Result<Sealed> {
 }
 
 /// Controlla che sia proprio il pezzo annunciato nel messaggio, e lo decifra.
-fn open(data: &[u8], about: &Value) -> Result<Vec<u8>> {
+pub fn open(data: &[u8], about: &Value) -> Result<Vec<u8>> {
     if encode(&Sha256::digest(data)) != text(&about["sha256"]) {
         bail!(t!("il file ricevuto è rovinato", "the received file is damaged"));
     }
@@ -98,24 +98,29 @@ fn extension_for(mime: &str, name: &str) -> String {
     if known.is_empty() { extension_of(Path::new(name)) } else { known.into() }
 }
 
+/// Una richiesta al deposito dei file. Con `body` carica, senza scarica.
+pub async fn media(method: &'static str, url: String, token: String, body: Option<Vec<u8>>, limit: usize) -> Result<Vec<u8>> {
+    let bearer = format!("Bearer {token}");
+    tokio::task::spawn_blocking(move || {
+        let agent = ureq::Agent::new_with_defaults();
+        let mut answer = match body {
+            Some(body) if method == "PUT" => agent.put(&url).header("Authorization", &bearer).content_type("application/octet-stream").send(&body[..])?,
+            Some(body) => agent.post(&url).header("Authorization", &bearer).content_type("application/octet-stream").send(&body[..])?,
+            None => agent.get(&url).header("Authorization", &bearer).call()?,
+        };
+        Ok(answer.body_mut().with_config().limit(limit as u64).read_to_vec()?)
+    })
+    .await?
+}
+
 impl Line {
-    fn media_url(&self, rest: &str) -> String {
+    pub(super) fn media_url(&self, rest: &str) -> String {
         format!("{}/ws/media/{rest}", self.me.server)
     }
 
-    /// Una richiesta al deposito dei file. Con `body` carica, senza scarica.
     async fn media(&self, method: &'static str, url: String, body: Option<Vec<u8>>, limit: usize) -> Result<Vec<u8>> {
-        let bearer = format!("Bearer {}", self.state().token);
-        tokio::task::spawn_blocking(move || {
-            let agent = ureq::Agent::new_with_defaults();
-            let mut answer = match body {
-                Some(body) if method == "PUT" => agent.put(&url).header("Authorization", &bearer).content_type("application/octet-stream").send(&body[..])?,
-                Some(body) => agent.post(&url).header("Authorization", &bearer).content_type("application/octet-stream").send(&body[..])?,
-                None => agent.get(&url).header("Authorization", &bearer).call()?,
-            };
-            Ok(answer.body_mut().with_config().limit(limit as u64).read_to_vec()?)
-        })
-        .await?
+        let token = self.state().token.clone();
+        media(method, url, token, body, limit).await
     }
 
     /// Una foto parte come foto, il resto come file.
@@ -196,41 +201,60 @@ impl Line {
     pub(super) async fn download(&self, chat: &str, id: &str) -> Result<()> {
         let store = &self.hub.store;
         let about: Value = serde_json::from_slice(&store.raw(&self.account, chat, id).unwrap_or_default()).context(t!("il file non è più disponibile", "the file is no longer available"))?;
-        let gone = || t!("il file non è più sul server", "the file is no longer on the server");
-        let (data, extension) = if about["type"] == "chat.voice" {
-            let blob = crate::actions::safe_name(&text(&about["blobId"]));
-            let sealed = self.media("GET", self.media_url(&format!("voice/{blob}")), None, LARGEST_VOICE + 1024).await.context(gone())?;
-            (open(&sealed, &about)?, extension_for(&text(&about["mimeType"]), ""))
-        } else {
-            let sizes: Vec<usize> = about["sizes"].as_array().map(|s| s.iter().filter_map(|n| n.as_u64().map(|n| n as usize)).collect()).unwrap_or_default();
-            let photo = !sizes.is_empty();
-            let nth = about["index"].as_u64().unwrap_or(0) as usize;
-            let (from, size) = if photo {
-                (sizes.iter().take(nth).sum(), *sizes.get(nth).context(gone())?)
-            } else {
-                (0, about["file"]["size"].as_u64().unwrap_or(0) as usize)
-            };
-            if size == 0 || from + size > LARGEST * 2 {
-                bail!(t!("il file ricevuto è rovinato", "the received file is damaged"));
+        let voice = about["type"] == "chat.voice";
+        let got = if voice { self.voice(&about).await } else { self.attachment(&about).await };
+        // Dopo qualche giorno il server butta i file: può averli ancora un altro dispositivo.
+        let data = match got {
+            Ok(data) => data,
+            Err(e) if voice => return Err(e),
+            Err(_) => {
+                let nth = about["index"].as_u64().unwrap_or(0) as usize;
+                self.fetch(chat, &about).await?.into_iter().nth(nth).context(gone())?
             }
-            // Di un gruppo di foto si prendono solo i pezzi di quella giusta.
-            let (first, last) = (from / BLOCK, (from + size - 1) / BLOCK);
-            let blocks = about["blocks"].as_array().context(gone())?;
-            let mut data = Vec::with_capacity(size);
-            for block in blocks.get(first..=last).context(gone())? {
-                let sha256 = crate::actions::safe_name(&text(&block["sha256"]));
-                let sealed = self.media("GET", self.media_url(&format!("attachment/{sha256}")), None, BLOCK + 1024).await.context(gone())?;
-                data.extend(open(&sealed, block)?);
-            }
-            let start = from - first * BLOCK;
-            let data = data.get(start..start + size).context(t!("il file ricevuto è rovinato", "the received file is damaged"))?.to_vec();
-            let file = &about["file"];
-            (data, if photo { "webp".into() } else { extension_for(&text(&file["mimeType"]), &text(&file["name"])) })
+        };
+        let extension = match &about["file"] {
+            _ if voice => extension_for(&text(&about["mimeType"]), ""),
+            file if file.is_object() => extension_for(&text(&file["mimeType"]), &text(&file["name"])),
+            _ => "webp".into(),
         };
         let path = self.media_file(chat, id, if extension.is_empty() { "bin" } else { &extension })?;
         tokio::fs::write(&path, data).await?;
         store.set_file(&self.account, chat, id, &path.to_string_lossy())
     }
+
+    async fn voice(&self, about: &Value) -> Result<Vec<u8>> {
+        let blob = crate::actions::safe_name(&text(&about["blobId"]));
+        let sealed = self.media("GET", self.media_url(&format!("voice/{blob}")), None, LARGEST_VOICE + 1024).await.context(gone())?;
+        open(&sealed, about)
+    }
+
+    async fn attachment(&self, about: &Value) -> Result<Vec<u8>> {
+        let blocks = about["blocks"].as_array().context(gone())?;
+        let sizes: Vec<usize> = about["sizes"].as_array().map(|s| s.iter().filter_map(|n| n.as_u64().map(|n| n as usize)).collect()).unwrap_or_default();
+        let nth = about["index"].as_u64().unwrap_or(0) as usize;
+        let (from, size) = if sizes.is_empty() {
+            (0, about["file"]["size"].as_u64().unwrap_or(0) as usize)
+        } else {
+            (sizes.iter().take(nth).sum(), *sizes.get(nth).context(gone())?)
+        };
+        if size == 0 || from + size > LARGEST * 2 {
+            bail!(t!("il file ricevuto è rovinato", "the received file is damaged"));
+        }
+        // Di un gruppo di foto si prendono solo i pezzi di quella giusta.
+        let (first, last) = (from / BLOCK, (from + size - 1) / BLOCK);
+        let mut data = Vec::with_capacity(size);
+        for block in blocks.get(first..=last).context(gone())? {
+            let sha256 = crate::actions::safe_name(&text(&block["sha256"]));
+            let sealed = self.media("GET", self.media_url(&format!("attachment/{sha256}")), None, BLOCK + 1024).await.context(gone())?;
+            data.extend(open(&sealed, block)?);
+        }
+        let start = from - first * BLOCK;
+        Ok(data.get(start..start + size).context(t!("il file ricevuto è rovinato", "the received file is damaged"))?.to_vec())
+    }
+}
+
+fn gone() -> &'static str {
+    t!("il file non è più sul server", "the file is no longer on the server")
 }
 
 #[cfg(test)]

@@ -26,6 +26,10 @@ pub enum Status {
     /// Tacitus: su quale server, e con che nome.
     NeedServer,
     NeedName,
+    /// Il proprio ID Tacitus, per entrare in un'identità che esiste già.
+    NeedId,
+    /// Il codice da approvare su un altro dispositivo.
+    Pairing(String),
     Syncing(String),
     Online,
     /// Scollegato dal telefono: serve un nuovo abbinamento.

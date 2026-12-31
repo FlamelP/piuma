@@ -2,8 +2,10 @@
 //! La cifratura è quella ufficiale di `tacitus-protocol`; qui ci sono il collegamento e la conservazione delle chiavi.
 
 mod content;
+mod devices;
 mod files;
 mod groups;
+mod pairing;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -27,6 +29,7 @@ use crate::queue::{self, Carried, Letter, Refused};
 use crate::store::{self, Kind, ME, Msg, PollOption, Store, delivery, role};
 use crate::telegram::{Command, ask};
 use content::{Body, Item};
+use devices::{Heard, News};
 
 /// Il server pubblico, già scritto nel campo: chi ne usa un altro lo cambia.
 pub const SERVER: &str = "tacitus.ethos-adamas.it";
@@ -55,6 +58,29 @@ impl std::fmt::Display for Final {
 }
 
 impl std::error::Error for Final {}
+
+/// Tolto dall'elenco dei dispositivi. Le chiavi restano finché non si sceglie di ricollegarlo: il server può sbagliare.
+#[derive(Debug)]
+struct Removed;
+
+impl std::fmt::Display for Removed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(t!("Questo dispositivo è stato rimosso da Tacitus", "This device was removed from Tacitus"))
+    }
+}
+
+impl std::error::Error for Removed {}
+
+/// Vero se l'identità è arrivata da un altro dispositivo: toglierla da qui non la cancella.
+pub fn lives_elsewhere(store: &Store, account: &str) -> bool {
+    let keys = kept(store, account, "me").ok().and_then(|mut k| k.pop()).and_then(|(_, keys)| serde_json::from_str::<Keys>(&keys).ok());
+    keys.is_some_and(|keys| !keys.pkcs8.is_empty())
+}
+
+/// Dimentica identità, contatti e sessioni, non i messaggi: poi si ricomincia dal collegamento.
+pub fn start_over(store: &Store, account: &str) -> Result<()> {
+    store.batch(|c| c.execute("DELETE FROM tacitus WHERE account=?1", [account]).map(drop))
+}
 
 /// Il no del server, con il suo codice.
 #[derive(Debug)]
@@ -185,15 +211,20 @@ struct Keys {
     p256: String,
     mldsa: String,
     device: String,
+    /// La chiave nella confezione del browser: serve per parlare con gli altri propri dispositivi. Vuota se l'identità è nata qui.
+    #[serde(default)]
+    pkcs8: String,
 }
 
 struct Me {
     server: String,
-    nickname: String,
+    /// Può cambiare da un altro dispositivo.
+    nickname: Mutex<String>,
     born: String,
     device: String,
     id: String,
     public: Vec<u8>,
+    pkcs8: Vec<u8>,
     key: HybridSigningKey,
 }
 
@@ -203,7 +234,15 @@ impl Me {
         let key = HybridSigningKey::from_parts(secret(&keys.p256)?, secret(&keys.mldsa)?)?;
         let public = key.public_key()?;
         let id = wire::format_tacitus_id(IdentityDocument::new(&keys.born, public.clone())?.id());
-        Ok(Self { server: keys.server.clone(), nickname: keys.nickname.clone(), born: keys.born.clone(), device: keys.device.clone(), id, public, key })
+        Ok(Self { server: keys.server.clone(), nickname: Mutex::new(keys.nickname.clone()), born: keys.born.clone(), device: keys.device.clone(), id, public, pkcs8: B64.decode(&keys.pkcs8)?, key })
+    }
+
+    fn nickname(&self) -> String {
+        self.nickname.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn rename(&self, nickname: &str) {
+        *self.nickname.lock().unwrap_or_else(|p| p.into_inner()) = nickname.into();
     }
 
     fn document(&self) -> Result<IdentityDocument> {
@@ -273,42 +312,76 @@ async fn dial(server: &str) -> Result<(Socket, Value)> {
     .context(t!("il server non risponde", "the server isn't answering"))?
 }
 
-/// Le chiavi dell'account. La prima volta si chiedono il server e il nome, e l'identità nasce qui.
+/// Una domanda con due strade: la risposta scritta, oppure `None` se si sceglie l'altra.
+async fn choose(hub: &Hub, account: &str, status: Status, commands: &mut mpsc::UnboundedReceiver<Command>) -> Result<Option<String>> {
+    hub.set_status(account, status);
+    loop {
+        match commands.recv().await.context(t!("accesso annullato", "sign-in cancelled"))? {
+            Command::Input(text) if !text.trim().is_empty() => return Ok(Some(text.trim().into())),
+            Command::OtherWay => return Ok(None),
+            _ => {}
+        }
+    }
+}
+
+/// Le chiavi dell'account. La prima volta si chiede il server, poi l'identità nasce qui o arriva da un altro dispositivo.
 async fn identity(hub: &Hub, account: &str, commands: &mut mpsc::UnboundedReceiver<Command>) -> Result<Me> {
     if let Some((_, keys)) = kept(&hub.store, account, "me")?.into_iter().next() {
         return Me::new(&serde_json::from_str(&keys)?);
     }
-    let server = loop {
-        let given = ask(hub, account, Status::NeedServer, commands).await?;
-        let Some(server) = server_address(&given) else {
-            hub.notify(Notice::Failed(t!("Indirizzo del server non valido", "Invalid server address").into()));
-            continue;
-        };
-        match dial(&server).await {
-            Ok(_) => break server,
-            Err(e) => hub.notify(Notice::Failed(tf!("Server non raggiungibile: {e:#}", "Couldn't reach the server: {e:#}"))),
+    let mut linking = pairing::pending(hub, account);
+    let server = match &linking {
+        Some(server) => server.clone(),
+        None => loop {
+            let given = ask(hub, account, Status::NeedServer, commands).await?;
+            let Some(server) = server_address(&given) else {
+                hub.notify(Notice::Failed(t!("Indirizzo del server non valido", "Invalid server address").into()));
+                continue;
+            };
+            match dial(&server).await {
+                Ok(_) => break server,
+                Err(e) => hub.notify(Notice::Failed(tf!("Server non raggiungibile: {e:#}", "Couldn't reach the server: {e:#}"))),
+            }
+        },
+    };
+    let keys = loop {
+        if linking.take().is_none() {
+            match choose(hub, account, Status::NeedName, commands).await? {
+                Some(name) => match wire::normalize_nickname(&name) {
+                    Ok(name) => break new_identity(server, name)?,
+                    Err(_) => {
+                        hub.notify(Notice::Failed(t!("Da 3 a 24 lettere minuscole, numeri o _", "3 to 24 lowercase letters, numbers or _").into()));
+                        continue;
+                    }
+                },
+                None => {}
+            }
+        }
+        if let Some(keys) = pairing::link(hub, account, &server, commands).await? {
+            break keys;
         }
     };
-    let nickname = loop {
-        match wire::normalize_nickname(&ask(hub, account, Status::NeedName, commands).await?) {
-            Ok(name) => break name,
-            Err(_) => hub.notify(Notice::Failed(t!("Da 3 a 24 lettere minuscole, numeri o _", "3 to 24 lowercase letters, numbers or _").into())),
-        }
-    };
+    let me = Me::new(&keys)?;
+    let packed = serde_json::to_string(&keys)?;
+    hub.store.batch(|c| {
+        keep(c, account, "me", "", &packed)?;
+        forget(c, account, "pairing", "")
+    })?;
+    hub.store.set_setting(&format!("me {account}"), &me.id)?;
+    Ok(me)
+}
+
+fn new_identity(server: String, nickname: String) -> Result<Keys> {
     let key = HybridSigningKey::generate()?;
-    let keys = Keys {
+    Ok(Keys {
         server,
         born: nickname.clone(),
         nickname,
         p256: encode(key.p256_secret()),
         mldsa: encode(key.mldsa_seed()),
         device: wire::generate_device_id()?,
-    };
-    let me = Me::new(&keys)?;
-    let packed = serde_json::to_string(&keys)?;
-    hub.store.batch(|c| keep(c, account, "me", "", &packed))?;
-    hub.store.set_setting(&format!("me {account}"), &me.id)?;
-    Ok(me)
+        pkcs8: String::new(),
+    })
 }
 
 pub async fn run(hub: Arc<Hub>, account: String, mut commands: mpsc::UnboundedReceiver<Command>) {
@@ -323,6 +396,9 @@ pub async fn run(hub: Arc<Hub>, account: String, mut commands: mpsc::UnboundedRe
         let mut reached = false;
         let Err(e) = connect(&hub, &account, &me, &mut commands, &mut pulse, &mut reached).await else { return };
         hub.forget_online(&account);
+        if e.is::<Removed>() {
+            return hub.set_status(&account, Status::LoggedOut);
+        }
         if e.is::<Final>() {
             return hub.set_status(&account, Status::Error(format!("{e:#}")));
         }
@@ -375,7 +451,7 @@ async fn connect(
                 deadline = tokio::time::Instant::now() + BEAT * 2 + ANSWER;
                 if let Some((code, why)) = message.as_close() {
                     if u16::from(code) == 4001 {
-                        bail!(Final(t!("Questo dispositivo è stato rimosso da Tacitus", "This device was removed from Tacitus").into()));
+                        bail!(Removed);
                     }
                     if why == "session replaced" {
                         bail!(Final(t!("La stessa identità è collegata altrove", "The same identity is connected elsewhere").into()));
@@ -384,6 +460,13 @@ async fn connect(
                 }
                 let Some(frame) = message.as_text().and_then(|t| serde_json::from_str::<Value>(t).ok()) else { continue };
                 line.take(&frame)?;
+                line.share_heard();
+                let (new, gone) = line.to_settle();
+                gone.iter().for_each(|gid| line.lose_group(gid));
+                for gid in new {
+                    let joining = line.clone();
+                    tasks.spawn(async move { joining.join_group(&gid).await });
+                }
                 match frame["type"].as_str() {
                     Some("auth.ready") => {
                         *reached = true;
@@ -464,6 +547,7 @@ struct State {
     /// Quando è partito l'ultimo saluto a ciascuno.
     greeted: HashMap<Place, Instant>,
     groups: HashMap<String, groups::Group>,
+    devices: devices::Devices,
     answers: HashMap<String, oneshot::Sender<Result<Value, Denied>>>,
 }
 
@@ -474,6 +558,7 @@ struct Line {
     me: Arc<Me>,
     out: mpsc::UnboundedSender<Message>,
     state: Mutex<State>,
+    heard: Mutex<Vec<Heard>>,
 }
 
 /// Il saluto a un dispositivo con cui non c'è ancora una sessione.
@@ -532,7 +617,8 @@ impl Line {
             }
         }
         state.groups = groups::load(store, account, me)?;
-        Ok(Self { hub: hub.clone(), account: account.into(), me: me.clone(), out, state: Mutex::new(state) })
+        state.devices = devices::load(store, account, me)?;
+        Ok(Self { hub: hub.clone(), account: account.into(), me: me.clone(), out, state: Mutex::new(state), heard: Mutex::default() })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -570,7 +656,7 @@ impl Line {
         let me = &self.me;
         let payload = wire::authentication_payload(&me.document()?, &decode(&challenge["nonce"])?)?;
         self.put(json!({
-            "type": "auth.respond", "nickname": me.nickname, "identity_nickname": me.born, "public_key": encode(&me.public),
+            "type": "auth.respond", "nickname": me.nickname(), "identity_nickname": me.born, "public_key": encode(&me.public),
             "signature": encode(&me.sign(&payload)?), "features": FEATURES, "device_id": me.device, "label": "Piuma", "tacitus_id": me.id,
         }));
         let state = self.state();
@@ -603,13 +689,16 @@ impl Line {
             "auth.ready" => self.welcomed(frame),
             "error" => {
                 let code = text(&frame["code"]);
-                if matches!(code.as_str(), "authentication_failed" | "identity_collision" | "device_revoked") {
+                if code == "device_revoked" {
+                    bail!(Removed);
+                }
+                if matches!(code.as_str(), "authentication_failed" | "identity_collision") {
                     bail!(Final(tf!("Il server non accetta questa identità ({code})", "The server doesn't accept this identity ({code})")));
                 }
                 eprintln!("tacitus: {code}");
             }
             _ => {
-                let done = if kind.starts_with("group.") { self.group_frame(kind, frame) } else { self.frame(kind, frame) };
+                let done = if kind.starts_with("group.") { self.group_frame(kind, frame) } else if kind.starts_with("device.") { self.device_frame(kind, frame) } else { self.frame(kind, frame) };
                 if let Err(e) = done {
                     eprintln!("tacitus: {kind}: {e:#}");
                 }
@@ -621,6 +710,12 @@ impl Line {
     fn welcomed(&self, frame: &Value) {
         let mut state = self.state();
         state.token = text(&frame["media_token"]);
+        // Chi è stato bloccato da un altro dispositivo lo è anche qui.
+        for who in texts(&frame["blocked_ids"]) {
+            if raw(&who).is_ok() && !state.blocked.contains(&who) && let Err(e) = self.shut_out(&mut state, &who, true) {
+                eprintln!("tacitus: blocco: {e:#}");
+            }
+        }
         let receipts: Vec<Value> = state
             .contacts
             .iter()
@@ -631,6 +726,7 @@ impl Line {
         for some in receipts.chunks(RECEIPTS) {
             self.tell(json!({"type": "contact.reconnect.sync", "contacts": some}));
         }
+        self.tell(json!({"type": "device.list"}));
     }
 
     fn frame(&self, kind: &str, frame: &Value) -> Result<()> {
@@ -671,12 +767,14 @@ impl Line {
                 contact.devices = texts(&frame["devices"]);
                 let known = self.hub.store.chat(account, &who);
                 // Una richiesta accettata diventa una chat vera.
-                let fresh = known.as_ref().is_none_or(|c| c.role != role::PLAIN);
+                let fresh = known.as_ref().is_none_or(|c| c.role != role::PLAIN) && !state.devices.catching_up(&self.me);
                 self.save(|c| {
                     self.keep_contact(c, &who, contact)?;
                     store::put_name(c, account, &who, &nickname, 1)?;
                     let title = (!self.hub_named(c, &who)).then_some(nickname.as_str());
-                    store::put_chat(c, account, &who, title, if fresh { now() } else { 0 }, None)?;
+                    // La richiesta contava come da leggere: accettata, anche altrove, non conta più.
+                    let settled = known.as_ref().is_some_and(|c| c.role == role::TACITUS_REQUEST).then_some(0);
+                    store::put_chat(c, account, &who, title, if fresh { now() } else { 0 }, settled)?;
                     store::put_role(c, account, &who, role::PLAIN, "")
                 });
                 let online = contact.online;
@@ -770,6 +868,7 @@ impl Line {
             self.meet(state, &who);
         }
         self.mend_groups(state);
+        self.mend_devices(state);
     }
 
     fn hello(&self, state: &mut State, place: &Place) {
@@ -884,6 +983,9 @@ impl Line {
             }
             Item::Edit { target, text } => {
                 let theirs = known(&target).is_some_and(|m| !m.from_me && m.sender == sender);
+                if theirs {
+                    self.hear(chat, &target, News::Edit);
+                }
                 hub.store.batch(|c| {
                     advance(c)?;
                     if theirs { store::edit(c, account, chat, &target, &text) } else { Ok(()) }
@@ -911,6 +1013,13 @@ impl Line {
         hub.save(account, result);
         if let Some((target, names)) = votes {
             hub.save(account, hub.store.vote(account, chat, &target, sender, &names));
+            self.hear(chat, &target, News::Vote(sender.into()));
+        }
+        if let Some(msg) = &news {
+            self.hear(chat, &msg.id, News::Message(at));
+        }
+        if let Some((target, emoji)) = &reacted {
+            self.hear(chat, target, News::Reaction(sender.into(), emoji.clone()));
         }
         if let Some(msg) = news.filter(|_| alert) {
             hub.incoming(account, chat, &msg.id, msg.ts, &hub.store.name(account, sender), &msg.summary());
@@ -919,6 +1028,23 @@ impl Line {
             hub.reacted(account, chat, &target, ts, sender, &emoji);
         }
         Ok(())
+    }
+
+    fn hear(&self, chat: &str, id: &str, news: News) {
+        self.heard.lock().unwrap_or_else(|e| e.into_inner()).push(Heard { chat: chat.into(), id: id.into(), news });
+    }
+
+    /// Per ciò che non passa dalla coda: in un gruppo appena nato si aspetta un attimo che le chiavi arrivino a chi è collegato.
+    async fn deliver_now(&self, chat: &str, id: &str, body: &Body) -> Result<i64> {
+        let until = Instant::now() + Duration::from_secs(8);
+        loop {
+            let sent = self.deliver(chat, id, body).await;
+            let early = sent.as_ref().is_err_and(|e| e.is::<NotYet>()) && Instant::now() < until && self.state().groups.get(chat).is_some_and(|g| g.someone(&self.me.id));
+            if !early {
+                return sent;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
     }
 
     /// Cifra per ogni dispositivo dell'altra persona e consegna al server. Dice se è già arrivato o se aspetta lì.
@@ -1030,7 +1156,13 @@ impl Line {
                 crate::actions::anticipate(store, account, &action)?;
             }
             Action::Open { .. } | Action::Picture { .. } | Action::Typing { .. } | Action::ShowOnline { .. } | Action::LinkPicture { .. } | Action::ReadTime { .. } | Action::Reactors { .. } => {}
-            Action::Read { chat } => store.set_unread(account, &chat, 0)?,
+            Action::Read { chat } => {
+                let news = store.chat(account, &chat).is_some_and(|c| c.unread > 0);
+                store.set_unread(account, &chat, 0)?;
+                if news {
+                    self.share_read(&chat);
+                }
+            }
             Action::Star { chat, id, on } => store.run("UPDATE messages SET starred=?4 WHERE account=?1 AND chat=?2 AND id=?3", params![account, chat, id, on])?,
             Action::DeleteForMe { chat, id } => store.forget_message(account, &chat, &id)?,
             Action::Clear { chat } => store.clear_chat(account, &chat, false)?,
@@ -1049,31 +1181,29 @@ impl Line {
                     store::put_name(c, account, &chat, &full, 2)?;
                     store::put_chat(c, account, &chat, Some(&full), 0, None)
                 })?;
+                self.share(json!({"kind": "contatto.nickname_locale", "contattoId": chat, "nicknameLocale": full, "aggiornatoIl": now_ms()}), None);
                 hub.notify(Notice::Done(tf!("{full} è tra i contatti di Piuma", "{full} is in Piuma's contacts")));
             }
             Action::Block { chat, on } => {
                 self.ask(json!({"type": if on { "contact.block" } else { "contact.unblock" }, "tacitus_id": chat})).await?;
-                {
-                    let mut state = self.state();
-                    if on { state.blocked.insert(chat.clone()); } else { state.blocked.remove(&chat); }
-                    self.reshut(&mut state);
-                }
-                store.batch(|c| if on { keep(c, account, "blocked", &chat, "") } else { forget(c, account, "blocked", &chat) })?;
-                hub.update_live(account, &chat, |live| live.blocked = on);
+                self.shut_out(&mut self.state(), &chat, on)?;
+                self.share(json!({"kind": "contatto.blocco", "contattoId": chat, "bloccato": on}), None);
             }
             Action::Info { chat } => self.info(&chat),
             Action::Edit { chat, id, text } => {
                 let content = json!({"type": "chat.edit", "targetMessageId": id, "text": text});
-                self.deliver(&chat, &message_id(), &Body::Content(content.to_string())).await?;
+                self.deliver_now(&chat, &message_id(), &Body::Content(content.to_string())).await?;
                 store.batch(|c| store::edit(c, account, &chat, &id, &text))?;
+                self.share_message(&chat, &id, None, None);
             }
             Action::React { id, .. } if !shared(&id) => bail!(t!("a questo avviso non si può reagire", "you can't react to this notice")),
             Action::React { chat, id, emoji } => {
                 let emoji = if store.own_reaction(account, &chat, &id).as_ref() == Some(&emoji) { String::new() } else { emoji };
                 let sent = if emoji.is_empty() { Value::Null } else { json!(emoji) };
                 let content = json!({"type": "chat.reaction", "targetMessageId": content::first_of_album(&id), "emoji": sent});
-                self.deliver(&chat, &message_id(), &Body::Content(content.to_string())).await?;
+                self.deliver_now(&chat, &message_id(), &Body::Content(content.to_string())).await?;
                 store.react(account, &chat, &id, ME, &emoji)?;
+                self.share_reaction(&chat, &id, &self.me.id, &emoji);
             }
             Action::Poll { chat, question, options, multiple } => {
                 if !self.state().groups.contains_key(&chat) {
@@ -1081,10 +1211,11 @@ impl Line {
                 }
                 let id = message_id();
                 let content = json!({"type": "group.poll", "question": question, "options": options, "multiple": multiple}).to_string();
-                self.deliver(&chat, &id, &Body::Content(content.clone())).await?;
+                self.deliver_now(&chat, &id, &Body::Content(content.clone())).await?;
                 let poll = options.into_iter().map(|name| PollOption { name, ..Default::default() }).collect();
-                let msg = Msg { id, ts: now(), from_me: true, sender: ME.into(), text: question, kind: Kind::Poll, status: delivery::SENT, raw: content.into_bytes(), poll, ..Default::default() };
+                let msg = Msg { id: id.clone(), ts: now(), from_me: true, sender: ME.into(), text: question, kind: Kind::Poll, status: delivery::SENT, raw: content.into_bytes(), poll, ..Default::default() };
                 store.put_message(account, &chat, &msg, false)?;
+                self.share_message(&chat, &id, None, None);
             }
             Action::Vote { chat, id, options } => {
                 let known = store.poll_options(account, &chat, &id);
@@ -1093,8 +1224,9 @@ impl Line {
                 let new = options.iter().any(|name| known.iter().any(|o| &o.name == name && !o.mine));
                 let options: Vec<String> = options.into_iter().filter(|name| several || !new || known.iter().any(|o| &o.name == name && !o.mine)).collect();
                 let picks: Vec<usize> = (0..known.len()).filter(|n| options.contains(&known[*n].name)).collect();
-                self.deliver(&chat, &message_id(), &Body::Content(content::vote(&id, &picks).to_string())).await?;
+                self.deliver_now(&chat, &message_id(), &Body::Content(content::vote(&id, &picks).to_string())).await?;
                 store.vote(account, &chat, &id, ME, &options)?;
+                self.share_message(&chat, &id, None, Some(ME));
             }
             Action::Forward { chat, id, to } => {
                 let msg = store.message(account, &chat, &id).context(t!("messaggio non trovato", "message not found"))?;
@@ -1188,6 +1320,7 @@ impl queue::Carrier for Line {
         match sent.await {
             Ok(status) => {
                 self.hub.store.advance_status(&self.account, &letter.chat, &letter.id, status)?;
+                self.share_message(&letter.chat, &letter.id, Some(now_ms()), None);
                 Ok(Carried::Sent)
             }
             // Una persona appena conosciuta può collegarsi tra un'ora: il messaggio aspetta, non fallisce.

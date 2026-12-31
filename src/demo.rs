@@ -157,7 +157,7 @@ pub fn fill(store: &Store) -> Result<()> {
 }
 
 fn poll(now: i64) -> Msg {
-    let option = |name: &str, votes, mine| PollOption { name: name.into(), votes, mine };
+    let option = |name: &str, votes, mine| PollOption { name: name.into(), votes, mine, who: Vec::new() };
     Msg {
         id: "sondaggio".into(),
         ts: now - 240,

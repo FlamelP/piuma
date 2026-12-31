@@ -31,8 +31,8 @@ use crate::store::{self, Kind, Msg, Shelf, delivery, role};
 pub enum Command {
     /// Risposta a una richiesta di accesso: numero, codice o password.
     Input(String),
-    /// Al posto del codice da inquadrare.
-    UsePhone,
+    /// L'altra strada proposta dalla schermata: il numero al posto del codice, o un'identità che esiste già al posto di una nuova.
+    OtherWay,
     OpenChat(String),
     Act(Action),
 }
@@ -290,7 +290,7 @@ async fn connect(
                     let work = Work { hub: hub.clone(), account: account.into(), client: client.clone(), peers: peers.clone() };
                     tokio::spawn(async move { work.execute(Action::Open { chat }).await });
                 },
-                Some(Command::Input(_) | Command::UsePhone) => {}
+                Some(Command::Input(_) | Command::OtherWay) => {}
                 Some(Command::Act(action)) => {
                     let work = Work { hub: hub.clone(), account: account.into(), client: client.clone(), peers: peers.clone() };
                     // Uno scaricamento lungo non deve fermare l'arrivo dei messaggi.
@@ -453,7 +453,7 @@ async fn scan(
                 () = &mut expired => break,
                 update = updates.recv() => if scanned(&update.context(t!("collegamento interrotto", "connection interrupted"))?) { break },
                 command = commands.recv() => match command.context(t!("accesso annullato", "sign-in cancelled"))? {
-                    Command::UsePhone => return Ok(Scan::Phone),
+                    Command::OtherWay => return Ok(Scan::Phone),
                     _ => {}
                 },
             }

@@ -704,13 +704,16 @@ impl App {
                 self.open = None;
                 self.messages.clear();
             }
-            "tacitus-server" | "tacitus-nome" | "tacitus-id" | "tacitus-richiesta" | "tacitus-nuova" => {
+            "tacitus-server" | "tacitus-nome" | "tacitus-collega" | "tacitus-codice" | "tacitus-tolto" | "tacitus-id" | "tacitus-richiesta" | "tacitus-nuova" => {
                 let Ok(account) = self.hub.store.add_account(Network::Tacitus) else { return };
                 let (id, who) = (account.id.clone(), "7K3QD-M2XVA-9TBRE-4HWNC-P8JZG5");
                 self.answer = if scene == "tacitus-server" { crate::tacitus::SERVER.into() } else { String::new() };
                 self.hub.set_status(&id, match scene {
                     "tacitus-server" => Status::NeedServer,
                     "tacitus-nome" => Status::NeedName,
+                    "tacitus-collega" => Status::NeedId,
+                    "tacitus-codice" => Status::Pairing(format!("tacitus-pair://v3/{}", "eyJ2IjozLCJ0YWNpdHVz".repeat(13))),
+                    "tacitus-tolto" => Status::LoggedOut,
                     _ => Status::Online,
                 });
                 let _ = self.hub.store.set_setting(&format!("me {id}"), who);

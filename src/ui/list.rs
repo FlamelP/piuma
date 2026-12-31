@@ -113,7 +113,7 @@ impl App {
         let status = self.hub.status(&account.id);
         let note = match &status {
             Some(Status::Online) => None,
-            Some(Status::Qr(_) | Status::NeedPhone | Status::NeedCode | Status::NeedPassword(_) | Status::NeedServer | Status::NeedName) => Some(t!("da collegare", "to connect")),
+            Some(Status::Qr(_) | Status::NeedPhone | Status::NeedCode | Status::NeedPassword(_) | Status::NeedServer | Status::NeedName | Status::NeedId | Status::Pairing(_)) => Some(t!("da collegare", "to connect")),
             Some(Status::Syncing(_)) => Some(t!("scarico le chat", "downloading chats")),
             Some(Status::LoggedOut) => Some(t!("scollegato", "disconnected")),
             Some(Status::Error(_)) => Some(t!("non si collega", "can't connect")),
@@ -136,7 +136,7 @@ impl App {
         }
         let blocked = matches!(
             status,
-            Some(Status::Qr(_) | Status::NeedPhone | Status::NeedCode | Status::NeedPassword(_) | Status::NeedServer | Status::NeedName | Status::LoggedOut | Status::Error(_))
+            Some(Status::Qr(_) | Status::NeedPhone | Status::NeedCode | Status::NeedPassword(_) | Status::NeedServer | Status::NeedName | Status::NeedId | Status::Pairing(_) | Status::LoggedOut | Status::Error(_))
         );
         if blocked {
             self.settings_tab(View::Account(account.id.clone()));

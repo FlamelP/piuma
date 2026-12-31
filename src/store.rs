@@ -200,6 +200,8 @@ pub struct PollOption {
     pub name: String,
     pub votes: usize,
     pub mine: bool,
+    /// Chi l'ha scelta, oltre all'utente.
+    pub who: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -757,6 +759,10 @@ impl Store {
         msg.poll
     }
 
+    pub fn votes_of(&self, account: &str, chat: &str, id: &str, voter: &str) -> Vec<String> {
+        self.read("SELECT name FROM poll_votes WHERE account=?1 AND chat=?2 AND msg=?3 AND voter=?4", [account, chat, id, voter], |r| r.get(0)).unwrap_or_default()
+    }
+
     /// Ricerca nel testo di una chat, dal più recente.
     pub fn search_messages(&self, account: &str, chat: &str, text: &str, limit: usize) -> Result<Vec<Msg>> {
         self.select_messages(
@@ -1229,9 +1235,21 @@ fn load_extras(c: &Connection, account: &str, chat: &str, msg: &mut Msg) -> rusq
                  WHERE o.account=?1 AND o.chat=?2 AND o.msg=?3 GROUP BY o.position ORDER BY o.position",
             )?
             .query_map([account, chat, &msg.id], |r| {
-                Ok(PollOption { name: r.get(0)?, votes: r.get::<_, i64>(1)? as usize, mine: r.get(2)? })
+                Ok(PollOption { name: r.get(0)?, votes: r.get::<_, i64>(1)? as usize, mine: r.get(2)?, who: Vec::new() })
             })?
             .collect::<rusqlite::Result<_>>()?;
+        let mut stmt = c.prepare_cached(
+            "SELECT v.name, v.voter, COALESCE(n.name, '') FROM poll_votes v
+             LEFT JOIN names n ON n.account=v.account AND n.id=v.voter
+             WHERE v.account=?1 AND v.chat=?2 AND v.msg=?3 AND v.voter<>'me' ORDER BY n.name, v.voter",
+        )?;
+        let mut rows = stmt.query([account, chat, &msg.id])?;
+        while let Some(r) = rows.next()? {
+            let (choice, voter, name): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            if let Some(option) = msg.poll.iter_mut().find(|o| o.name == choice) {
+                option.who.push(if name.is_empty() { fallback_title(&voter) } else { name });
+            }
+        }
     }
     Ok(())
 }
@@ -1996,6 +2014,11 @@ mod tests {
         let m = &s.messages("wa-1", CHAT, 10).unwrap()[0];
         assert_eq!(m.reactions, [Reaction { emoji: "❤".into(), count: 1, mine: true, who: vec![] }]);
         assert_eq!(m.poll.iter().map(|o| (o.votes, o.mine)).collect::<Vec<_>>(), [(0, false), (2, true)]);
+        // Un voto si legge con il nome di chi l'ha dato; se il nome non si conosce, con il numero.
+        s.put_name("wa-1", "altro", "Anna Rossi", 1).unwrap();
+        s.vote("wa-1", CHAT, "P", "393331234567@s.whatsapp.net", &["Lun".into()]).unwrap();
+        let m = s.message("wa-1", CHAT, "P").map(|_| s.poll_options("wa-1", CHAT, "P")).unwrap();
+        assert_eq!(m.iter().map(|o| o.who.join(", ")).collect::<Vec<_>>(), ["+393331234567", "Anna Rossi"]);
     }
 
     #[test]

@@ -1625,9 +1625,14 @@ impl App {
                 ui.add(egui::Label::new(bold(&msg.text, 14.5)).wrap());
                 let total: usize = msg.poll.iter().map(|o| o.votes).max().unwrap_or(0).max(1);
                 for option in &msg.poll {
-                    let (rect, response) = ui.allocate_exact_size(vec2(width, 34.0), Sense::click());
+                    let named = option.votes > 0;
+                    let (rect, response) = ui.allocate_exact_size(vec2(width, if named { 50.0 } else { 34.0 }), Sense::click());
                     if response.hovered() || response.has_focus() {
                         ui.painter().rect_filled(rect, 9.0, ink.gamma_multiply(0.07));
+                    }
+                    let voters = people(option.mine, &option.who, option.votes);
+                    if named {
+                        line(ui, &voters, rect.min + vec2(25.0, 31.0), rect.right() - 6.0, FontId::proportional(12.0), soft);
                     }
                     let glyph = if option.mine { icon::CHECK_CIRCLE } else { icon::CIRCLE };
                     let at = pos2(rect.left() + 10.0, rect.top() + 12.0);
@@ -1635,11 +1640,12 @@ impl App {
                     let votes = option.votes.to_string();
                     let count = ui.painter().text(rect.right_top() + vec2(-6.0, 4.0), egui::Align2::RIGHT_TOP, votes, bold_font(13.0), ink);
                     line(ui, &option.name, rect.min + vec2(25.0, 4.0), count.left() - 6.0, FontId::proportional(13.5), ink);
-                    let bar = Rect::from_min_max(rect.left_bottom() + vec2(25.0, -8.0), rect.right_bottom() - vec2(6.0, 4.0));
+                    let bar = Rect::from_min_max(rect.min + vec2(25.0, 26.0), pos2(rect.right() - 6.0, rect.top() + 30.0));
                     ui.painter().rect_filled(bar, 2.0, ink.gamma_multiply(0.15));
                     let done = bar.width() * option.votes as f32 / total as f32;
                     ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(done, bar.height())), 2.0, ink.gamma_multiply(0.75));
-                    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, option.mine, &option.name));
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, option.mine, format!("{}. {voters}", option.name)));
+                    response.context_menu(|ui| message_menu(ui, chat, msg, wishes));
                     if response.clicked() {
                         let options = msg
                             .poll
@@ -2358,12 +2364,16 @@ fn read_note(ui: &mut Ui, chat: &ChatRow, msg: &Msg, wishes: &mut Vec<Wish>) {
     }
 }
 
-/// "Tu, Anna Rossi, Luca Neri e altri 3".
 fn who_reacted(reaction: &Reaction) -> String {
+    people(reaction.mine, &reaction.who, reaction.count)
+}
+
+/// "Tu, Anna Rossi, Luca Neri e altri 3".
+fn people(mine: bool, who: &[String], count: usize) -> String {
     const SHOWN: usize = 12;
-    let me = reaction.mine.then_some(t!("Tu", "You"));
-    let names: Vec<&str> = me.into_iter().chain(reaction.who.iter().map(String::as_str)).take(SHOWN).collect();
-    let (named, others) = (names.join(", "), reaction.count.saturating_sub(names.len()));
+    let me = mine.then_some(t!("Tu", "You"));
+    let names: Vec<&str> = me.into_iter().chain(who.iter().map(String::as_str)).take(SHOWN).collect();
+    let (named, others) = (names.join(", "), count.saturating_sub(names.len()));
     match (names.len(), others) {
         (_, 0) => named,
         (0, 1) => t!("Una persona", "1 person").into(),
@@ -2438,6 +2448,20 @@ fn message_menu(ui: &mut Ui, chat: &ChatRow, msg: &Msg, wishes: &mut Vec<Wish>) 
                         ui.label(RichText::new(&reaction.emoji).size(16.0));
                         ui.add(egui::Label::new(who_reacted(reaction)).wrap());
                     });
+                }
+            });
+        });
+    }
+    if msg.poll.iter().any(|o| o.votes > 0) {
+        ui.menu_button(t!("Chi ha votato", "Who voted"), |ui| {
+            ui.set_max_width(280.0);
+            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                for option in msg.poll.iter().filter(|o| o.votes > 0) {
+                    ui.add(egui::Label::new(bold(&option.name, 13.0)).wrap());
+                    for name in option.mine.then_some(t!("Tu", "You")).into_iter().chain(option.who.iter().map(String::as_str)) {
+                        ui.label(name);
+                    }
+                    ui.add_space(4.0);
                 }
             });
         });

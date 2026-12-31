@@ -324,11 +324,8 @@ impl App {
                 ui.add_space(6.0);
                 qr(ui, &code);
                 ui.weak(t!("Il codice si rinnova da solo.", "The code renews itself."));
-                if telegram
-                    && ui.link(t!("Usa il numero di telefono", "Use your phone number")).clicked()
-                    && let Some(sender) = self.links.get(&account.id).and_then(|l| l.commands.as_ref())
-                {
-                    let _ = sender.send(Command::UsePhone);
+                if telegram {
+                    self.other_way(ui, account, t!("Usa il numero di telefono", "Use your phone number"));
                 }
             }
             Some(Status::NeedPhone) => self.ask(ui, account, t!("Numero di telefono", "Phone number"), t!("Con il prefisso, per esempio +39 333 1234567", "With the country code, for example +39 333 1234567"), false),
@@ -340,11 +337,32 @@ impl App {
             Some(Status::NeedServer) => self.ask(ui, account, t!("Server Tacitus", "Tacitus server"), t!("L'indirizzo del server su cui vuoi scrivere", "The address of the server you want to use"), false),
             Some(Status::NeedName) => {
                 self.ask(ui, account, t!("Nome utente", "Username"), t!("Da 3 a 24 lettere minuscole, numeri o _", "3 to 24 lowercase letters, numbers or _"), false);
-                ui.weak(t!("Nasce un'identità nuova, solo su questo computer: se togli l'account da Piuma non si recupera. Se usi già Tacitus nel browser, quella resta separata.", "This creates a new identity, only on this computer: if you remove the account from Piuma it can't be recovered. If you already use Tacitus in a browser, that one stays separate."));
+                ui.weak(t!("Nasce un'identità nuova, solo su questo computer: se togli l'account da Piuma non si recupera.", "This creates a new identity, only on this computer: if you remove the account from Piuma it can't be recovered."));
+                self.other_way(ui, account, t!("Usi già Tacitus? Collega la tua identità", "Already on Tacitus? Link your identity"));
+            }
+            Some(Status::NeedId) => {
+                self.ask(ui, account, t!("Il tuo ID Tacitus", "Your Tacitus ID"), t!("Lo trovi in Tacitus, nel browser che usi già. Puoi incollare anche il link per farti aggiungere.", "You'll find it in Tacitus, in the browser you already use. You can also paste your invite link."), false);
+                self.other_way(ui, account, t!("Crea un'identità nuova", "Create a new identity"));
+            }
+            Some(Status::Pairing(code)) => {
+                ui.label(bold(t!("Approva Piuma da Tacitus", "Approve Piuma from Tacitus"), 22.0));
+                ui.label(t!("Nel browser che usi già apri Tacitus, vai in Dispositivi e scegli Aggiungi un dispositivo. Poi incolla questo codice o inquadralo.", "In the browser you already use, open Tacitus, go to Dispositivi and choose Aggiungi un dispositivo (add a device). Then paste this code or scan it."));
+                ui.add_space(6.0);
+                qr(ui, &code);
+                if primary(ui, t!("Copia il codice", "Copy the code"), cover, true) {
+                    ui.ctx().copy_text(code.clone());
+                    self.hub.notify(crate::hub::Notice::Done(t!("Codice copiato", "Code copied").into()));
+                }
+                ui.weak(t!("Approva solo se il codice viene da qui: chi viene approvato legge e scrive al posto tuo.", "Only approve a code that comes from here: an approved device can read and write as you."));
+                self.other_way(ui, account, t!("Annulla", "Cancel"));
             }
             Some(Status::LoggedOut) => {
                 ui.label(bold(tf!("{} è scollegato", "{} is disconnected", account.label), 22.0));
-                ui.label(t!("L'hai scollegato dal telefono o da qui. Le chat già scaricate restano sul Mac.", "You disconnected it from your phone or from here. Chats already downloaded stay on this Mac."));
+                ui.label(if account.network == Network::Tacitus {
+                    t!("Piuma è stata tolta dai dispositivi di questa identità. I messaggi già arrivati restano su questo computer. Per rientrare serve un dispositivo che la usa ancora.", "Piuma was removed from this identity's devices. Messages already here stay on this computer. To get back in you need a device that still uses it.")
+                } else {
+                    t!("L'hai scollegato dal telefono o da qui. Le chat già scaricate restano sul Mac.", "You disconnected it from your phone or from here. Chats already downloaded stay on this Mac.")
+                });
                 if primary(ui, t!("Collega di nuovo", "Connect again"), cover, true) {
                     self.relink(account);
                 }
@@ -375,6 +393,9 @@ impl App {
             old.task.abort();
         }
         self.forget_keys(&account.id);
+        if account.network == Network::Tacitus && let Err(e) = crate::tacitus::start_over(&self.hub.store, &account.id) {
+            return self.hub.set_status(&account.id, Status::Error(format!("{e:#}")));
+        }
         self.hub.set_status(&account.id, Status::Connecting);
         self.start(account);
     }
@@ -385,6 +406,14 @@ impl App {
         }
         for suffix in [".db", ".db-wal", ".db-shm", ".session.json"] {
             let _ = std::fs::remove_file(self.hub.dir.join(format!("{id}{suffix}")));
+        }
+    }
+
+    fn other_way(&self, ui: &mut Ui, account: &Account, label: &str) {
+        if ui.link(label).clicked()
+            && let Some(sender) = self.links.get(&account.id).and_then(|l| l.commands.as_ref())
+        {
+            let _ = sender.send(Command::OtherWay);
         }
     }
 
@@ -777,7 +806,9 @@ impl App {
             }
             return;
         }
-        if account.network == Network::Tacitus {
+        if account.network == Network::Tacitus && crate::tacitus::lives_elsewhere(&self.hub.store, &account.id) {
+            ui.label(t!("Spariscono le chat e i file da questo computer. L'identità resta sugli altri dispositivi: da lì togli anche Piuma dall'elenco.", "Its chats and files go from this computer. The identity stays on your other devices: remove Piuma from the list there too."));
+        } else if account.network == Network::Tacitus {
             ui.label(t!("Se lo togli perdi questa identità Tacitus per sempre: non ce n'è una copia altrove. Spariscono anche le chat e i file su questo computer.", "Removing it deletes this Tacitus identity for good: there's no copy anywhere else. Its chats and files on this computer go too."));
         } else {
             ui.label(tf!("Tolgo {} e cancello da questo computer le sue chat e i suoi file. Sul telefono non cambia nulla.", "This removes {} and deletes its chats and files from this computer. Nothing changes on your phone.", account.label));

@@ -100,7 +100,7 @@ cargo run --release -- --demo
 
 Non condividere la chiave: è legata al tuo account Telegram.
 
-**Tacitus:** premi +, scegli Tacitus, conferma l'indirizzo del server e scegli un nome utente. Il tuo ID Tacitus è poi nelle impostazioni dell'account: dallo a chi vuole scriverti, oppure incolla quello di un'altra persona in una nuova chat. L'identità esiste solo su questo computer, nell'archivio di Piuma: se togli l'account o perdi il computer non si recupera.
+**Tacitus:** premi +, scegli Tacitus, conferma l'indirizzo del server e scegli un nome utente. Il tuo ID Tacitus è poi nelle impostazioni dell'account: dallo a chi vuole scriverti, oppure incolla quello di un'altra persona in una nuova chat. Se usi già Tacitus in un browser, scegli invece «Usi già Tacitus? Collega la tua identità»: Piuma mostra un codice da approvare lì, in Dispositivi, poi copia contatti, gruppi e messaggi e resta allineata con il browser. Le foto e i file vecchi si aprono quando è aperto anche il browser. Un'identità creata in Piuma esiste solo su questo computer, nell'archivio di Piuma: se togli l'account o perdi il computer non si recupera.
 
 ## I tuoi dati
 
@@ -133,7 +133,7 @@ Altri siti vengono contattati solo per queste funzioni:
 ## Cosa manca
 
 - Chiamate su Telegram e Tacitus
-- La stessa identità Tacitus su più dispositivi
+- Aggiungere altri dispositivi a un'identità Tacitus creata in Piuma
 - Chiamate di gruppo WhatsApp sugli account per cui WhatsApp non le ha attivate dai computer
 - Emoji personalizzate di Telegram Premium nelle reazioni: al loro posto compare ✨
 - Versioni firmate e autenticate

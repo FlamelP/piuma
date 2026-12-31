@@ -28,12 +28,16 @@ pub enum Item {
 }
 
 pub fn read(plain: &DecryptedMessage) -> Item {
-    let Some(content) = &plain.content else {
-        return Item::Messages(vec![Msg { text: plain.text.clone(), ..Default::default() }]);
-    };
+    match &plain.content {
+        Some(content) => understand(content),
+        None => Item::Messages(vec![Msg { text: plain.text.clone(), ..Default::default() }]),
+    }
+}
+
+pub fn understand(content: &str) -> Item {
     let Ok(value) = serde_json::from_str::<Value>(content) else { return Item::Other };
     let target = text(&value["targetMessageId"]);
-    let one = |msg: Msg| Item::Messages(vec![Msg { raw: content.clone().into_bytes(), ..msg }]);
+    let one = |msg: Msg| Item::Messages(vec![Msg { raw: content.as_bytes().to_vec(), ..msg }]);
     match value["type"].as_str().unwrap_or_default() {
         "chat.reply" => {
             let to = &value["replyTo"];

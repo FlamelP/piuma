@@ -63,6 +63,28 @@ impl Someone {
         one
     }
 
+    /// Un altro computer che chiede di entrare in un'identità che c'è già, fermo sul codice da approvare.
+    async fn waiting(id: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("piuma-tacitus-{}", uuid().unwrap()));
+        let hub = Hub::new(Store::in_memory().unwrap(), dir, Default::default());
+        let account = hub.store.add_account(Network::Tacitus).unwrap().id;
+        let (send, commands) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run(hub.clone(), account.clone(), commands));
+        let one = Self { hub, account, me: String::new(), send, task };
+        let shows = |what, like: fn(&Status) -> bool| {
+            let one = &one;
+            async move { wait(what, || one.hub.status(&one.account).filter(like).map(|_| ())).await }
+        };
+        shows("chiede il server", |s| matches!(s, Status::NeedServer)).await;
+        one.send.send(Command::Input(std::env::var("PIUMA_TACITUS").unwrap())).unwrap();
+        shows("chiede il nome", |s| matches!(s, Status::NeedName)).await;
+        one.send.send(Command::OtherWay).unwrap();
+        shows("chiede l'ID", |s| matches!(s, Status::NeedId)).await;
+        one.send.send(Command::Input(id.into())).unwrap();
+        shows("mostra il codice", |s| matches!(s, Status::Pairing(_))).await;
+        one
+    }
+
     async fn online(&self) {
         wait("in linea", || matches!(self.hub.status(&self.account), Some(Status::Online)).then_some(())).await;
     }
@@ -139,8 +161,7 @@ fn nessuno_riscrive_i_messaggi_degli_altri() {
     play(async {
         let hub = Hub::new(Store::in_memory().unwrap(), std::env::temp_dir().join(format!("piuma-tacitus-{}", uuid().unwrap())), Default::default());
         let account = hub.store.add_account(Network::Tacitus).unwrap().id;
-        let key = HybridSigningKey::generate().unwrap();
-        let keys = Keys { server: String::new(), nickname: "anna".into(), born: "anna".into(), p256: encode(key.p256_secret()), mldsa: encode(key.mldsa_seed()), device: wire::generate_device_id().unwrap() };
+        let keys = new_identity(String::new(), "anna".into()).unwrap();
         let (out, _kept) = mpsc::unbounded_channel();
         let line = Line::new(&hub, &account, &Arc::new(Me::new(&keys).unwrap()), out).unwrap();
         let says = |who: &str, words: &str| {
@@ -359,6 +380,71 @@ fn gruppi() {
         people(&anna, 2).await;
         anna.act(Action::Leave { chat: gid.clone() });
         wait("gruppo chiuso", || sara.hub.live(&sara.account, &gid).group.is_none().then_some(())).await;
+    });
+}
+
+#[test]
+#[ignore = "serve un server Tacitus di prova"]
+fn due_dispositivi() {
+    play(async {
+        let (mut anna, luca) = (Someone::new("anna").await, Someone::new("luca").await);
+        befriend(&anna, &luca).await;
+
+        // Un secondo computer entra con la stessa identità, approvato dal primo.
+        let mut casa = Someone::waiting(&anna.me).await;
+        anna.off().await;
+        pairing::tests::approve((&anna.hub, &anna.account), (&casa.hub, &casa.account)).await;
+        casa.online().await;
+        casa.me = casa.hub.store.setting(&format!("me {}", casa.account)).unwrap();
+        assert_eq!(casa.me, anna.me);
+        anna.on().await;
+        casa.becomes(&luca.me, role::PLAIN).await;
+
+        // Quello che arriva lo vedono tutti e due, quello che parte da uno compare anche nell'altro.
+        luca.write(&anna.me, "ciao a tutti e due");
+        let hello = anna.reads(&luca.me, "ciao a tutti e due").await;
+        casa.reads(&luca.me, "ciao a tutti e due").await;
+        anna.write(&luca.me, "dal primo");
+        assert!(casa.reads(&luca.me, "dal primo").await.from_me);
+        casa.write(&luca.me, "dal secondo");
+        let mine = anna.reads(&luca.me, "dal secondo").await;
+        luca.reads(&anna.me, "dal secondo").await;
+        casa.act(Action::Edit { chat: luca.me.clone(), id: mine.id.clone(), text: "dal secondo, corretto".into() });
+        assert!(anna.reads(&luca.me, "dal secondo, corretto").await.edited);
+        casa.act(Action::React { chat: luca.me.clone(), id: hello.id.clone(), emoji: "👍".into() });
+        anna.finds(&luca.me, "reazione", |m| m.id == hello.id && !m.reactions.is_empty()).await;
+
+        // Un gruppo creato su uno vale per tutti e due, e i voti si vedono con chi li ha dati.
+        casa.act(Action::CreateGroup { name: "Gita".into(), people: vec![luca.me.clone()] });
+        let named = |one: &Someone, role: i64| {
+            let (hub, account) = (one.hub.clone(), one.account.clone());
+            async move { wait("gruppo", || hub.store.chats(Some(&account), "", store::Section::Chats, 50).unwrap().into_iter().find(|c| c.title == "Gita" && c.role == role).map(|c| c.id)).await }
+        };
+        let gid = named(&luca, role::TACITUS_INVITE).await;
+        luca.act(Action::Respond { chat: gid.clone(), accept: true });
+        luca.becomes(&gid, role::TACITUS_GROUP).await;
+        anna.becomes(&gid, role::TACITUS_GROUP).await;
+        casa.act(Action::Poll { chat: gid.clone(), question: "dove?".into(), options: vec!["mare".into(), "monti".into()], multiple: false });
+        let poll = luca.reads(&gid, "dove?").await;
+        anna.finds(&gid, "sondaggio sull'altro dispositivo", |m| m.text == "dove?").await;
+        luca.act(Action::Vote { chat: gid.clone(), id: poll.id.clone(), options: vec!["mare".into()] });
+        anna.act(Action::Vote { chat: gid.clone(), id: poll.id.clone(), options: vec!["monti".into()] });
+        for one in [&anna, &casa] {
+            let seen = one.finds(&gid, "voti", |m| m.poll.len() == 2 && m.poll[0].who == ["luca"] && m.poll[1].mine).await;
+            assert_eq!(seen.poll[1].votes, 1);
+        }
+
+        // Spento uno, l'altro gli racconta tutto; anche se poi si spegne prima che il primo torni.
+        casa.off().await;
+        luca.write(&gid, "chi porta il pranzo?");
+        anna.reads(&gid, "chi porta il pranzo?").await;
+        anna.write(&luca.me, "mentre casa era spenta");
+        luca.reads(&anna.me, "mentre casa era spenta").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        anna.off().await;
+        casa.on().await;
+        assert!(casa.reads(&luca.me, "mentre casa era spenta").await.from_me);
+        casa.reads(&gid, "chi porta il pranzo?").await;
     });
 }
 

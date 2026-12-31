@@ -44,8 +44,8 @@ impl Doc {
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-struct Person {
-    nickname: String,
+pub struct Person {
+    pub nickname: String,
     epoch: u64,
     #[serde(skip)]
     online: bool,
@@ -73,7 +73,7 @@ pub struct Group {
     signature: String,
     /// Falso finché è solo un invito.
     pub active: bool,
-    members: BTreeMap<String, Person>,
+    pub members: BTreeMap<String, Person>,
     revoked: HashMap<String, u64>,
     /// L'ultimo ingresso di ciascuno: il successivo deve avere un numero più alto.
     epochs: HashMap<String, u64>,
@@ -186,6 +186,10 @@ impl Group {
         places
     }
 
+    pub fn someone(&self, me: &str) -> bool {
+        !self.online(me).is_empty()
+    }
+
     fn revoke(&mut self, target: &str, epoch: u64) {
         let last = self.revoked.entry(target.into()).or_default();
         *last = epoch.max(*last);
@@ -282,20 +286,88 @@ impl Line {
 
     /// A ogni collegamento bisogna ripresentarsi nei propri gruppi.
     pub(super) async fn join_groups(&self) {
-        let frames: Vec<(String, Value)> = self.state().groups.iter().filter(|(_, g)| g.active).map(|(gid, g)| (gid.clone(), g.join_frame(gid))).collect();
-        for (gid, frame) in frames {
-            match self.ask(frame).await {
-                Ok(state) => {
-                    if let Err(e) = self.settle(&gid, &state).await {
-                        eprintln!("tacitus: gruppo: {e:#}");
-                    }
-                }
-                Err(e) => match e.downcast_ref::<Denied>().map(|d| d.0.as_str()) {
-                    Some("group_dissolved" | "group_member_revoked") => self.lose_group(&gid),
-                    _ => eprintln!("tacitus: gruppo: {e:#}"),
-                },
-            }
+        let mine: Vec<String> = self.state().groups.iter().filter(|(_, g)| g.active).map(|(gid, _)| gid.clone()).collect();
+        for gid in mine {
+            self.join_group(&gid).await;
         }
+    }
+
+    pub(super) async fn join_group(&self, gid: &str) {
+        let Some(frame) = self.state().groups.get(gid).map(|g| g.join_frame(gid)) else { return };
+        match self.ask(frame).await {
+            Ok(state) => {
+                if let Err(e) = self.settle(gid, &state).await {
+                    eprintln!("tacitus: gruppo: {e:#}");
+                }
+            }
+            Err(e) => match e.downcast_ref::<Denied>().map(|d| d.0.as_str()) {
+                Some("group_dissolved" | "group_member_revoked") => self.lose_group(gid),
+                _ => eprintln!("tacitus: gruppo: {e:#}"),
+            },
+        }
+    }
+
+    /// Un gruppo di cui si fa parte su un altro dispositivo. La firma d'ingresso si controlla come per un invito.
+    pub(super) fn group_told(&self, state: &mut State, gid: &str, about: &Value) -> Result<()> {
+        let account = self.account.as_str();
+        let (name, seal) = (text(&about["nome"]), &about["certificatoMembro"]);
+        if name.is_empty() {
+            return Ok(());
+        }
+        let living = about["stato"].as_str().is_none_or(|s| s == "attivo");
+        if !living && state.groups.contains_key(gid) {
+            state.devices.lose(gid);
+        }
+        let known = state.groups.get(gid).is_some_and(|g| g.active && g.epoch >= seal["epoca"].as_u64().unwrap_or(0));
+        if known || !living || !seal.is_object() {
+            // Di un gruppo finito, o di cui arrivano solo i messaggi, resta la conversazione.
+            return self.hub.store.batch(|c| {
+                store::put_chat(c, account, gid, Some(&name), 0, None)?;
+                store::put_role(c, account, gid, role::TACITUS_GROUP, "")
+            });
+        }
+        let nickname = text(&seal["creatoreNickname"]);
+        let issuer = Doc { id: text(&about["creatoreId"]), born: seal["creatoreIdentityNickname"].as_str().unwrap_or(&nickname).into(), public_key: text(&seal["creatorePublicKey"]) };
+        let (epoch, signature) = (seal["epoca"].as_u64().unwrap_or(0), text(&seal["firma"]));
+        wire::verify_group_member(&raw(gid)?, &issuer.document()?, &raw(&self.me.id)?, epoch, &name, &B64.decode(&signature)?)?;
+        let founder = seal["fondatoreId"].as_str().unwrap_or(&issuer.id).to_string();
+        let mut group = Group { name: name.clone(), founder, issuer, issuer_nickname: nickname, epoch, signature, active: true, partial: true, ..Default::default() };
+        for (who, person) in about["membri"].as_object().into_iter().flatten() {
+            group.members.insert(who.clone(), Person { nickname: text(&person["nickname"]), epoch: person["epoca"].as_u64().unwrap_or(0), ..Default::default() });
+        }
+        self.save(|c| {
+            self.save_group(c, gid, &group)?;
+            for (who, person) in &group.members {
+                store::put_name(c, account, who, &person.nickname, 1)?;
+            }
+            store::put_chat(c, account, gid, Some(&name), about["creatoIl"].as_i64().unwrap_or(0) / 1000, None)?;
+            store::put_role(c, account, gid, role::TACITUS_GROUP, "")
+        });
+        state.groups.insert(gid.into(), group);
+        state.devices.join_later(gid);
+        Ok(())
+    }
+
+    /// Racconta agli altri dispositivi un gruppo in cui si è entrati da qui.
+    fn share_group(&self, gid: &str) {
+        let told = {
+            let state = self.state();
+            let Some(group) = state.groups.get(gid).filter(|g| g.active) else { return };
+            let members: serde_json::Map<String, Value> =
+                group.members.iter().map(|(who, p)| (who.clone(), json!({"tacitusId": who, "nickname": p.nickname, "epoca": p.epoch.max(1)}))).collect();
+            let mut seal = json!({
+                "creatoreNickname": group.issuer_nickname, "creatoreIdentityNickname": group.issuer.born, "creatorePublicKey": group.issuer.public_key,
+                "epoca": group.epoch, "firma": group.signature,
+            });
+            if group.founder != group.issuer.id {
+                seal["fondatoreId"] = json!(group.founder);
+            }
+            json!({
+                "kind": "gruppo.stato", "groupId": gid, "nome": group.name, "creatoreId": group.issuer.id, "stato": "attivo", "epocaCorrente": group.epoch_now().max(1),
+                "certificatoMembro": seal, "membri": members, "invitatiInAttesa": {}, "revoche": {}, "creatoIl": now_ms(),
+            })
+        };
+        self.share(told, None);
     }
 
     /// Dopo lo stato del gruppo, legge le espulsioni che non ci stavano: solo allora si distribuiscono chiavi.
@@ -321,7 +393,7 @@ impl Line {
     }
 
     /// Il gruppo non c'è più, o non ne faccio più parte: la chat resta da leggere.
-    fn lose_group(&self, gid: &str) {
+    pub(super) fn lose_group(&self, gid: &str) {
         self.state().groups.remove(gid);
         self.save(|c| {
             forget(c, &self.account, "group", gid)?;
@@ -490,17 +562,22 @@ impl Line {
             members.insert(who, Person { nickname: text(&entry["nickname"]), epoch, online: entry["online"] != false, devices: texts(&entry["device_ids"]) });
         }
         let before = std::mem::replace(&mut group.members, members);
-        let fresh = !std::mem::replace(&mut group.active, true);
+        group.active = true;
         group.partial = true;
+        // Un gruppo già in elenco (invito, o arrivato da un altro dispositivo) tiene la sua ora.
+        let known = self.hub.store.chat(account, gid);
+        let fresh = known.is_none();
+        let settled = known.is_some_and(|c| c.role == role::TACITUS_INVITE).then_some(0);
         self.save(|c| {
             self.save_group(c, gid, group)?;
             for (who, person) in &group.members {
                 store::put_name(c, account, who, &person.nickname, 1)?;
             }
-            store::put_chat(c, account, gid, Some(&group.name), if fresh { now() } else { 0 }, None)?;
+            store::put_chat(c, account, gid, Some(&group.name), if fresh { now() } else { 0 }, settled)?;
             store::put_role(c, account, gid, role::TACITUS_GROUP, "")
         });
-        for (who, person) in group.members.iter().filter(|(who, p)| !fresh && **who != self.me.id && before.get(*who).map(|b| b.epoch) != Some(p.epoch)) {
+        // Chi c'era già quando si entra non è un arrivo.
+        for (who, person) in group.members.iter().filter(|(who, p)| !before.is_empty() && **who != self.me.id && before.get(*who).map(|b| b.epoch) != Some(p.epoch)) {
             self.arrived(gid, group, who, person.epoch);
         }
         self.show_group(gid, group);
@@ -521,8 +598,15 @@ impl Line {
     /// Bloccare o sbloccare qualcuno cambia la chiave dei gruppi in comune.
     pub(super) fn reshut(&self, state: &mut State) {
         for (gid, group) in state.groups.iter_mut().filter(|(_, g)| g.active) {
+            let freed: Vec<String> = group.shut.difference(&state.blocked).cloned().collect();
             group.shut.clone_from(&state.blocked);
             self.spread(gid, group);
+            // Chi era bloccato non lo sa e crede valida la vecchia sessione: deve cominciare chi ha sbloccato.
+            for place in group.online(&self.me.id) {
+                if freed.contains(&place.0) && !group.keys.pairs.contains_key(&place) {
+                    self.greet_member(gid, &mut group.keys, &place);
+                }
+            }
         }
     }
 
@@ -616,7 +700,8 @@ impl Line {
                 self.hub.ring();
             }
             for place in &online {
-                let waiting = keys.greeted.get(place).is_some_and(|at| at.elapsed() < super::STALLED);
+                // Chi non deve cominciare dà all'altro il tempo di farlo: due saluti incrociati fanno perdere il primo messaggio.
+                let waiting = keys.greeted.entry(place.clone()).or_insert_with(Instant::now).elapsed() < super::STALLED;
                 if !waiting && !keys.pairs.get(place).is_some_and(|s| s.is_ready()) {
                     self.greet_member(gid, keys, place);
                 }
@@ -632,6 +717,7 @@ impl Line {
         }
         let keys = &mut group.keys;
         if frame["kind"] == "handshake" {
+            keys.greeted.insert(place.clone(), Instant::now());
             let offer = serde_json::from_str::<Value>(&body)?["type"] == "offer";
             let (reply, ready) = shake(&self.me, &mut keys.pairs, &place, &body)?;
             if offer && reply.is_some() {
@@ -745,11 +831,15 @@ impl Line {
             return self.hub.store.clear_chat(&self.account, gid, true);
         }
         if answer["type"] == "group.state" {
-            return self.settle(gid, &answer).await;
+            self.settle(gid, &answer).await?;
+            self.share_group(gid);
+            return Ok(());
         }
         let join = self.state().groups.get(gid).context(t!("il gruppo non è disponibile", "the group isn't available"))?.join_frame(gid);
         let state = self.ask(join).await?;
-        self.settle(gid, &state).await
+        self.settle(gid, &state).await?;
+        self.share_group(gid);
+        Ok(())
     }
 
     pub(super) async fn create_group(&self, name: &str, people: &[String]) -> Result<()> {
@@ -758,7 +848,7 @@ impl Line {
         let mine = raw(&self.me.id)?;
         let signature = encode(&self.me.sign(&wire::group_member_payload(&raw(&gid)?, &mine, &mine, 1, &name)?)?);
         let issuer = Doc { id: self.me.id.clone(), born: self.me.born.clone(), public_key: encode(&self.me.public) };
-        let group = Group { name, founder: self.me.id.clone(), issuer, issuer_nickname: self.me.nickname.clone(), epoch: 1, signature, ..Default::default() };
+        let group = Group { name, founder: self.me.id.clone(), issuer, issuer_nickname: self.me.nickname(), epoch: 1, signature, ..Default::default() };
         let join = group.join_frame(&gid);
         self.state().groups.insert(gid.clone(), group);
         match self.ask(join).await {
@@ -768,6 +858,7 @@ impl Line {
                 return Err(e);
             }
         }
+        self.share_group(&gid);
         self.hub.notify(Notice::Open { account: self.account.clone(), chat: gid.clone() });
         self.invite(&gid, people).await
     }
@@ -784,7 +875,7 @@ impl Line {
                 group.epochs.insert(who.clone(), epoch);
                 let payload = wire::group_member_payload(&raw(gid)?, &raw(&self.me.id)?, &raw(who)?, epoch, &group.name)?;
                 json!({
-                    "type": "group.invite.send", "group_id": gid, "group_name": group.name, "target_id": who, "creator_nickname": self.me.nickname,
+                    "type": "group.invite.send", "group_id": gid, "group_name": group.name, "target_id": who, "creator_nickname": self.me.nickname(),
                     "creator_identity_nickname": self.me.born, "creator_public_key": encode(&self.me.public),
                     "member_epoch": epoch, "member_signature": encode(&self.me.sign(&payload)?),
                 })
@@ -846,6 +937,7 @@ impl Line {
         };
         self.ask(frame).await?;
         self.lose_group(gid);
+        self.share(json!({"kind": "gruppo.rimosso", "groupId": gid, "motivo": if mine { "eliminato" } else { "rimosso" }}), None);
         Ok(())
     }
 }

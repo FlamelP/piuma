@@ -100,7 +100,7 @@ cargo run --release -- --demo
 
 Keep the key to yourself: it's tied to your Telegram account.
 
-**Tacitus:** press +, choose Tacitus, confirm the server address and pick a username. Your Tacitus ID is then in the account's settings: give it to people who want to write to you, or paste theirs into a new chat. Your identity exists only on this computer, in Piuma's own archive: if you remove the account or lose the computer, it can't be recovered.
+**Tacitus:** press +, choose Tacitus, confirm the server address and pick a username. Your Tacitus ID is then in the account's settings: give it to people who want to write to you, or paste theirs into a new chat. If you already use Tacitus in a browser, choose "Already on Tacitus? Link your identity" instead: Piuma shows a code to approve there, under Dispositivi, then copies your contacts, groups and messages and stays in step with the browser. Older photos and files open while the browser is open too. An identity created in Piuma exists only on this computer, in Piuma's own archive: if you remove the account or lose the computer, it can't be recovered.
 
 ## Your data
 
@@ -133,7 +133,7 @@ Other sites are contacted only for these features:
 ## Not there yet
 
 - Telegram and Tacitus calls
-- Using one Tacitus identity on more than one device
+- Adding other devices to a Tacitus identity created in Piuma
 - WhatsApp group calls on accounts where WhatsApp hasn't enabled them for computers
 - Telegram Premium's custom emoji in reactions: ✨ appears in their place
 - Signed and notarised builds

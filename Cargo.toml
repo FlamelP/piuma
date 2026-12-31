@@ -1,6 +1,6 @@
 [package]
 name = "piuma"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 description = "Lightweight native desktop client for multiple WhatsApp, Telegram and Tacitus accounts"
 license = "MIT"
@@ -36,6 +36,7 @@ whatsapp-rust = { version = "0.9", features = ["voip-mlow", "voip-relay-native"]
 async-channel = "2"
 tiny_http = { version = "0.12.0", default-features = false }
 hmac = "0.13"
+hkdf = "0.13"
 form_urlencoded = "1"
 getrandom = "0.4"
 # Tacitus: la cifratura è quella ufficiale, senza le parti per il browser.
