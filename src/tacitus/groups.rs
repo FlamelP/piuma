@@ -24,6 +24,26 @@ const KEYS: usize = 2;
 const ROLE_CHANGES: u64 = 128;
 /// Messaggi arrivati prima della chiave che li apre.
 const EARLY: usize = 64;
+/// Ciò che riguarda un altro messaggio non si rimanda: arriverebbe dopo cambiamenti più recenti.
+const PASSING: [&str; 4] = ["chat.edit", "chat.reaction", "group.vote", "group.vote.clear"];
+/// Dopo trenta giorni un messaggio non si rimanda più.
+const TOO_OLD: u64 = 30 * 24 * 3600 * 1000;
+
+/// Un messaggio già partito che qualcuno del gruppo non ha potuto leggere, perché non aveva ancora la chiave.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Owed {
+    id: String,
+    at: u64,
+    content: bool,
+    body: String,
+    missing: BTreeSet<String>,
+}
+
+impl Owed {
+    fn key(&self, gid: &str) -> String {
+        format!("{gid} {}", self.id)
+    }
+}
 
 /// Un'identità, come serve per controllarne le firme.
 #[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -147,6 +167,11 @@ impl Keys {
             keys.theirs.insert(place, received);
         }
         Ok(keys)
+    }
+
+    /// Le persone che hanno la mia chiave attuale su almeno un dispositivo.
+    fn reached(&self) -> BTreeSet<&str> {
+        self.given.iter().map(|p| p.0.as_str()).collect()
     }
 
     /// Tutti quelli in linea hanno la chiave, oppure si è aspettato abbastanza e almeno uno ce l'ha.
@@ -302,6 +327,7 @@ impl Line {
                 if let Err(e) = self.settle(gid, &state).await {
                     eprintln!("tacitus: gruppo: {e:#}");
                 }
+                self.repay(gid).await;
             }
             Err(e) => match e.downcast_ref::<Denied>().map(|d| d.0.as_str()) {
                 Some("group_dissolved" | "group_member_revoked") => self.lose_group(gid),
@@ -400,6 +426,7 @@ impl Line {
         self.state().groups.remove(gid);
         self.save(|c| {
             forget(c, &self.account, "group", gid)?;
+            c.execute("DELETE FROM tacitus WHERE account=?1 AND kind='owed' AND id LIKE ?2", [&self.account, &format!("{gid} %")])?;
             forget(c, &self.account, "group_keys", gid)
         });
         self.hub.update_live(&self.account, gid, |live| live.group = None);
@@ -689,6 +716,7 @@ impl Line {
             Ok(body) => {
                 self.send_pair(gid, place, "sender_key", &body);
                 keys.given.insert(place.clone());
+                self.due.lock().unwrap().insert(gid.into());
             }
             Err(e) => eprintln!("tacitus: consegna della chiave: {e}"),
         }
@@ -784,23 +812,121 @@ impl Line {
     }
 
     pub(super) async fn deliver_to_group(&self, gid: &str, id: &str, body: &Body) -> Result<i64> {
-        let packed = {
+        let at = now_ms();
+        let missing = self.send_to_group(gid, id, at, body).await?;
+        let (content, body) = match body {
+            Body::Text(text) => (false, text),
+            Body::Content(content) => (true, content),
+        };
+        if !missing.is_empty() && !(content && PASSING.iter().any(|kind| content::is(body, kind))) {
+            self.owe(gid, &Owed { id: id.into(), at, content, body: body.clone(), missing });
+            self.show_owed(gid);
+        }
+        Ok(delivery::SENT)
+    }
+
+    /// Manda al gruppo, e dice chi ne fa parte ma non ha ancora la chiave: quel messaggio non lo può leggere.
+    async fn send_to_group(&self, gid: &str, id: &str, at: u64, body: &Body) -> Result<BTreeSet<String>> {
+        let (packed, missing) = {
             let mut state = self.state();
-            let group = state.groups.get_mut(gid).filter(|g| g.active).ok_or_else(|| anyhow!(Refused(t!("non fai più parte del gruppo", "you're no longer in the group").into())))?;
+            let group = state.groups.get_mut(gid).filter(|g| g.active).ok_or_else(|| anyhow!(Refused(t!("non fai più parte del gruppo", "you're no longer in this group").into())))?;
             let online = group.online(&self.me.id);
             if group.partial || !group.keys.ready(&online) {
                 bail!(NotYet);
             }
+            let reached = group.keys.reached();
+            let missing = group.keys.peers.iter().filter(|who| !reached.contains(who.as_str())).cloned().collect();
             let mine = group.keys.mine.as_mut().context("chiave del gruppo")?;
+            let id = content::envelope(id);
             let packed = match body {
-                Body::Text(text) => mine.encrypt_with_id(text, now_ms(), id)?,
-                Body::Content(content) => mine.encrypt_content_with_id(content, now_ms(), id)?,
+                Body::Text(text) => mine.encrypt_with_id(text, at, &id)?,
+                Body::Content(content) => mine.encrypt_content_with_id(content, at, &id)?,
             };
             self.save_keys(gid, group);
-            packed
+            (packed, missing)
         };
         self.ask(json!({"type": "group.message.send", "group_id": gid, "body": packed})).await?;
-        Ok(delivery::SENT)
+        Ok(missing)
+    }
+
+    // ---- chi non ha potuto leggere ----
+
+    fn owe(&self, gid: &str, owed: &Owed) {
+        self.save(|c| keep(c, &self.account, "owed", &owed.key(gid), &serde_json::to_string(owed).unwrap_or_default()));
+    }
+
+    fn owed(&self, gid: &str) -> Vec<Owed> {
+        let rows = kept(&self.hub.store, &self.account, "owed").unwrap_or_default();
+        let mut owed: Vec<Owed> = rows.iter().filter(|(key, _)| key.starts_with(gid)).filter_map(|(_, v)| serde_json::from_str(v).ok()).collect();
+        owed.sort_by_key(|o| o.at);
+        owed
+    }
+
+    pub(super) fn take_due(&self) -> BTreeSet<String> {
+        std::mem::take(&mut self.due.lock().unwrap())
+    }
+
+    /// Rimanda i messaggi a chi ha avuto la chiave dopo che erano partiti. Il numero e l'ora restano quelli:
+    /// chi li aveva già letti li riconosce e non se ne accorge.
+    pub(super) async fn repay(&self, gid: &str) {
+        let _turn = self.repaying.lock().await;
+        for mut owed in self.owed(gid) {
+            let key = owed.key(gid);
+            let reached = {
+                let state = self.state();
+                let Some(group) = state.groups.get(gid).filter(|g| g.active && !g.partial) else { return };
+                owed.missing.retain(|who| group.members.contains_key(who));
+                group.keys.reached().iter().any(|who| owed.missing.contains(*who))
+            };
+            let old = owed.at + TOO_OLD < now_ms();
+            let body = self.again(gid, &owed).filter(|_| !old && !owed.missing.is_empty());
+            let Some(body) = body else {
+                self.save(|c| forget(c, &self.account, "owed", &key));
+                continue;
+            };
+            if !reached {
+                continue;
+            }
+            match self.send_to_group(gid, &owed.id, owed.at, &body).await {
+                Ok(still) => {
+                    owed.missing.retain(|who| still.contains(who));
+                    if owed.missing.is_empty() {
+                        self.save(|c| forget(c, &self.account, "owed", &key));
+                    } else {
+                        self.owe(gid, &owed);
+                    }
+                }
+                Err(e) => {
+                    // Si riprova tra poco: le chiavi stanno ancora girando, o il server chiede di rallentare.
+                    if e.is::<NotYet>() || e.downcast_ref::<Denied>().is_some_and(Denied::passing) {
+                        self.due.lock().unwrap().insert(gid.into());
+                    } else {
+                        eprintln!("tacitus: messaggio da rimandare: {e:#}");
+                    }
+                    break;
+                }
+            }
+        }
+        self.show_owed(gid);
+    }
+
+    /// Il messaggio com'è adesso: se nel frattempo è stato corretto parte già corretto, se non c'è più non parte.
+    fn again(&self, gid: &str, owed: &Owed) -> Option<Body> {
+        let msg = self.hub.store.message(&self.account, gid, &owed.id).filter(|m| !m.deleted)?;
+        if !owed.content {
+            return Some(Body::Text(if msg.edited { msg.text } else { owed.body.clone() }));
+        }
+        let mut content: Value = serde_json::from_str(&owed.body).ok()?;
+        if msg.edited && content["text"].is_string() {
+            content["text"] = json!(msg.text);
+        }
+        Some(Body::Content(content.to_string()))
+    }
+
+    fn show_owed(&self, gid: &str) {
+        let waiting: BTreeSet<String> = self.owed(gid).into_iter().flat_map(|o| o.missing).collect();
+        let names = waiting.iter().map(|who| self.hub.store.name(&self.account, who)).collect();
+        self.hub.update_live(&self.account, gid, |live| live.unreached = names);
     }
 
     fn show_group(&self, gid: &str, group: &Group) {

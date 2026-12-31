@@ -1788,17 +1788,27 @@ impl App {
     }
 
     /// Su Tacitus la cifratura con una persona si apre solo quando si è in linea insieme: senza dirlo, sembra un guasto.
-    fn waiting_for(&self, chat: &ChatRow, online: bool) -> Option<String> {
-        let ready = chat.network == Network::Tacitus && !online && self.hub.status(&chat.account) == Some(super::Status::Online);
-        let stuck = |m: &Msg| m.from_me && m.status == delivery::PENDING && m.ts + 3 < jiff::Timestamp::now().as_second();
-        if !ready || !self.messages.iter().any(stuck) {
+    fn waiting_for(&self, chat: &ChatRow, live: &Live) -> Option<String> {
+        if chat.network != Network::Tacitus || self.hub.status(&chat.account) != Some(super::Status::Online) {
             return None;
         }
-        Some(if chat.is_group() {
-            t!("Nessuno del gruppo è in linea. Il primo messaggio da qui parte appena sei in linea insieme a qualcuno.", "Nobody in the group is online. Your first message from here goes out as soon as you're online together with someone.").into()
-        } else {
-            tf!("{} non è in linea. Il primo messaggio da qui parte appena siete in linea insieme: tieni Piuma aperta.", "{} is offline. Your first message from here goes out as soon as you're both online: keep Piuma open.", chat.title)
-        })
+        let stuck = |m: &Msg| m.from_me && m.status == delivery::PENDING && m.ts + 3 < jiff::Timestamp::now().as_second();
+        if !live.online && self.messages.iter().any(stuck) {
+            return Some(if chat.is_group() {
+                t!("Nessuno del gruppo è in linea. Il primo messaggio da qui parte appena sei in linea insieme a qualcuno.", "Nobody in the group is online. Your first message from here goes out as soon as you're online together with someone.").into()
+            } else {
+                tf!("{} non è in linea. Il primo messaggio da qui parte appena siete in linea insieme: tieni Piuma aperta.", "{} is offline. Your first message from here goes out as soon as you're both online: keep Piuma open.", chat.title)
+            });
+        }
+        match live.unreached.as_slice() {
+            [] => None,
+            [one] => Some(tf!("{one} leggerà i messaggi scritti da qui appena siete in linea insieme.", "{one} can read your messages from here once you're both online.")),
+            [one, two] => Some(tf!("{one} e {two} leggeranno i messaggi scritti da qui appena siete in linea insieme.", "{one} and {two} can read your messages from here once you're online together.")),
+            [one, rest @ ..] => {
+                let more = rest.len();
+                Some(tf!("{one} e altre {more} persone leggeranno i messaggi scritti da qui appena siete in linea insieme.", "{one} and {more} others can read your messages from here once you're online together."))
+            }
+        }
     }
 
     fn composer(&mut self, ui: &mut Ui, chat: &ChatRow, cover: Color32) {
@@ -1855,7 +1865,7 @@ impl App {
         }
 
         ui.spacing_mut().item_spacing.y = 6.0;
-        if let Some(note) = self.waiting_for(chat, live.online) {
+        if let Some(note) = self.waiting_for(chat, &live) {
             ui.label(egui::RichText::new(note).size(13.0).color(t.soft));
         }
         let context = match (&self.editing, &self.reply) {

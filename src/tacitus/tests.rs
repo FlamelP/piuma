@@ -284,7 +284,7 @@ fn foto_vocali_e_file() {
 #[ignore = "serve un server Tacitus di prova"]
 fn gruppi() {
     play(async {
-        let (anna, mut luca, sara) = (Someone::new("anna").await, Someone::new("luca").await, Someone::new("sara").await);
+        let (anna, mut luca, mut sara) = (Someone::new("anna").await, Someone::new("luca").await, Someone::new("sara").await);
         tokio::join!(befriend(&anna, &luca), befriend(&anna, &sara));
         anna.act(Action::CreateGroup { name: "Gita".into(), people: vec![luca.me.clone(), sara.me.clone()] });
         let group = |one: &Someone, role: i64| {
@@ -338,6 +338,23 @@ fn gruppi() {
         sara.reads(&gid, "eccomi di nuovo").await;
         sara.write(&gid, "bene");
         luca.reads(&gid, "bene").await;
+
+        // Chi non aveva ancora la mia chiave si vede rimandare ciò che si è perso, corretto e una volta sola.
+        sara.off().await;
+        let keys = |one: &Someone| one.hub.store.run("DELETE FROM tacitus WHERE account=?1 AND kind='group_keys'", rusqlite::params![one.account]).unwrap();
+        luca.off().await;
+        keys(&luca);
+        luca.on().await;
+        luca.write(&gid, "chi porta le sedie?");
+        let chairs = anna.reads(&gid, "chi porta le sedie?").await;
+        wait("Sara non può leggere", || (luca.hub.live(&luca.account, &gid).unreached == ["sara"]).then_some(())).await;
+        luca.act(Action::Edit { chat: gid.clone(), id: chairs.id.clone(), text: "chi porta le sedie e il tavolo?".into() });
+        anna.reads(&gid, "chi porta le sedie e il tavolo?").await;
+        sara.on().await;
+        let late = sara.reads(&gid, "chi porta le sedie e il tavolo?").await;
+        assert_eq!((late.id, late.ts), (chairs.id.clone(), chairs.ts));
+        wait("Sara ha letto", || luca.hub.live(&luca.account, &gid).unreached.is_empty().then_some(())).await;
+        assert_eq!(anna.hub.store.messages(&anna.account, &gid, 100).unwrap().iter().filter(|m| m.id == chairs.id).count(), 1);
 
         // Chi blocca qualcuno non gli dà più la chiave e non ne legge i messaggi; gli altri continuano.
         anna.act(Action::Block { chat: sara.me.clone(), on: true });

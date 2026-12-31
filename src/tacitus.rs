@@ -7,7 +7,7 @@ mod files;
 mod groups;
 mod pairing;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -461,6 +461,10 @@ async fn connect(
                 let Some(frame) = message.as_text().and_then(|t| serde_json::from_str::<Value>(t).ok()) else { continue };
                 line.take(&frame)?;
                 line.share_heard();
+                for gid in line.take_due() {
+                    let line = line.clone();
+                    tasks.spawn(async move { line.repay(&gid).await });
+                }
                 let (new, gone) = line.to_settle();
                 gone.iter().for_each(|gid| line.lose_group(gid));
                 for gid in new {
@@ -499,7 +503,13 @@ async fn connect(
                 None => return Ok(()),
             },
             _ = beat.tick() => line.beat(),
-            _ = mending.tick() => line.mend(),
+            _ = mending.tick() => {
+                line.mend();
+                for gid in line.take_due() {
+                    let line = line.clone();
+                    tasks.spawn(async move { line.repay(&gid).await });
+                }
+            }
             woken = pulse.changed() => {
                 woken?;
                 line.beat();
@@ -559,6 +569,9 @@ struct Line {
     out: mpsc::UnboundedSender<Message>,
     state: Mutex<State>,
     heard: Mutex<Vec<Heard>>,
+    /// Gruppi in cui qualcuno ha appena avuto la chiave, e forse gli manca qualche messaggio.
+    due: Mutex<BTreeSet<String>>,
+    repaying: tokio::sync::Mutex<()>,
 }
 
 /// Il saluto a un dispositivo con cui non c'è ancora una sessione.
@@ -618,7 +631,7 @@ impl Line {
         }
         state.groups = groups::load(store, account, me)?;
         state.devices = devices::load(store, account, me)?;
-        Ok(Self { hub: hub.clone(), account: account.into(), me: me.clone(), out, state: Mutex::new(state), heard: Mutex::default() })
+        Ok(Self { hub: hub.clone(), account: account.into(), me: me.clone(), out, state: Mutex::new(state), heard: Mutex::default(), due: Mutex::default(), repaying: Default::default() })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -1061,7 +1074,7 @@ impl Line {
             }
             let (mut packed, mut saved) = (Vec::new(), Vec::new());
             for (place, session) in state.sessions.iter_mut().filter(|(p, s)| p.0 == chat && s.is_ready()) {
-                packed.push((place.clone(), seal(session, body, now_ms(), id)?));
+                packed.push((place.clone(), seal(session, body, now_ms(), &content::envelope(id))?));
                 saved.push((place_key(place), session.export_state_json()?));
             }
             // Le chiavi avanzano sul disco prima che il messaggio parta: la stessa non si usa mai due volte.
@@ -1315,7 +1328,7 @@ impl queue::Carrier for Line {
     async fn carry(&self, letter: &Letter) -> Result<Carried> {
         let sent = async {
             let body = self.compose(letter).await?;
-            self.deliver(&letter.chat, &content::envelope(&letter.id), &body).await
+            self.deliver(&letter.chat, &letter.id, &body).await
         };
         match sent.await {
             Ok(status) => {

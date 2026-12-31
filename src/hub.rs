@@ -62,6 +62,8 @@ pub struct Live {
     /// Su Telegram: è tra i contatti salvati.
     pub contact: bool,
     pub group: Option<GroupInfo>,
+    /// Su Tacitus: chi non ha ancora potuto leggere qualcosa che ho scritto da qui.
+    pub unreached: Vec<String>,
     /// Messaggi sponsorizzati da Telegram, e quando sono stati chiesti.
     pub ads: Vec<Ad>,
     pub ads_at: i64,

@@ -134,6 +134,11 @@ pub fn first_of_album(id: &str) -> &str {
     if id.len() > PLAIN { id.get(..PLAIN).unwrap_or(id) } else { id }
 }
 
+/// Vero se il contenuto è di quel tipo.
+pub fn is(content: &str, kind: &str) -> bool {
+    serde_json::from_str::<Value>(content).is_ok_and(|c| c["type"] == kind)
+}
+
 /// La busta vuole un numero scritto alla maniera dei messaggi: da un UUID si ricava sempre lo stesso.
 pub fn envelope(id: &str) -> String {
     if !is_uuid(id) {
