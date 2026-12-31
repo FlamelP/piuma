@@ -1182,6 +1182,9 @@ impl App {
         let shows = ends || msg.status <= delivery::PENDING;
         let status = (msg.from_me && shows && !msg.deleted).then_some(match msg.status {
             delivery::FAILED => (icon::WARNING, ink, t!("Non inviato", "Not sent")),
+            delivery::PENDING if chat.network == Network::Tacitus => {
+                (icon::CLOCK, soft, t!("In attesa: parte da solo appena siete in linea insieme", "Waiting: it goes out as soon as you're both online"))
+            }
             delivery::PENDING => (icon::CLOCK, soft, t!("In attesa: parte da solo appena c'è rete", "Waiting: it goes out as soon as you're online")),
             delivery::SENT => (icon::CHECK, soft, t!("Inviato", "Sent")),
             delivery::DELIVERED => (icon::CHECKS, soft, t!("Consegnato", "Delivered")),
@@ -1784,6 +1787,20 @@ impl App {
         }
     }
 
+    /// Su Tacitus la cifratura con una persona si apre solo quando si è in linea insieme: senza dirlo, sembra un guasto.
+    fn waiting_for(&self, chat: &ChatRow, online: bool) -> Option<String> {
+        let ready = chat.network == Network::Tacitus && !online && self.hub.status(&chat.account) == Some(super::Status::Online);
+        let stuck = |m: &Msg| m.from_me && m.status == delivery::PENDING && m.ts + 3 < jiff::Timestamp::now().as_second();
+        if !ready || !self.messages.iter().any(stuck) {
+            return None;
+        }
+        Some(if chat.is_group() {
+            t!("Nessuno del gruppo è in linea. Il primo messaggio da qui parte appena sei in linea insieme a qualcuno.", "Nobody in the group is online. Your first message from here goes out as soon as you're online together with someone.").into()
+        } else {
+            tf!("{} non è in linea. Il primo messaggio da qui parte appena siete in linea insieme: tieni Piuma aperta.", "{} is offline. Your first message from here goes out as soon as you're both online: keep Piuma open.", chat.title)
+        })
+    }
+
     fn composer(&mut self, ui: &mut Ui, chat: &ChatRow, cover: Color32) {
         let t = Theme::of(ui);
         let label = self.label(&chat.account).to_string();
@@ -1838,6 +1855,9 @@ impl App {
         }
 
         ui.spacing_mut().item_spacing.y = 6.0;
+        if let Some(note) = self.waiting_for(chat, live.online) {
+            ui.label(egui::RichText::new(note).size(13.0).color(t.soft));
+        }
         let context = match (&self.editing, &self.reply) {
             (Some(_), _) => Some(t!("Modifichi un messaggio", "Editing a message").to_string()),
             (_, Some(msg)) => {

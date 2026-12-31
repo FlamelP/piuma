@@ -80,6 +80,9 @@ pub struct Group {
     roles: Roles,
     #[serde(skip)]
     keys: Keys,
+    /// Il server ha già detto almeno una volta chi c'è: prima di allora nessuno è "appena arrivato".
+    #[serde(default)]
+    counted: bool,
     /// Mancano ancora delle espulsioni da leggere: nel frattempo non si danno chiavi a nessuno.
     #[serde(skip)]
     partial: bool,
@@ -447,7 +450,7 @@ impl Line {
                     *last = epoch.max(*last);
                     let nickname = text(&frame["nickname"]);
                     self.save(|c| store::put_name(c, account, &who, &nickname, 1));
-                    if known != Some(epoch) {
+                    if group.counted && known != Some(epoch) {
                         self.arrived(&gid, group, &who, epoch);
                     }
                     self.spread(&gid, group);
@@ -562,6 +565,7 @@ impl Line {
             members.insert(who, Person { nickname: text(&entry["nickname"]), epoch, online: entry["online"] != false, devices: texts(&entry["device_ids"]) });
         }
         let before = std::mem::replace(&mut group.members, members);
+        let counted = std::mem::replace(&mut group.counted, true);
         group.active = true;
         group.partial = true;
         // Un gruppo già in elenco (invito, o arrivato da un altro dispositivo) tiene la sua ora.
@@ -576,8 +580,8 @@ impl Line {
             store::put_chat(c, account, gid, Some(&group.name), if fresh { now() } else { 0 }, settled)?;
             store::put_role(c, account, gid, role::TACITUS_GROUP, "")
         });
-        // Chi c'era già quando si entra non è un arrivo.
-        for (who, person) in group.members.iter().filter(|(who, p)| !before.is_empty() && **who != self.me.id && before.get(*who).map(|b| b.epoch) != Some(p.epoch)) {
+        // Chi c'era già quando si entra non è un arrivo, e l'elenco avuto da un altro dispositivo può essere incompleto.
+        for (who, person) in group.members.iter().filter(|(who, p)| counted && **who != self.me.id && before.get(*who).map(|b| b.epoch) != Some(p.epoch)) {
             self.arrived(gid, group, who, person.epoch);
         }
         self.show_group(gid, group);

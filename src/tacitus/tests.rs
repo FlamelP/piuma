@@ -387,8 +387,10 @@ fn gruppi() {
 #[ignore = "serve un server Tacitus di prova"]
 fn due_dispositivi() {
     play(async {
-        let (mut anna, luca) = (Someone::new("anna").await, Someone::new("luca").await);
+        let (mut anna, luca, mut sara) = (Someone::new("anna").await, Someone::new("luca").await, Someone::new("sara").await);
         befriend(&anna, &luca).await;
+        befriend(&anna, &sara).await;
+        sara.off().await;
 
         // Un secondo computer entra con la stessa identità, approvato dal primo.
         let mut casa = Someone::waiting(&anna.me).await;
@@ -399,6 +401,34 @@ fn due_dispositivi() {
         assert_eq!(casa.me, anna.me);
         anna.on().await;
         casa.becomes(&luca.me, role::PLAIN).await;
+
+        // A chi non è in linea non si può ancora scrivere: il messaggio aspetta e parte da solo quando torna.
+        casa.becomes(&sara.me, role::PLAIN).await;
+        casa.write(&sara.me, "ti scrivo dal secondo");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let her = sara.me.clone();
+        let waits = |one: &Someone| one.hub.store.messages(&one.account, &her, 9).unwrap().iter().any(|m| m.status == delivery::PENDING);
+        assert!(waits(&casa));
+        sara.on().await;
+        sara.reads(&anna.me, "ti scrivo dal secondo").await;
+        wait("partito", || (!waits(&casa)).then_some(())).await;
+
+        // Un gruppo nato mentre l'altro dispositivo era spento: chi c'è già non è appena arrivato.
+        anna.off().await;
+        casa.act(Action::CreateGroup { name: "Vecchi amici".into(), people: vec![luca.me.clone(), sara.me.clone()] });
+        let invited = |one: &Someone| one.hub.store.chats(Some(&one.account), "", store::Section::Chats, 50).unwrap().into_iter().find(|c| c.role == role::TACITUS_INVITE);
+        let old = wait("invito", || invited(&sara)).await.id;
+        for one in [&luca, &sara] {
+            one.becomes(&old, role::TACITUS_INVITE).await;
+            one.act(Action::Respond { chat: old.clone(), accept: true });
+            one.becomes(&old, role::TACITUS_GROUP).await;
+        }
+        casa.reads(&old, "sara ora fa parte del gruppo").await;
+        anna.on().await;
+        anna.becomes(&old, role::TACITUS_GROUP).await;
+        sara.write(&old, "eccoci tutti");
+        anna.reads(&old, "eccoci tutti").await;
+        assert!(!anna.hub.store.messages(&anna.account, &old, 50).unwrap().iter().any(|m| m.id.starts_with("ingresso-")));
 
         // Quello che arriva lo vedono tutti e due, quello che parte da uno compare anche nell'altro.
         luca.write(&anna.me, "ciao a tutti e due");
