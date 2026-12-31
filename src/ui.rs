@@ -1918,7 +1918,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("a.webp"), crate::sticker::demo().unwrap()).unwrap();
         let silence = folder.join("zitto.wav");
-        std::fs::write(&silence, crate::audio::wav(&vec![0; 48_000 * 3], 48_000)).unwrap();
+        std::fs::write(&silence, crate::audio::wav(&vec![0; 48_000 * 9], 48_000)).unwrap();
         let chat = bench.app.open.clone().unwrap();
         let (raw, name) = crate::whatsapp::demo_sticker();
         let msg = |id: &str, raw| Msg { id: id.into(), ts: jiff::Timestamp::now().as_second(), kind: Kind::Sticker, file: folder.join("a.webp").to_string_lossy().into(), raw, sender: "Anna Rossi".into(), ..Default::default() };
@@ -1943,11 +1943,14 @@ mod tests {
         assert_eq!(bench.app.awaited.as_deref(), Some("suona"));
         crate::audio::to_clip(&silence, &folder.join(crate::actions::sound_file(&name)), 9.9).unwrap();
         bench.frames(2);
-        assert_eq!(bench.app.player.as_ref().map(|p| p.id.as_str()), Some("suona"), "appena arriva parte da solo");
         assert!(bench.app.awaited.is_none());
-        bench.click(at);
-        bench.frames(2);
-        assert!(bench.app.player.is_none(), "un altro tocco lo ferma");
+        // Senza un'uscita audio il suono finisce appena parte: non c'è niente da fermare.
+        if crate::devices::speaker().is_ok() {
+            assert_eq!(bench.app.player.as_ref().map(|p| p.id.as_str()), Some("suona"), "appena arriva parte da solo");
+            bench.click(at);
+            bench.frames(2);
+            assert!(bench.app.player.is_none(), "un altro tocco lo ferma");
+        }
         let at = place(&mut bench, "muto");
         bench.click(at);
         bench.frames(2);
