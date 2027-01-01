@@ -153,9 +153,34 @@ impl App {
             });
         });
         if self.call_devices && !call.agent {
+            if call.stage == Stage::Talking && crate::queue::tacitus(&call.account) {
+                self.volumes(ui, call, group);
+            }
             self.device_lists(ui, call.video);
         }
         asked
+    }
+
+    /// Quanto forte si sente ogni persona.
+    fn volumes(&self, ui: &mut Ui, call: &Call, group: bool) {
+        let t = Theme::of(ui);
+        let me = self.hub.store.setting(&format!("me {}", call.account)).unwrap_or_default();
+        let people = if group { self.hub.live(&call.account, &call.chat).in_call } else { vec![call.chat.clone()] };
+        ui.label(RichText::new(t!("Volume", "Volume")).size(13.0).color(t.soft));
+        for person in people.iter().filter(|who| **who != me) {
+            let name = self.hub.store.name(&call.account, person);
+            let mut volume = self.hub.calls.volume(person) * 100.0;
+            ui.horizontal(|ui| {
+                let (space, _) = ui.allocate_exact_size(vec2(150.0, 24.0), Sense::hover());
+                super::theme::line(ui, &name, space.left_center() - vec2(0.0, 8.0), space.right(), egui::FontId::proportional(13.0), t.ink);
+                let slider = ui.add(egui::Slider::new(&mut volume, 0.0..=200.0).suffix("%").fixed_decimals(0));
+                let label = tf!("Volume di {name}", "{name}'s volume");
+                slider.widget_info(|| egui::WidgetInfo::slider(true, f64::from(volume), &label));
+                if slider.changed() {
+                    self.hub.calls.set_volume(person, volume / 100.0);
+                }
+            });
+        }
     }
 
     fn call_state(&self, ui: &Ui, call: &Call) -> String {
@@ -170,7 +195,10 @@ impl App {
             (Stage::Talking, Some(since)) => {
                 ui.ctx().request_repaint_after(Duration::from_millis(500));
                 let seconds = since.elapsed().as_secs();
-                let time = format!("{}:{:02}", seconds / 60, seconds % 60);
+                let mut time = format!("{}:{:02}", seconds / 60, seconds % 60);
+                if call.sharing {
+                    time += t!(", mostri lo schermo", ", sharing your screen");
+                }
                 if call.agent {
                     return tf!("{time}, parla un'AI", "{time}, an AI is speaking");
                 }
@@ -272,6 +300,12 @@ fn buttons(ui: &mut Ui, t: &Theme, call: &Call, group: bool) -> Option<Action> {
         let (fill, ink) = if call.asked && !call.camera { (ANSWER, Color32::WHITE) } else { (t.incoming, t.ink) };
         if round_button(ui, glyph, name, fill, ink).clicked() {
             action = Some(Action::Camera { on: !call.camera });
+        }
+    }
+    if call.stage == Stage::Talking && crate::queue::tacitus(&call.account) {
+        let (name, fill, ink) = if call.sharing { (t!("Smetti di condividere lo schermo", "Stop sharing your screen"), t.ink, t.page) } else { (t!("Condividi lo schermo", "Share your screen"), t.incoming, t.ink) };
+        if round_button(ui, icon::MONITOR_ARROW_UP, name, fill, ink).clicked() {
+            action = Some(Action::Share { on: !call.sharing });
         }
     }
     action

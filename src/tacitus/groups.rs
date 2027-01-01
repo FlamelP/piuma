@@ -25,7 +25,7 @@ const ROLE_CHANGES: u64 = 128;
 /// Messaggi arrivati prima della chiave che li apre.
 const EARLY: usize = 64;
 /// Ciò che riguarda un altro messaggio non si rimanda: arriverebbe dopo cambiamenti più recenti.
-const PASSING: [&str; 4] = ["chat.edit", "chat.reaction", "group.vote", "group.vote.clear"];
+const PASSING: [&str; 5] = ["chat.edit", "chat.reaction", "chat.pin", "group.vote", "group.vote.clear"];
 /// Dopo trenta giorni un messaggio non si rimanda più.
 const TOO_OLD: u64 = 30 * 24 * 3600 * 1000;
 
@@ -519,6 +519,7 @@ impl Line {
                         person.online = frame["online"] == true || !person.devices.is_empty();
                         group.keys.pairs.retain(|(id, _), s| *id != who || s.is_ready());
                     }
+                    self.show_group(&gid, group);
                 }
                 "group.member.left" => {
                     group.members.remove(&who);
@@ -963,6 +964,7 @@ impl Line {
             name: self.hub.store.known_name(&self.account, who).unwrap_or_else(|| person.nickname.clone()),
             admin: group.manages(who),
             me: *who == self.me.id,
+            online: person.online,
             address: who.clone(),
         };
         let members: Vec<Shown> = group.members.iter().map(shown).collect();

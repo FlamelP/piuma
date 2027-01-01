@@ -63,6 +63,11 @@ impl Theme {
         }
     }
 
+    /// Il pallino di chi è in linea.
+    pub fn online(&self) -> Color32 {
+        if self.dark { Color32::from_rgb(0x3D, 0xD2, 0x7A) } else { Color32::from_rgb(0x15, 0x80, 0x3D) }
+    }
+
     /// Riga scelta o sotto il puntatore.
     pub fn wash(&self, strong: bool) -> Color32 {
         self.side.lerp_to_gamma(self.ink, if strong { 0.13 } else { 0.06 })
@@ -295,9 +300,38 @@ pub fn tile(painter: &Painter, rect: Rect, cover: Color32, network: Network) {
     let glyph = match network {
         Network::WhatsApp => icon::WHATSAPP_LOGO,
         Network::Telegram => icon::TELEGRAM_LOGO,
-        Network::Tacitus => icon::SHIELD_CHECK,
+        Network::Tacitus => return column(painter, rect),
     };
     painter.text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(rect.height() * 0.68), Color32::WHITE);
+}
+
+/// La colonna di Tacitus, a tratto come gli altri simboli. In piccolo resta l'essenziale: il resto si impasterebbe.
+fn column(painter: &Painter, tile: Rect) {
+    let side = tile.height() * 0.58;
+    let corner = tile.center() - vec2(side, side) / 2.0;
+    let width = (side * 0.08).max(1.0);
+    let bar = |x: [f32; 2], y: [f32; 2]| {
+        let at = |x: f32, y: f32| corner + vec2(x, y) * side;
+        painter.rect_filled(Rect::from_min_max(at(x[0], y[0]), at(x[1], y[1])).expand(width / 2.0), width / 2.0, Color32::WHITE);
+    };
+    let (radius, large) = (0.115, side > 14.0);
+    bar([0.04, 0.96], [0.03; 2]);
+    for x in [0.04 + radius, 0.96 - radius] {
+        let center = corner + vec2(x, 0.05 + radius) * side;
+        if large {
+            painter.circle_stroke(center, side * radius, egui::Stroke::new(width, Color32::WHITE));
+        } else {
+            painter.circle_filled(center, side * radius + width / 2.0, Color32::WHITE);
+        }
+    }
+    if large {
+        bar([0.3, 0.7], [0.05 + radius; 2]);
+    }
+    let flutes: &[f32] = if large { &[0.3, 0.5, 0.7] } else { &[0.38, 0.62] };
+    for &x in flutes {
+        bar([x; 2], [if large { 0.4 } else { 0.28 }, 0.77]);
+    }
+    bar([0.18, 0.82], [0.97; 2]);
 }
 
 pub fn count(unread: i64) -> String {

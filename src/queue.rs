@@ -71,7 +71,7 @@ fn telegram(account: &str) -> bool {
     account.starts_with("tg")
 }
 
-fn tacitus(account: &str) -> bool {
+pub fn tacitus(account: &str) -> bool {
     account.starts_with("tc")
 }
 

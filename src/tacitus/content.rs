@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 use tacitus_protocol::DecryptedMessage;
 
+use super::portraits::Portrait;
 use super::{encode, text, texts};
 use crate::store::{Kind, Msg, PollOption};
 
@@ -22,7 +23,13 @@ pub enum Item {
     Edit { target: String, text: String },
     React { target: String, emoji: String },
     Vote { target: String, picks: Vec<usize> },
-    Receipt(String),
+    /// Senza un'ora, il messaggio non è più fissato.
+    Pin { target: String, at: Option<u64> },
+    /// La firma, e quale nostra foto del profilo conosce: niente se non sa che cosa siano, vuoto se non ne ha.
+    Receipt(String, Option<String>),
+    Portrait(Portrait),
+    /// La risposta a una foto o a un file mandato da qui.
+    Answer { target: String, accepted: bool },
     /// Qualcosa che Piuma non mostra.
     Other,
 }
@@ -64,13 +71,19 @@ pub fn understand(content: &str) -> Item {
         }),
         "chat.edit" => Item::Edit { target, text: text(&value["text"]) },
         "chat.reaction" => Item::React { target, emoji: text(&value["emoji"]) },
+        "chat.pin" => match (value["pinned"].as_bool(), value["pinnedAt"].as_u64()) {
+            (Some(on), Some(at)) => Item::Pin { target, at: on.then_some(at) },
+            _ => Item::Other,
+        },
         "group.vote" => {
             let more = value["additionalOptions"].as_array().into_iter().flatten();
             let picks = std::iter::once(&value["option"]).chain(more).filter_map(|n| n.as_u64().map(|n| n as usize)).collect();
             Item::Vote { target, picks }
         }
         "group.vote.clear" => Item::Vote { target, picks: Vec::new() },
-        "reconnect.receipt" => Item::Receipt(text(&value["signature"])),
+        "reconnect.receipt" => Item::Receipt(text(&value["signature"]), value.get("profilePhoto").map(text)),
+        "profile.photo" => Portrait::read(&value["foto"]).map_or(Item::Other, Item::Portrait),
+        "file.answer" | "album.answer" => Item::Answer { target: text(&value["id"]), accepted: value["accepted"] == true },
         _ => Item::Other,
     }
 }

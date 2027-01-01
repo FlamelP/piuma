@@ -49,13 +49,19 @@ pub fn open(data: &[u8], about: &Value) -> Result<Vec<u8>> {
     cipher.decrypt(&Nonce::from(iv), data).map_err(|_| anyhow!(t!("il file ricevuto è rovinato", "the received file is damaged")))
 }
 
-/// Tacitus vuole le foto in WebP, senza altri dati dentro: così non parte nemmeno il luogo dello scatto.
-fn photo(path: &Path) -> Result<Vec<u8>> {
+/// Una foto girata dal verso giusto.
+pub fn upright(path: &Path) -> Result<image::DynamicImage> {
     let unreadable = || t!("immagine non leggibile", "couldn't read the image");
     let mut decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder().context(unreadable())?;
     let turned = decoder.orientation()?;
     let mut image = image::DynamicImage::from_decoder(decoder).context(unreadable())?;
     image.apply_orientation(turned);
+    Ok(image)
+}
+
+/// Tacitus vuole le foto in WebP, senza altri dati dentro: così non parte nemmeno il luogo dello scatto.
+fn photo(path: &Path) -> Result<Vec<u8>> {
+    let mut image = upright(path)?;
     if image.width().max(image.height()) > PHOTO {
         image = image.resize(PHOTO, PHOTO, image::imageops::FilterType::Triangle);
     }

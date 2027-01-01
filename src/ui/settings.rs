@@ -6,7 +6,7 @@ use egui_phosphor::regular as icon;
 use super::theme::{COVERS, Theme, bold, check, primary};
 use super::{App, View, day, local};
 use crate::actions::Action;
-use crate::hub::Status;
+use crate::hub::{Consent, Status};
 use crate::store::{Account, Kind, Network, STATUS_CHAT};
 use crate::telegram::Command;
 use crate::update::{self, State};
@@ -542,28 +542,67 @@ impl App {
                     self.say(t!("ID copiato", "ID copied").into());
                 }
             });
+            if let Some(link) = crate::tacitus::invite_link(&self.hub.store, &account.id, &id) {
+                ui.horizontal(|ui| {
+                    if ui.button(t!("Copia il link", "Copy link")).clicked() {
+                        ui.ctx().copy_text(link.clone());
+                        self.say(t!("Link copiato", "Link copied").into());
+                    }
+                    let shown = ui.data(|d| d.get_temp(egui::Id::unique("qr-tacitus")).unwrap_or(false));
+                    if ui.button(if shown { t!("Nascondi il codice QR", "Hide QR code") } else { t!("Mostra il codice QR", "Show QR code") }).clicked() {
+                        ui.data_mut(|d| d.insert_temp(egui::Id::unique("qr-tacitus"), !shown));
+                    }
+                });
+                if ui.data(|d| d.get_temp(egui::Id::unique("qr-tacitus")).unwrap_or(false)) {
+                    qr(ui, &link);
+                }
+            }
         }
-        if account.network == Network::WhatsApp {
+        if matches!(account.network, Network::WhatsApp | Network::Tacitus) {
+            let tacitus = account.network == Network::Tacitus;
             heading(ui, t!("Il tuo profilo", "Your profile"));
             let cover = self.cover(&account.id);
+            let me = if tacitus { self.hub.store.setting(&format!("me {}", account.id)) } else { None };
+            let photo = me.as_ref().is_some_and(|me| crate::actions::picture_path(&self.hub, &account.id, me).is_ok_and(|path| path.exists()));
+            if let Some(me) = me.filter(|_| photo) {
+                let rect = ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover()).0;
+                self.face(ui, rect, &account.id, &me, &account.label);
+            }
             ui.horizontal(|ui| {
-                ui.add(TextEdit::singleline(&mut self.form.name).hint_text(t!("Nuovo nome", "New name")).char_limit(25).desired_width(260.0));
+                ui.add(TextEdit::singleline(&mut self.form.name).hint_text(t!("Nuovo nome", "New name")).char_limit(if tacitus { 24 } else { 25 }).desired_width(260.0));
                 if primary(ui, t!("Salva il nome", "Save name"), cover, !self.form.name.trim().is_empty()) {
                     let name = std::mem::take(&mut self.form.name).trim().to_string();
                     self.act(&account.id, Action::ProfileName { name });
                 }
             });
+            if !tacitus {
+                ui.horizontal(|ui| {
+                    ui.add(TextEdit::singleline(&mut self.form.search).hint_text(t!("Nuova frase info", "New about text")).char_limit(139).desired_width(260.0));
+                    if primary(ui, t!("Salva la frase", "Save about text"), cover, !self.form.search.trim().is_empty()) {
+                        let text = std::mem::take(&mut self.form.search).trim().to_string();
+                        self.act(&account.id, Action::ProfileAbout { text });
+                    }
+                });
+            }
+            let (mut change, mut remove) = (false, false);
             ui.horizontal(|ui| {
-                ui.add(TextEdit::singleline(&mut self.form.search).hint_text(t!("Nuova frase info", "New about text")).char_limit(139).desired_width(260.0));
-                if primary(ui, t!("Salva la frase", "Save about text"), cover, !self.form.search.trim().is_empty()) {
-                    let text = std::mem::take(&mut self.form.search).trim().to_string();
-                    self.act(&account.id, Action::ProfileAbout { text });
-                }
+                change = ui.button(if tacitus && !photo { t!("Scegli una foto del profilo", "Choose a profile photo") } else { t!("Cambia la foto del profilo", "Change profile photo") }).clicked();
+                remove = photo && ui.button(t!("Togli la foto", "Remove photo")).clicked();
             });
-            if ui.button(t!("Cambia la foto del profilo", "Change profile photo")).clicked()
-                && let Some(path) = rfd::FileDialog::new().add_filter(t!("Foto", "Photo"), &["jpg", "jpeg", "png", "webp"]).pick_file()
-            {
-                self.act(&account.id, Action::ProfilePhoto { path });
+            if change && let Some(path) = rfd::FileDialog::new().add_filter(t!("Foto", "Photo"), &["jpg", "jpeg", "png", "webp"]).pick_file() {
+                self.act(&account.id, Action::ProfilePhoto { path: Some(path) });
+            }
+            if remove {
+                self.act(&account.id, Action::ProfilePhoto { path: None });
+            }
+            if tacitus {
+                ui.label(t!("La foto arriva, cifrata, solo ai tuoi contatti.", "The photo is encrypted and only goes to your contacts."));
+                heading(ui, t!("Foto e file", "Photos and files"));
+                let mut on = self.hub.live(&account.id, "").files != Consent::Block;
+                if check(ui, &mut on, t!("Ricevi foto, video e file", "Receive photos, videos and files")) {
+                    self.act(&account.id, Action::AcceptFiles { chat: String::new(), consent: if on { Consent::Allow } else { Consent::Block } });
+                }
+                ui.label(t!("Le prime foto di ogni contatto aspettano comunque il tuo sì.", "Each contact's first photos still wait for your OK."));
             }
         }
 

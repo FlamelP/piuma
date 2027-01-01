@@ -124,6 +124,17 @@ impl Someone {
         wait(&format!("ruolo {role}"), || (self.role(chat) == Some(role)).then_some(())).await;
     }
 
+    async fn pinned(&self, chat: &str, ids: &[&String]) {
+        wait("messaggi fissati", || self.hub.store.pins(&self.account, chat).iter().eq(ids.iter().copied()).then_some(())).await;
+    }
+
+    fn picture(&self, name: &str) -> std::path::PathBuf {
+        let path = self.hub.dir.join(name);
+        std::fs::create_dir_all(&self.hub.dir).unwrap();
+        image::RgbImage::from_fn(640, 400, |x, y| image::Rgb([(x / 3) as u8, (y / 2) as u8, 90])).save(&path).unwrap();
+        path
+    }
+
     async fn finds(&self, chat: &str, what: &str, like: impl Fn(&Msg) -> bool) -> Msg {
         wait(what, || self.hub.store.messages(&self.account, chat, 100).unwrap().into_iter().find(|m| like(m))).await
     }
@@ -211,6 +222,26 @@ fn richieste_e_messaggi() {
         anna.act(Action::Edit { chat: luca.me.clone(), id: got.id.clone(), text: "ciao Luca".into() });
         luca.reads(&anna.me, "ciao Luca").await;
 
+        // Un messaggio fissato da uno lo vede anche l'altro, che può toglierlo.
+        luca.act(Action::PinMessage { chat: anna.me.clone(), id: got.id.clone(), on: true });
+        anna.pinned(&luca.me, &[&got.id]).await;
+        luca.pinned(&anna.me, &[&got.id]).await;
+        luca.act(Action::PinMessage { chat: anna.me.clone(), id: reply.id.clone(), on: true });
+        anna.pinned(&luca.me, &[&reply.id, &got.id]).await;
+        anna.act(Action::PinMessage { chat: luca.me.clone(), id: got.id.clone(), on: false });
+        luca.pinned(&anna.me, &[&reply.id]).await;
+
+        // Foto del profilo e nome.
+        let picture = anna.picture("profilo.png");
+        anna.act(Action::ProfilePhoto { path: Some(picture) });
+        let seen = crate::actions::picture_path(&luca.hub, &luca.account, &anna.me).unwrap();
+        wait("foto del profilo", || seen.exists().then_some(())).await;
+        assert_eq!(image::image_dimensions(&seen).unwrap(), (192, 192));
+        anna.act(Action::ProfileName { name: "anna_nuova".into() });
+        wait("nome nuovo", || (luca.hub.store.name(&luca.account, &anna.me) == "anna_nuova").then_some(())).await;
+        anna.act(Action::ProfilePhoto { path: None });
+        wait("foto tolta", || (!seen.exists()).then_some(())).await;
+
         // Chi è scollegato riceve tutto quando torna, nell'ordine giusto.
         luca.off().await;
         for text in ["uno", "due", "tre"] {
@@ -256,6 +287,33 @@ fn foto_vocali_e_file() {
         send(&photo, "al mare", false);
         let got = luca.reads(&anna.me, "al mare").await;
         assert_eq!(got.kind, Kind::Image);
+
+        // La prima foto aspetta un sì; un rifiuto blocca tutto, e chi l'ha mandata lo viene a sapere.
+        let kept = |one: &Someone, id: &str| !one.hub.store.message(&one.account, &anna.me, id).unwrap().file.is_empty();
+        let fetch = || luca.act(Action::Download { chat: anna.me.clone(), id: got.id.clone(), auto: false });
+        luca.hub.take_notices();
+        fetch();
+        wait("foto in attesa", || luca.hub.take_notices().iter().any(|n| matches!(n, Notice::Failed(_))).then_some(())).await;
+        assert!(!kept(&luca, &got.id));
+        anna.hub.take_notices();
+        luca.act(Action::AcceptFiles { chat: anna.me.clone(), consent: Consent::Block });
+        wait("rifiuto", || anna.hub.take_notices().iter().any(|n| matches!(n, Notice::Failed(t) if t.contains("luca"))).then_some(())).await;
+        fetch();
+        wait("foto bloccata", || luca.hub.take_notices().iter().any(|n| matches!(n, Notice::Failed(_))).then_some(())).await;
+        assert!(!kept(&luca, &got.id));
+        // Chiede anche per un'immagine mandata come documento, ma non per gli altri file.
+        luca.act(Action::AcceptFiles { chat: anna.me.clone(), consent: Consent::Ask });
+        let report = dir.join("conti.pdf");
+        std::fs::write(&report, b"%PDF").unwrap();
+        send(&report, "", true);
+        send(&photo, "", true);
+        let scan = luca.finds(&anna.me, "immagine come documento", |m| m.text.contains("foto.png")).await;
+        let report = luca.finds(&anna.me, "documento", |m| m.text.contains("conti.pdf")).await;
+        let chat = luca.hub.store.chat(&luca.account, &anna.me).unwrap();
+        assert_eq!([&scan, &report].map(|m| super::consent(&luca.hub, &chat, m)), [Consent::Ask, Consent::Allow]);
+        assert_eq!(luca.opens(&anna.me, &report).await, b"%PDF");
+        luca.act(Action::AcceptFiles { chat: anna.me.clone(), consent: Consent::Allow });
+        wait("foto accettate", || (luca.hub.live(&luca.account, &anna.me).files == Consent::Allow).then_some(())).await;
         let picture = image::load_from_memory(&luca.opens(&anna.me, &got).await).unwrap();
         assert_eq!((picture.width(), picture.height()), (300, 200));
         // Il numero è lo stesso scritto dentro la foto: chi usa Tacitus nel browser conosce solo quello.
@@ -268,7 +326,7 @@ fn foto_vocali_e_file() {
         let document = dir.join("relazione.pdf");
         std::fs::write(&document, &big).unwrap();
         send(&document, "", true);
-        let got = luca.finds(&anna.me, "documento", |m| m.kind == Kind::Document).await;
+        let got = luca.finds(&anna.me, "documento", |m| m.text.contains("relazione.pdf")).await;
         assert!(got.text.contains("relazione.pdf"), "{}", got.text);
         assert!(luca.opens(&anna.me, &got).await == big);
 
@@ -450,7 +508,7 @@ impl Someone {
             wait(&format!("si vede {who}"), || {
                 let images = self.hub.calls.take_pictures();
                 last = images.keys().cloned().collect();
-                images.into_iter().find(|(w, i)| w.starts_with(who) && i.is_some()).and_then(|(_, i)| i)
+                images.into_iter().find(|(w, i)| w.starts_with(who) && !w.ends_with("/schermo") && i.is_some()).and_then(|(_, i)| i)
             })
             .await
         };
@@ -458,6 +516,18 @@ impl Someone {
         let [w, h] = image.resolution();
         let (left, right) = (image.pixels()[h / 2 * w + w / 8], image.pixels()[h / 2 * w + w * 7 / 8]);
         assert!(left.r() > 150 && right.b() > 80 && right.r() < 90, "{left:?} {right:?}");
+    }
+
+    /// Lo schermo inventato è verde, e largo il doppio della fotocamera inventata.
+    async fn sees_screen(&self, who: &str) {
+        let image = wait(&format!("si vede lo schermo di {who}"), || self.hub.calls.take_pictures().into_iter().find(|(w, i)| w.starts_with(who) && w.ends_with("/schermo") && i.is_some()).and_then(|(_, i)| i)).await;
+        let [w, h] = image.resolution();
+        let spot = image.pixels()[h * 3 / 4 * w + w / 2];
+        assert!(w == 1280 && spot.g() > spot.r() && spot.g() > spot.b(), "{w} {spot:?}");
+    }
+
+    async fn no_screen(&self, who: &str) {
+        wait(&format!("lo schermo di {who} sparisce"), || self.hub.calls.take_pictures().into_iter().any(|(w, i)| w.starts_with(who) && w.ends_with("/schermo") && i.is_none()).then_some(())).await;
     }
 
     fn call(&self, chat: &str, video: bool) {
@@ -470,6 +540,7 @@ impl Someone {
 #[ignore = "serve un server Tacitus di prova"]
 fn chiamate_a_due() {
     crate::camera::PRETEND.store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::share::PRETEND.store(true, std::sync::atomic::Ordering::Relaxed);
     play(async {
         let (anna, luca) = (Someone::new("anna").await, Someone::new("luca").await);
         befriend(&anna, &luca).await;
@@ -495,11 +566,27 @@ fn chiamate_a_due() {
         wait("il video di Luca si spegne", || anna.hub.calls.take_pictures().get(crate::calls::OTHER).is_some_and(Option::is_none).then_some(())).await;
         luca.hears(&anna, 900.0).await;
 
+        // Lo schermo di uno, insieme alla sua fotocamera; poi di tutti e due, e di nuovo dopo aver smesso.
+        anna.act(Action::Share { on: true });
+        luca.sees_screen(crate::calls::OTHER).await;
+        luca.sees(crate::calls::OTHER).await;
+        luca.act(Action::Share { on: true });
+        tokio::join!(anna.sees_screen(crate::calls::OTHER), luca.sees_screen(crate::calls::OTHER));
+        anna.act(Action::Share { on: false });
+        luca.no_screen(crate::calls::OTHER).await;
+        luca.sees(crate::calls::OTHER).await;
+        anna.act(Action::Share { on: true });
+        luca.sees_screen(crate::calls::OTHER).await;
+        luca.act(Action::Share { on: false });
+        anna.no_screen(crate::calls::OTHER).await;
+        luca.hears(&anna, 600.0).await;
+
         // Chi è occupato non squilla.
         let sara = Someone::new("sara").await;
         befriend(&sara, &luca).await;
         sara.call(&luca.me, false);
-        sara.at(Some(Stage::Ringing)).await;
+        // Può chiudersi prima ancora che si veda squillare.
+        wait("la chiamata di Sara parte", || sara.stage().map(drop)).await;
         sara.at(None).await;
         assert_eq!(luca.stage(), Some(Stage::Talking));
         anna.act(Action::HangUp);
@@ -521,6 +608,7 @@ fn chiamate_a_due() {
 #[ignore = "serve un server Tacitus di prova"]
 fn chiamate_di_gruppo() {
     crate::camera::PRETEND.store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::share::PRETEND.store(true, std::sync::atomic::Ordering::Relaxed);
     play(async {
         let (anna, luca, sara) = (Someone::new("anna").await, Someone::new("luca").await, Someone::new("sara").await);
         tokio::join!(befriend(&anna, &luca), befriend(&anna, &sara));
@@ -541,10 +629,13 @@ fn chiamate_di_gruppo() {
         luca.call(&gid, true);
         anna.sees(&luca.me).await;
         tokio::join!(anna.hears(&luca, 440.0), luca.hears(&anna, 700.0));
+        luca.act(Action::Share { on: true });
+        anna.sees_screen(&luca.me).await;
         // Con chi entra la chiave cambia, e gli altri continuano a sentirsi.
         sara.call(&gid, false);
         tokio::join!(count(&anna, 3), count(&luca, 3));
         sara.sees(&luca.me).await;
+        tokio::join!(sara.sees_screen(&luca.me), anna.sees_screen(&luca.me));
         sara.hears(&anna, 600.0).await;
         luca.hears(&sara, 800.0).await;
         anna.hears(&luca, 1000.0).await;
@@ -618,6 +709,45 @@ fn due_dispositivi() {
         assert!(anna.reads(&luca.me, "dal secondo, corretto").await.edited);
         casa.act(Action::React { chat: luca.me.clone(), id: hello.id.clone(), emoji: "👍".into() });
         anna.finds(&luca.me, "reazione", |m| m.id == hello.id && !m.reactions.is_empty()).await;
+
+        // Anche i messaggi fissati, la foto e il nome valgono per tutti e due i dispositivi.
+        casa.act(Action::PinMessage { chat: luca.me.clone(), id: hello.id.clone(), on: true });
+        anna.pinned(&luca.me, &[&hello.id]).await;
+        luca.act(Action::PinMessage { chat: anna.me.clone(), id: mine.id.clone(), on: true });
+        for one in [&anna, &casa] {
+            one.pinned(&luca.me, &[&mine.id, &hello.id]).await;
+        }
+        casa.act(Action::ProfilePhoto { path: Some(casa.picture("profilo.png")) });
+        for one in [&anna, &luca] {
+            let seen = crate::actions::picture_path(&one.hub, &one.account, &anna.me).unwrap();
+            wait("foto sull'altro dispositivo", || seen.exists().then_some(())).await;
+        }
+
+        // Le note a sé stessi, e quali chat stanno in alto o in archivio.
+        anna.write(NOTES, "comprare il pane");
+        let note = casa.reads(NOTES, "comprare il pane").await;
+        assert!(note.from_me);
+        casa.act(Action::PinMessage { chat: NOTES.into(), id: note.id.clone(), on: true });
+        anna.pinned(NOTES, &[&note.id]).await;
+        casa.act(Action::Edit { chat: NOTES.into(), id: note.id.clone(), text: "comprare il latte".into() });
+        anna.reads(NOTES, "comprare il latte").await;
+        let chosen = |one: &Someone| one.hub.store.chat(&one.account, &luca.me).map(|c| (c.pinned, c.archived)).unwrap();
+        casa.act(Action::PinChat { chat: luca.me.clone(), on: true });
+        wait("chat fissata", || (chosen(&anna) == (true, false)).then_some(())).await;
+        anna.act(Action::PinChat { chat: luca.me.clone(), on: false });
+        anna.act(Action::Archive { chat: luca.me.clone(), on: true });
+        wait("chat archiviata", || (chosen(&casa) == (false, true)).then_some(())).await;
+        anna.act(Action::Archive { chat: luca.me.clone(), on: false });
+        wait("chat tolta dall'archivio", || (chosen(&casa) == (false, false)).then_some(())).await;
+
+        // Da chi accettare le foto.
+        let files = |one: &Someone, who: &str| one.hub.live(&one.account, who).files;
+        casa.act(Action::AcceptFiles { chat: luca.me.clone(), consent: Consent::Allow });
+        wait("foto accettate", || (files(&anna, &luca.me) == Consent::Allow).then_some(())).await;
+        anna.act(Action::AcceptFiles { chat: String::new(), consent: Consent::Block });
+        wait("foto spente", || (files(&casa, "") == Consent::Block).then_some(())).await;
+        casa.act(Action::AcceptFiles { chat: String::new(), consent: Consent::Allow });
+        wait("foto riaccese", || (files(&anna, "") == Consent::Allow).then_some(())).await;
 
         // Un gruppo creato su uno vale per tutti e due, e i voti si vedono con chi li ha dati.
         casa.act(Action::CreateGroup { name: "Gita".into(), people: vec![luca.me.clone()] });

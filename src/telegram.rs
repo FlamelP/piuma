@@ -534,6 +534,9 @@ async fn load_dialogs(hub: &Hub, account: &str, client: &Client, peers: &Peers) 
     while let Some(dialog) = within(ANSWER * 6, dialogs.next()).await? {
         let id = dialog.peer_id().to_string();
         learn(peers, id.clone(), dialog.peer_ref());
+        if let Peer::User(user) = dialog.peer() {
+            hub.update_live(account, &id, |live| seen(live, user.status()));
+        }
         let mut unread = None;
         let mut read = 0;
         let (mut pinned, mut archived, mut muted) = (false, false, 0);
@@ -957,7 +960,11 @@ impl Work {
                 }
                 self.hub.notify(Notice::Done(t!("Messaggio inoltrato", "Message forwarded").into()));
             }
-            Action::PinMessage { chat, id } => {
+            Action::PinMessage { chat, id, on: false } => {
+                client.unpin_message(self.peer(&chat)?, id.parse()?).await?;
+                self.hub.notify(Notice::Done(t!("Messaggio non più fissato", "Message unpinned").into()));
+            }
+            Action::PinMessage { chat, id, on: true } => {
                 client.pin_message(self.peer(&chat)?, id.parse()?).await?;
                 self.hub.notify(Notice::Done(t!("Messaggio fissato nella chat", "Message pinned in the chat").into()));
             }
@@ -1455,7 +1462,9 @@ impl Work {
                 learn(&self.peers, id.clone(), reference);
             }
             let name = [person.user.first_name(), person.user.last_name()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+            self.hub.update_live(&self.account, &id, |live| seen(live, person.user.status()));
             info.members.push(Member {
+                online: false,
                 me: person.user.is_self(),
                 name: if person.user.is_self() { t!("Tu", "You").into() } else if name.is_empty() { t!("Account eliminato", "Deleted account").into() } else { name },
                 admin: matches!(person.role, Role::Creator(_) | Role::Admin(_)),

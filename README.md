@@ -27,7 +27,10 @@ A lightweight desktop app for macOS, Windows and Linux that keeps several WhatsA
 - Group details: people, permissions, shared media, communities, who read your message (WhatsApp)
 - When your messages were read and when people were last seen, unless they hide it. WhatsApp only shares last seen if you also show when you're online while using Piuma, which you can turn on in Settings
 - WhatsApp voice calls with echo cancellation and experimental video calls
-- Tacitus voice and video calls, one to one and in groups, encrypted end to end. If someone shares their screen, you see it
+- Tacitus voice and video calls, one to one and in groups, encrypted end to end, with screen sharing and a volume for each person. Sharing your screen needs macOS 14 on a Mac, and PipeWire on Linux
+- The rest of Tacitus: pinned messages, profile photo and username, notes to yourself, and a link or QR code to add you. Pinned chats, archived chats and muted groups match across your devices
+- A contact's first Tacitus photos and videos wait for your OK, and you can block all files from one person or from everyone
+- A green dot marks who is online, in the chat list and among the people in a group. On WhatsApp it only works for the chat you have open, and only if you show yourself online too
 - Choose your microphone, speakers and camera, even during a call. Without a microphone you can still listen. You're asked for permission before the first call: by the system on macOS, by Piuma on Windows and Linux. If the system blocks access, Piuma tells you where to allow it
 - Built-in video player for H.264 video in MP4, MOV and M4V files on Windows and Linux
 - Click any photo or profile picture to zoom in
@@ -135,7 +138,7 @@ Other sites are contacted only for these features:
 ## Not there yet
 
 - Telegram calls
-- Sharing your own screen in a call, and moving a Tacitus call from one of your devices to another
+- Sharing your screen in WhatsApp calls, and moving a Tacitus call from one of your devices to another
 - Tacitus calls on networks that block UDP
 - Adding other devices to a Tacitus identity created in Piuma
 - WhatsApp group calls on accounts where WhatsApp hasn't enabled them for computers

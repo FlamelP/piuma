@@ -49,6 +49,11 @@ impl Pictures {
         }
     }
 
+    /// Il file è cambiato: la prossima volta si rilegge.
+    pub fn forget(&mut self, path: &str) {
+        self.entries.retain(|key, _| key.split_once(' ').is_none_or(|(_, of)| of != path));
+    }
+
     /// `Ok(None)` mentre carica, `Err` se il file non è un'immagine leggibile.
     pub fn get(&mut self, ctx: &egui::Context, path: &str, side: u32) -> Result<Option<TextureHandle>, ()> {
         let file = path.to_string();

@@ -15,6 +15,8 @@ use tacitus_protocol::HybridKemKeypair;
 use tokio::sync::oneshot;
 
 use super::content::{self, Item};
+use super::personal::NOTES;
+use super::portraits::Portrait;
 use super::{Line, Me, Receipt, STALLED, State, decode, encode, keep, kept, now, now_ms, random, raw, text};
 use crate::store::{self, Kind, ME, Msg, Store, delivery, role};
 
@@ -86,6 +88,7 @@ pub enum News {
     Edit,
     Vote(String),
     Reaction(String, String),
+    Pin(String, Option<u64>),
 }
 
 /// A che punto è ogni dispositivo. Resta su disco.
@@ -95,6 +98,12 @@ struct Diary {
     linked: bool,
     /// La cronologia è arrivata tutta.
     copied: bool,
+    /// Si è chiesto anche quali chat sono fissate e archiviate: fino alla 0.11 non si faceva.
+    #[serde(default)]
+    habits: bool,
+    /// E da chi si accettano le foto.
+    #[serde(default)]
+    consents: bool,
     seq: u64,
     wall: u64,
     counter: u64,
@@ -109,6 +118,15 @@ struct Deed {
 }
 
 impl Devices {
+    pub fn knows_habits(&self) -> bool {
+        self.diary.linked && self.diary.habits
+    }
+
+    /// Gli altri dispositivi della stessa identità.
+    pub fn siblings(&self) -> Vec<String> {
+        self.peers.keys().cloned().collect()
+    }
+
     pub fn join_later(&mut self, gid: &str) {
         if !self.joining.iter().any(|g| g == gid) {
             self.joining.push(gid.into());
@@ -394,6 +412,7 @@ impl Line {
                 let answer = json!({"kind": "sync.pq.answer", "ephKemCt": encode(&ct), "offerNonce": theirs, "handshakeNonce": encode(&mine), "sessionTimestamp": stamp, "signature": encode(&signature)});
                 self.send_sync(from, "handshake", answer.to_string());
                 self.caught_up(state, from);
+                self.ask_portraits(state, from);
             }
             Some("sync.pq.answer") => {
                 let (ct, theirs, stamp) = (decode(&body["ephKemCt"])?, decode(&body["handshakeNonce"])?, body["sessionTimestamp"].as_u64().unwrap_or(0));
@@ -408,6 +427,7 @@ impl Line {
                 let secret = offer.kem.decapsulate(&ct, info.as_bytes())?;
                 peer.key = Some(derive(b"tacitus/device-sync-salt/v5", &secret[..], info.as_bytes())?);
                 self.caught_up(state, from);
+                self.ask_portraits(state, from);
             }
             _ => {
                 let envelope = if body["v"] == "acct1" {
@@ -423,7 +443,7 @@ impl Line {
     }
 
     /// Manda qualcosa a un altro dispositivo: sul canale aperto, oppure con la chiave comune se non è collegato.
-    fn pass(&self, devices: &Devices, to: &str, envelope: &Value) {
+    pub(super) fn pass(&self, devices: &Devices, to: &str, envelope: &Value) {
         let Some(peer) = devices.peers.get(to) else { return };
         let sealed = match peer.key.filter(|_| peer.online) {
             Some(key) => close(&key, json!(1), FRAME, envelope),
@@ -443,8 +463,10 @@ impl Line {
             seen.insert(self.me.device.clone(), devices.diary.seq);
         }
         self.pass(devices, with, &json!({"kind": "sync.vector", "vector": seen}));
-        if !devices.diary.copied {
+        if !devices.diary.copied || !devices.diary.habits || !devices.diary.consents {
             self.pass(devices, with, &json!({"kind": "sync.snapshot_request"}));
+            (devices.diary.habits, devices.diary.consents) = (true, true);
+            self.keep_diary(devices);
         }
     }
 
@@ -495,7 +517,7 @@ impl Line {
             (if voter == ME { self.me.id.as_str() } else { voter }, picks)
         });
         let (said, attachment) = told(&msg, at.unwrap_or(msg.ts as u64 * 1000), author, vote);
-        let op = if group.is_some() { json!({"kind": "messaggio.gruppo", "groupId": chat, "messaggio": said}) } else { json!({"kind": "messaggio.contatto", "contattoId": chat, "messaggio": said}) };
+        let op = if chat == NOTES { json!({"kind": "messaggio.salvato", "messaggio": said}) } else if group.is_some() { json!({"kind": "messaggio.gruppo", "groupId": chat, "messaggio": said}) } else { json!({"kind": "messaggio.contatto", "contattoId": chat, "messaggio": said}) };
         self.share(op, attachment);
     }
 
@@ -508,8 +530,24 @@ impl Line {
                 News::Edit => self.share_message(&chat, &id, None, None),
                 News::Vote(who) => self.share_message(&chat, &id, None, Some(&who)),
                 News::Reaction(who, emoji) => self.share_reaction(&chat, &id, &who, &emoji),
+                News::Pin(who, at) => self.share_pin(&chat, &id, &who, at),
             }
         }
+    }
+
+    pub(super) fn share_pin(&self, chat: &str, id: &str, who: &str, at: Option<u64>) {
+        let scope = self.scope(chat);
+        self.share(json!({"kind": "messaggio.fissa", "scopeKind": scope, "scopeId": chat, "targetMessageId": id, "fissato": at.is_some(), "fissatoIl": at.unwrap_or_else(now_ms), "fissatoDa": who}), None);
+    }
+
+    /// I messaggi fissati che un altro dispositivo aveva già.
+    pub(super) fn pins_told(&self, chat: &str, pins: &Value) -> Result<()> {
+        self.hub.store.batch(|c| {
+            pins.as_array().into_iter().flatten().try_for_each(|pin| match pin["fissatoIl"].as_u64() {
+                Some(at) => store::pin_message(c, &self.account, chat, &text(&pin["messageId"]), Some(at)),
+                None => Ok(()),
+            })
+        })
     }
 
     pub(super) fn share_reaction(&self, chat: &str, id: &str, who: &str, emoji: &str) {
@@ -519,6 +557,9 @@ impl Line {
     }
 
     pub(super) fn share_read(&self, chat: &str) {
+        if chat == NOTES {
+            return;
+        }
         let last = self.hub.store.read("SELECT COALESCE(MAX(ts),0) FROM messages WHERE account=?1 AND chat=?2", [&self.account[..], chat], |r| r.get::<_, i64>(0));
         if let Some(ts) = last.ok().and_then(|l| l.first().copied()).filter(|ts| *ts > 0) {
             // Piuma ricorda i secondi: si arriva fino alla fine di quello dell'ultimo messaggio.
@@ -527,7 +568,11 @@ impl Line {
     }
 
     fn scope(&self, chat: &str) -> &'static str {
-        if self.state().groups.contains_key(chat) { "gruppo" } else { "contatto" }
+        match chat {
+            NOTES => NOTES,
+            _ if self.state().groups.contains_key(chat) => "gruppo",
+            _ => "contatto",
+        }
     }
 
     /// Ciò che un altro dispositivo non ha ancora visto.
@@ -582,6 +627,13 @@ impl Line {
                 self.keep_diary(&state.devices);
             }
             "sync.snapshot_identity" => self.renamed(&text(&envelope["nickname"])),
+            "sync.snapshot_profile" => {
+                let who = text(&envelope["ownerId"]);
+                if let Some(portrait) = Portrait::read(&envelope["foto"]).filter(|_| who == self.me.id || state.contacts.contains_key(&who)) {
+                    self.hang(state, &who, portrait)?;
+                }
+            }
+            "sync.profile_request" => self.portraits_asked(state, from, &envelope["known"]),
             "sync.snapshot_contacts" => {
                 for contact in envelope["contatti"].as_array().into_iter().flatten() {
                     self.introduce(state, contact)?;
@@ -593,6 +645,7 @@ impl Line {
                 for said in envelope["messaggi"].as_array().into_iter().flatten() {
                     self.recall(&chat, false, said, None, false)?;
                 }
+                self.pins_told(&chat, &envelope["messaggiFissati"])?;
             }
             "sync.snapshot_group" => {
                 let chat = text(&envelope["groupId"]);
@@ -601,7 +654,12 @@ impl Line {
                 for said in envelope["messaggi"].as_array().into_iter().flatten() {
                     self.recall(&chat, true, said, None, false)?;
                 }
+                self.pins_told(&chat, &envelope["messaggiFissati"])?;
             }
+            "sync.snapshot_saved" => self.notes_told(envelope)?,
+            "sync.snapshot_pinned" => self.habit_told("chat.fissate", envelope)?,
+            "sync.snapshot_archived" => self.habit_told("chat.archiviate", envelope)?,
+            "sync.snapshot_preferences" => self.consents_told(envelope)?,
             "sync.snapshot_read" => {
                 let first = !state.devices.diary.copied;
                 for cursor in envelope["cursori"].as_array().into_iter().flatten() {
@@ -637,6 +695,12 @@ impl Line {
                     store.react(account, &chat, &id, self.author(&author), &text(&op["emoji"]))?;
                 }
             }
+            "messaggio.fissa" => {
+                let (chat, id) = (text(&op["scopeId"]), text(&op["targetMessageId"]));
+                if store.message(account, &chat, &id).is_some() {
+                    store.pin_message(account, &chat, &id, op["fissatoIl"].as_u64().filter(|_| op["fissato"] == true))?;
+                }
+            }
             "lettura.avanza" => self.read_until(op, false)?,
             "relazione.imposta" => self.introduce(state, &op["contatto"])?,
             "contatto.rimuovi" => {
@@ -664,6 +728,12 @@ impl Line {
                 raw(&group)?;
                 self.group_told(state, &group, op)?;
             }
+            "messaggio.salvato" => {
+                self.open_notes();
+                self.recall(NOTES, false, &op["messaggio"], attachment, false)?;
+            }
+            kind @ ("chat.fissate" | "chat.archiviate" | "gruppo.mute") => self.habit_told(kind, op)?,
+            "preferenze.aggiorna" => self.consents_told(op)?,
             "gruppo.rimosso" => state.devices.lose(&group),
             _ => {}
         }
@@ -674,7 +744,7 @@ impl Line {
         if who == self.me.id { ME } else { who }
     }
 
-    fn renamed(&self, nickname: &str) {
+    pub(super) fn renamed(&self, nickname: &str) {
         let Ok(nickname) = wire::normalize_nickname(nickname) else { return };
         if self.me.nickname() == nickname {
             return;
@@ -730,7 +800,7 @@ impl Line {
     }
 
     /// Un messaggio visto altrove. Se qui c'è già, si aggiorna solo ciò che è cambiato.
-    fn recall(&self, chat: &str, group: bool, said: &Value, attachment: Option<&Value>, alert: bool) -> Result<()> {
+    pub(super) fn recall(&self, chat: &str, group: bool, said: &Value, attachment: Option<&Value>, alert: bool) -> Result<()> {
         let (store, account) = (&self.hub.store, self.account.as_str());
         let id = text(&said["id"]);
         if id.is_empty() || id.len() > 128 {

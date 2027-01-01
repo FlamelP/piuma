@@ -88,6 +88,8 @@ pub mod role {
     /// La richiesta mandata da qui, finché non viene accettata.
     pub const TACITUS_WAITING: i64 = 8;
     pub const TACITUS_INVITE: i64 = 9;
+    /// Le note a sé stessi.
+    pub const TACITUS_NOTES: i64 = 10;
 }
 
 /// Raccolte del pannello informazioni.
@@ -219,6 +221,8 @@ pub struct Msg {
     pub edited: bool,
     pub deleted: bool,
     pub starred: bool,
+    /// Fissato nella chat: lo riempie chi mostra la conversazione.
+    pub pinned: bool,
     pub quote_id: String,
     pub quote_sender: String,
     pub quote_text: String,
@@ -300,7 +304,7 @@ CREATE TABLE IF NOT EXISTS names(
 ";
 
 /// Modifiche successive allo schema iniziale, una voce per versione.
-const MIGRATIONS: [&str; 11] = ["
+const MIGRATIONS: [&str; 12] = ["
 ALTER TABLE chats ADD COLUMN draft TEXT NOT NULL DEFAULT '';
 ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE chats ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
@@ -417,6 +421,11 @@ CREATE TABLE tacitus(
   PRIMARY KEY(account, kind, id)) WITHOUT ROWID;
 -- l'ordine di arrivo tra messaggi dello stesso secondo; dove la rete non lo garantisce resta zero
 ALTER TABLE messages ADD COLUMN place INTEGER NOT NULL DEFAULT 0;
+", "
+-- i messaggi fissati dentro una chat; at è in millesimi, come lo scrive chi fissa
+CREATE TABLE pins(
+  account TEXT NOT NULL, chat TEXT NOT NULL, msg TEXT NOT NULL, at INTEGER NOT NULL,
+  PRIMARY KEY(account, chat, msg)) WITHOUT ROWID;
 "];
 
 const MESSAGE_COLUMNS: &str = "m.id, m.ts, m.from_me, m.sender, COALESCE(n.name, m.sender), m.text, m.kind, m.status,
@@ -1124,7 +1133,7 @@ impl Store {
     /// Toglie il messaggio solo da questo archivio.
     pub fn forget_message(&self, account: &str, chat: &str, id: &str) -> Result<()> {
         self.batch(|c| {
-            for (table, column) in [("messages", "id"), ("reactions", "msg"), ("poll_options", "msg"), ("poll_votes", "msg")] {
+            for (table, column) in [("messages", "id"), ("reactions", "msg"), ("poll_options", "msg"), ("poll_votes", "msg"), ("pins", "msg")] {
                 c.execute(&format!("DELETE FROM {table} WHERE account=?1 AND chat=?2 AND {column}=?3"), [account, chat, id])?;
             }
             refresh_preview(c, account, chat)
@@ -1133,7 +1142,7 @@ impl Store {
 
     pub fn clear_chat(&self, account: &str, chat: &str, remove: bool) -> Result<()> {
         self.batch(|c| {
-            for table in ["messages", "reactions", "poll_options", "poll_votes", "receipts", "copies"] {
+            for table in ["messages", "reactions", "poll_options", "poll_votes", "receipts", "copies", "pins"] {
                 c.execute(&format!("DELETE FROM {table} WHERE account=?1 AND chat=?2"), [account, chat])?;
             }
             if remove {
@@ -1147,6 +1156,18 @@ impl Store {
 
     pub fn react(&self, account: &str, chat: &str, msg: &str, sender: &str, emoji: &str) -> Result<()> {
         self.batch(|c| react(c, account, chat, msg, sender, emoji).map(drop))
+    }
+
+    /// Fissa un messaggio nella chat, o lo toglie se non c'è un'ora. Oltre [`PINS`] esce il più vecchio.
+    pub fn pin_message(&self, account: &str, chat: &str, msg: &str, at: Option<u64>) -> Result<()> {
+        self.batch(|c| pin_message(c, account, chat, msg, at))
+    }
+
+    /// I messaggi fissati nella chat, dal più recente.
+    pub fn pins(&self, account: &str, chat: &str) -> Vec<String> {
+        let all = "SELECT p.msg FROM pins p JOIN messages m ON m.account=p.account AND m.chat=p.chat AND m.id=p.msg
+                   WHERE p.account=?1 AND p.chat=?2 AND m.deleted=0 ORDER BY p.at DESC, p.msg DESC";
+        self.read(all, [account, chat], |r| r.get(0)).unwrap_or_default()
     }
 
     pub fn own_reaction(&self, account: &str, chat: &str, msg: &str) -> Option<String> {
@@ -1169,7 +1190,7 @@ impl Store {
 
     pub fn remove_account(&self, id: &str) -> Result<()> {
         self.batch(|c| {
-            for table in ["messages", "chats", "names", "reactions", "poll_options", "poll_votes", "queue", "events", "copies", "tacitus"] {
+            for table in ["messages", "chats", "names", "reactions", "poll_options", "poll_votes", "queue", "events", "copies", "pins", "tacitus"] {
                 c.execute(&format!("DELETE FROM {table} WHERE account=?1"), [id])?;
             }
             c.execute("DELETE FROM settings WHERE instr(key, 'wall:' || ?1 || ':')=1", [id])?;
@@ -1491,6 +1512,21 @@ pub fn react(c: &Connection, account: &str, chat: &str, msg: &str, sender: &str,
         c.execute("INSERT OR REPLACE INTO reactions(account,chat,msg,sender,emoji) VALUES(?1,?2,?3,?4,?5)", [account, chat, msg, sender, emoji])?;
     }
     Ok(!known && !emoji.is_empty())
+}
+
+/// Quanti messaggi si possono fissare in una chat.
+const PINS: i64 = 25;
+
+pub fn pin_message(c: &Connection, account: &str, chat: &str, msg: &str, at: Option<u64>) -> rusqlite::Result<()> {
+    let Some(at) = at else {
+        return c.execute("DELETE FROM pins WHERE account=?1 AND chat=?2 AND msg=?3", [account, chat, msg]).map(drop);
+    };
+    c.execute("INSERT OR REPLACE INTO pins VALUES(?1,?2,?3,?4)", params![account, chat, msg, at as i64])?;
+    c.execute(
+        "DELETE FROM pins WHERE account=?1 AND chat=?2 AND msg NOT IN (SELECT msg FROM pins WHERE account=?1 AND chat=?2 ORDER BY at DESC, msg DESC LIMIT ?3)",
+        params![account, chat, PINS],
+    )
+    .map(drop)
 }
 
 /// "+39∙∙∙∙∙∙12": WhatsApp lo manda al posto del nome di chi non è in rubrica.

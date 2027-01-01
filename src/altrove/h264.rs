@@ -75,10 +75,19 @@ pub struct Encoder {
 
 impl Encoder {
     pub fn new(width: u32, height: u32) -> Result<Self> {
+        Self::with(width, height, 700_000, UsageType::CameraVideoRealTime)
+    }
+
+    /// Per lo schermo: abbastanza perché il testo si legga, senza riempire la rete.
+    pub fn for_screen(width: u32, height: u32) -> Result<Self> {
+        Self::with(width, height, 1_800_000, UsageType::ScreenContentRealTime)
+    }
+
+    fn with(width: u32, height: u32, bits: u32, usage: UsageType) -> Result<Self> {
         let config = EncoderConfig::new()
-            .bitrate(BitRate::from_bps(700_000))
+            .bitrate(BitRate::from_bps(bits))
             .max_frame_rate(FrameRate::from_hz(RATE as f32))
-            .usage_type(UsageType::CameraVideoRealTime)
+            .usage_type(usage)
             .rate_control_mode(RateControlMode::Bitrate)
             .profile(Profile::Baseline)
             .intra_frame_period(IntraFramePeriod::from_num_frames(RATE * 4))

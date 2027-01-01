@@ -1,6 +1,6 @@
 [package]
 name = "piuma"
-version = "0.11.0"
+version = "0.12.1"
 edition = "2024"
 description = "Lightweight native desktop client for multiple WhatsApp, Telegram and Tacitus accounts"
 license = "MIT"
@@ -64,6 +64,7 @@ objc2-video-toolbox = { version = "0.3", default-features = false, features = ["
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFBase", "CFDictionary", "CFNumber", "CFString"] }
 objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "objc2-core-video"] }
 objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVPixelBuffer", "CVImageBuffer", "CVBuffer", "CVReturn"] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "SCContentSharingPicker", "SCShareableContent", "SCStream", "bitflags", "block2", "dispatch2", "objc2-core-foundation", "objc2-core-media"] }
 coreaudio-rs = "0.14"
 objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
 
@@ -85,7 +86,12 @@ rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "w
 # Con PulseAudio o PipeWire si vedono i dispositivi veri, con il loro nome; senza, si usa ALSA.
 cpal = { version = "0.18", features = ["pulseaudio"] }
 
+# Lo schermo in chiamata: la finestra di scelta la dà il sistema, le immagini PipeWire, che si cerca solo allora.
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast"] }
+libloading = "0.8"
+
 [target.'cfg(windows)'.dependencies]
+windows-capture = "2.1"
 windows-registry = "0.6"
 
 # Sul Mac serve solo alle prove.

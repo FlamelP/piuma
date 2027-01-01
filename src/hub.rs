@@ -44,6 +44,16 @@ pub enum Vague {
     Month,
 }
 
+/// Se scaricare foto e file di una persona. In ordine di prudenza.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Consent {
+    Allow,
+    #[default]
+    Ask,
+    Block,
+}
+
 /// Informazioni che cambiano di continuo e non vanno su disco.
 #[derive(Clone, Debug, Default)]
 pub struct Live {
@@ -64,6 +74,8 @@ pub struct Live {
     pub group: Option<GroupInfo>,
     /// Su Tacitus: chi è nella chiamata di gruppo in corso, me compreso.
     pub in_call: Vec<String>,
+    /// Su Tacitus: se accettare le sue foto. Per la chat vuota, `Block` li rifiuta a tutti.
+    pub files: Consent,
     /// Su Tacitus: chi non ha ancora potuto leggere qualcosa che ho scritto da qui.
     pub unreached: Vec<String>,
     /// Messaggi sponsorizzati da Telegram, e quando sono stati chiesti.
@@ -71,6 +83,13 @@ pub struct Live {
     pub ads_at: i64,
     /// Annunci da mostrare sopra il video che si sta guardando.
     pub film: FilmAds,
+}
+
+impl Live {
+    /// In linea adesso. Telegram dice anche fino a quando vale.
+    pub fn here(&self) -> bool {
+        self.online && (self.expires == 0 || self.expires > jiff::Timestamp::now().as_second())
+    }
 }
 
 /// Secondi di visione prima del primo annuncio e tra uno e l'altro, scelti da Telegram.
@@ -163,6 +182,8 @@ pub struct Member {
     pub name: String,
     pub admin: bool,
     pub me: bool,
+    /// Su Tacitus lo dice il gruppo, anche di chi non è tra i contatti.
+    pub online: bool,
     /// Come il gruppo chiama questa persona: serve per le menzioni.
     pub address: String,
 }
@@ -192,6 +213,7 @@ pub struct Hub {
     pub ctx: eframe::egui::Context,
     statuses: Mutex<HashMap<String, Status>>,
     revision: AtomicU64,
+    redrawn: Mutex<Vec<String>>,
     live: Mutex<HashMap<(String, String), Live>>,
     found: Mutex<HashMap<String, Found>>,
     /// La chat aperta nella finestra: account e identificativo.
@@ -218,6 +240,7 @@ impl Hub {
             ctx,
             statuses: Mutex::default(),
             revision: AtomicU64::new(1),
+            redrawn: Mutex::default(),
             live: Mutex::default(),
             found: Mutex::default(),
             viewing: Mutex::default(),
@@ -278,9 +301,29 @@ impl Hub {
         live.get(&(account.into(), chat.into())).cloned().unwrap_or_default()
     }
 
+    pub fn is_online(&self, account: &str, person: &str) -> bool {
+        let live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        live.get(&(account.into(), person.into())).is_some_and(Live::here)
+    }
+
+    /// Chi del gruppo è in linea, tolto chi guarda.
+    pub fn here(&self, account: &str, member: &Member) -> bool {
+        !member.me && (member.online || self.is_online(account, &member.id))
+    }
+
     pub fn update_live(&self, account: &str, chat: &str, change: impl FnOnce(&mut Live)) {
         change(self.live.lock().unwrap_or_else(|p| p.into_inner()).entry((account.into(), chat.into())).or_default());
         self.changed();
+    }
+
+    /// Un'immagine cambiata senza cambiare nome: chi la mostra deve rileggerla.
+    pub fn redrawn(&self, path: &std::path::Path) {
+        self.redrawn.lock().unwrap_or_else(|p| p.into_inner()).push(path.to_string_lossy().into_owned());
+        self.changed();
+    }
+
+    pub fn take_redrawn(&self) -> Vec<String> {
+        std::mem::take(&mut *self.redrawn.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     /// D'ora in poi interessa solo questa chat.
@@ -293,7 +336,10 @@ impl Hub {
     /// Senza collegamento non si sa più chi è in linea.
     pub fn forget_online(&self, account: &str) {
         let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
-        live.iter_mut().filter(|((a, _), _)| a == account).for_each(|(_, l)| (l.online, l.in_call) = (false, Vec::new()));
+        live.iter_mut().filter(|((a, _), _)| a == account).for_each(|(_, l)| {
+            (l.online, l.in_call) = (false, Vec::new());
+            l.group.iter_mut().flat_map(|g| &mut g.members).for_each(|m| m.online = false);
+        });
     }
 
     /// La chat aperta, di cui interessa sapere se l'altra persona è in linea.

@@ -248,7 +248,7 @@ pub fn run(hub: &Hub, by: By, name: &str, arguments: &Value) -> Outcome {
             vec![Action::Forward { chat: id, id: msg.id, to }]
         }
         "star" => vec![Action::Star { chat: id, id: target()?.id, on: on() }],
-        "pin" => vec![Action::PinMessage { chat: id, id: target()?.id }],
+        "pin" => vec![Action::PinMessage { chat: id, id: target()?.id, on: on() }],
         "retry" => {
             crate::queue::accept(hub, account, Action::Retry { chat: id, id: target()?.id });
             return Ok(done());

@@ -386,6 +386,7 @@ impl App {
             let circle = Rect::from_center_size(pos2(rect.center().x, rect.top() + 40.0), vec2(58.0, 58.0));
             self.portrait(ui, circle, &chat.account, &chat.id, &chat.title);
             self.network_mark(ui, circle, chat, back);
+            self.online_dot(ui, circle, &chat.account, &chat.id, back);
             if unread {
                 let at = pos2(circle.right() + 5.0, circle.top() + 7.0);
                 ui.painter().rect_filled(badge(ui.painter(), at, &count(chat.unread), fill, on_fill).expand(2.0), 11.0, back);
@@ -415,6 +416,7 @@ impl App {
         let circle = Rect::from_min_size(rect.min + vec2(6.0, 8.0), vec2(44.0, 44.0));
         self.portrait(ui, circle, &chat.account, &chat.id, &chat.title);
         self.network_mark(ui, circle, chat, back);
+        self.online_dot(ui, circle, &chat.account, &chat.id, back);
         let left = circle.right() + 11.0;
         let mut right = rect.right() - 8.0;
         let top = rect.top() + 11.0;
@@ -457,6 +459,13 @@ impl App {
         theme::tile(ui.painter(), mark, self.cover(&chat.account), chat.network);
     }
 
+    /// Chi è in linea ha un pallino verde. In basso a sinistra, perché gli altri angoli sono già presi.
+    pub(super) fn online_dot(&self, ui: &Ui, circle: Rect, account: &str, person: &str, back: Color32) {
+        if self.hub.is_online(account, person) {
+            dot(ui, circle, back);
+        }
+    }
+
     /// Foto del profilo se già scaricata, altrimenti le iniziali. L'account lo dice la tesserina.
     pub(super) fn portrait(&mut self, ui: &Ui, rect: Rect, account: &str, chat: &str, title: &str) {
         self.photo_or(ui, rect, account, chat, title, Theme::face(title));
@@ -497,11 +506,24 @@ impl App {
             egui::Image::new(&texture).corner_radius((rect.height() / 2.0) as u8).paint_at(ui, rect);
             return;
         }
+        if id == crate::tacitus::NOTES {
+            ui.painter().circle_filled(rect.center(), rect.height() / 2.0, color);
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon::BOOKMARK_SIMPLE, FontId::proportional(rect.height() * 0.5), Color32::WHITE);
+            return;
+        }
         theme::initials(ui.painter(), rect, color, name);
     }
 }
 
 /// Posto nella barra: 40 punti, con il nome al passaggio.
+pub(super) fn dot(ui: &Ui, circle: Rect, back: Color32) {
+    let radius = circle.height() / 2.0;
+    let at = circle.center() + vec2(-radius, radius) * std::f32::consts::FRAC_1_SQRT_2;
+    let size = (radius * 0.26).clamp(4.0, 7.0);
+    ui.painter().circle_filled(at, size + 2.0, back);
+    ui.painter().circle_filled(at, size, Theme::of(ui).online());
+}
+
 fn slot(ui: &mut Ui, name: &str, on: bool) -> (Rect, Response) {
     let (rect, response) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
     if on || response.hovered() || response.has_focus() {

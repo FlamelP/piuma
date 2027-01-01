@@ -17,7 +17,7 @@ use crate::actions::Action;
 use crate::giphy;
 use crate::scribe::Work;
 use crate::audio::{Player, Recorder};
-use crate::hub::{EVERYONE, Live, Member};
+use crate::hub::{Consent, EVERYONE, Live, Member};
 use crate::clip::Clip;
 use crate::whatsapp::LinkCard;
 use crate::store::{ChatRow, Kind, Msg, Network, Reaction, Reader, delivery, once, role};
@@ -128,6 +128,7 @@ impl App {
             .show(ui, |ui| self.composer(ui, &chat, cover));
         self.elsewhere(ui, &chat);
         self.join_bar(ui, &chat);
+        self.pin_bar(ui, &chat);
         if chat.role == crate::store::role::TELEGRAM_BOT
             && let Some(ad) = self.hub.live(&chat.account, &chat.id).ads.first()
         {
@@ -164,10 +165,14 @@ impl App {
         } else if live.blocked {
             t!("Contatto bloccato", "Blocked contact").into()
         } else if let Some(group) = &live.group {
-            match group.total.max(group.members.len()) {
+            let people = match group.total.max(group.members.len()) {
                 0 => String::new(),
                 1 => t!("1 persona", "1 person").into(),
                 n => tf!("{n} persone", "{n} people"),
+            };
+            match group.members.iter().filter(|m| self.hub.here(&chat.account, m)).count() {
+                0 => people,
+                here => tf!("{people}, {here} in linea", "{people}, {here} online"),
             }
         } else {
             let known = super::presence(&live, true);
@@ -178,6 +183,7 @@ impl App {
         // Foto e nome al centro, uno sotto l'altro; il nome apre le informazioni.
         let circle = Rect::from_center_size(pos2(area.center().x, area.top() + 20.0), vec2(40.0, 40.0));
         self.portrait(ui, circle, &chat.account, &chat.id, &chat.title);
+        self.online_dot(ui, circle, &chat.account, &chat.id, t.page);
         self.enlargeable(ui, circle, Id::unique("foto-testata"), &chat.account, &chat.id, &chat.title);
         let one_line = |text: &str, font: FontId, color: Color32, width: f32| {
             let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
@@ -502,6 +508,33 @@ impl App {
         });
         if join {
             self.act(&chat.account, Action::Call { chat: chat.id.clone(), video: false, link: false, agent: false });
+        }
+    }
+
+    /// I messaggi fissati: premendo si va a quello scritto qui, e la volta dopo a quello prima.
+    fn pin_bar(&mut self, ui: &mut Ui, chat: &ChatRow) {
+        let count = self.pins.len();
+        let shown = if self.pin < count { self.pin } else { 0 };
+        let Some(id) = self.pins.get(shown).cloned() else { return };
+        let Some(msg) = self.hub.store.message(&chat.account, &chat.id, &id) else { return };
+        let t = Theme::of(ui);
+        let text = msg.summary();
+        let bar = Frame::new().fill(t.side).corner_radius(14).outer_margin(Margin { left: 12, right: 12, top: 4, bottom: 0 }).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon::PUSH_PIN).size(16.0).color(t.ink));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if count > 1 {
+                        ui.label(RichText::new(tf!("{} di {count}", "{} of {count}", shown + 1)).size(12.5).color(t.soft));
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(RichText::new(&text).color(t.ink)).selectable(false).truncate()));
+                });
+            });
+        });
+        let bar = bar.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("Vai al messaggio fissato", "Go to the pinned message"));
+        bar.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tf!("Messaggio fissato: {text}", "Pinned message: {text}")));
+        if bar.clicked() {
+            self.pin = (shown + 1) % count;
+            self.jump(ui.ctx(), id);
         }
     }
 
@@ -1516,7 +1549,15 @@ impl App {
         let light = matches!(msg.kind, Kind::Image | Kind::Sticker | Kind::Voice | Kind::Gif);
         let sound = self.sticker_sound(chat, msg);
         let ready = here && sound.as_ref().is_none_or(|path| path.exists());
-        if !ready && light && self.setting("auto_download", true) && ui.is_rect_visible(ui.max_rect().intersect(ui.clip_rect()))
+        // Su Tacitus le prime foto di un contatto aspettano un sì.
+        let consent = if here || chat.network != Network::Tacitus { Consent::Allow } else { crate::tacitus::consent(&self.hub, chat, msg) };
+        let open = consent == Consent::Allow;
+        let get = match consent {
+            Consent::Allow => t!("Scarica", "Download"),
+            Consent::Ask => t!("Aspetta che tu la accetti", "Waiting for you to accept"),
+            Consent::Block => t!("Bloccata", "Blocked"),
+        };
+        if !ready && light && open && self.setting("auto_download", true) && ui.is_rect_visible(ui.max_rect().intersect(ui.clip_rect()))
             && self.requested.insert(format!("file {} {}", chat.id, msg.id))
         {
             wishes.push(Wish::Act(fetch(true)));
@@ -1564,10 +1605,10 @@ impl App {
                         let text = match other {
                             Err(()) if here => t!("Immagine non leggibile", "Couldn't read the image"),
                             _ if here => t!("Carico…", "Loading…"),
-                            _ => t!("Scarica", "Download"),
+                            _ => get,
                         };
                         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, FontId::proportional(13.0), soft);
-                        if response.clicked() && !here {
+                        if response.clicked() && !here && open {
                             wishes.push(Wish::Act(download()));
                         }
                     }
@@ -1606,10 +1647,10 @@ impl App {
                         let text = match other {
                             Err(()) => t!("Immagine non leggibile", "Couldn't read the image"),
                             _ if here => t!("Carico…", "Loading…"),
-                            _ => t!("Scarica", "Download"),
+                            _ => get,
                         };
                         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, FontId::proportional(13.0), soft);
-                        if response.clicked() && !here {
+                        if response.clicked() && !here && open {
                             wishes.push(Wish::Act(download()));
                         }
                     }
@@ -1650,10 +1691,10 @@ impl App {
                 ui.painter().text(at, egui::Align2::CENTER_CENTER, glyph, FontId::proportional(20.0), ink);
                 let right = rect.right();
                 line(ui, name, rect.min + vec2(48.0, 6.0), right, bold_font(13.0), ink);
-                let hint = if here { t!("Apri", "Open") } else { t!("Scarica", "Download") };
+                let hint = if here { t!("Apri", "Open") } else { get };
                 line(ui, hint, rect.min + vec2(48.0, 23.0), right, FontId::proportional(12.0), soft);
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{hint} {name}")));
-                if response.clicked() {
+                if response.clicked() && (here || open) {
                     wishes.push(if here { Wish::OpenFile(msg.file.clone()) } else { Wish::Act(download()) });
                 }
             }
@@ -1910,6 +1951,18 @@ impl App {
         }
 
         ui.spacing_mut().item_spacing.y = 6.0;
+        if chat.network == Network::Tacitus && live.files == Consent::Ask && crate::tacitus::asks(&self.hub, chat, &self.messages) {
+            ui.label(bold(&tf!("Accettare foto e video da {}?", "Accept photos and videos from {}?", chat.title), 14.0));
+            let note = t!("Se accetti, riceverai anche i prossimi. Se rifiuti, blocchi tutti i suoi file. Puoi cambiare scelta nelle informazioni della chat.", "If you accept, you'll get the next ones too. If you decline, all their files are blocked. You can change this in the chat's info.");
+            ui.label(RichText::new(note).size(13.0).color(t.soft));
+            ui.horizontal(|ui| {
+                for (text, consent) in [(t!("Accetta", "Accept"), Consent::Allow), (t!("Rifiuta", "Decline"), Consent::Block)] {
+                    if if consent == Consent::Allow { super::theme::primary(ui, text, cover, true) } else { plain(ui, text) } {
+                        self.act(&chat.account, Action::AcceptFiles { chat: chat.id.clone(), consent });
+                    }
+                }
+            });
+        }
         if let Some(note) = self.waiting_for(chat, &live) {
             ui.label(egui::RichText::new(note).size(13.0).color(t.soft));
         }
@@ -2008,6 +2061,8 @@ impl App {
                 t!("Si vedrà una volta sola", "Will be viewed once").into()
             } else if !self.attachments.is_empty() {
                 t!("Aggiungi una didascalia", "Add a caption").into()
+            } else if chat.role == role::TACITUS_NOTES {
+                t!("Scrivi una nota per te", "Write a note to yourself").into()
             } else if ui.available_width() < 480.0 {
                 tf!("Messaggio da {label}", "Message from {label}")
             } else {
@@ -2497,8 +2552,10 @@ fn message_menu(ui: &mut Ui, chat: &ChatRow, msg: &Msg, wishes: &mut Vec<Wish>) 
         item(ui, if msg.starred { t!("Togli dagli importanti", "Unstar") } else { t!("Segna come importante", "Star") }, Wish::Act(Action::Star { chat: to(), id: id(), on: !msg.starred }));
     }
     let tacitus = chat.network == Network::Tacitus;
-    if !tacitus {
-        item(ui, if whatsapp { t!("Fissa nella chat per 7 giorni", "Pin in chat for 7 days") } else { t!("Fissa nella chat", "Pin in chat") }, Wish::Act(Action::PinMessage { chat: to(), id: id() }));
+    if tacitus {
+        item(ui, if msg.pinned { t!("Togli dai fissati", "Unpin") } else { t!("Fissa nella chat", "Pin in chat") }, Wish::Act(Action::PinMessage { chat: to(), id: id(), on: !msg.pinned }));
+    } else {
+        item(ui, if whatsapp { t!("Fissa nella chat per 7 giorni", "Pin in chat for 7 days") } else { t!("Fissa nella chat", "Pin in chat") }, Wish::Act(Action::PinMessage { chat: to(), id: id(), on: true }));
     }
     if msg.kind.has_file() && msg.once == 0 {
         item(ui, t!("Salva in Download", "Save to Downloads"), Wish::Save(msg.clone()));

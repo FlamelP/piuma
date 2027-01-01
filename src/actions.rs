@@ -51,7 +51,7 @@ pub enum Action {
     /// Quando l'altro ha letto un messaggio, che Telegram dice solo se richiesto. Senza `id`, l'ultimo letto.
     ReadTime { chat: String, id: Option<String> },
     Star { chat: String, id: String, on: bool },
-    PinMessage { chat: String, id: String },
+    PinMessage { chat: String, id: String, on: bool },
     Forward { chat: String, id: String, to: Vec<String> },
     Vote { chat: String, id: String, options: Vec<String> },
     /// L'immagine grande di un collegamento.
@@ -88,10 +88,14 @@ pub enum Action {
     /// Passa alla fotocamera appena scelta.
     OtherCamera,
     Camera { on: bool },
+    /// Mostra agli altri lo schermo, o una finestra. Solo su Tacitus.
+    Share { on: bool },
     Ephemeral { chat: String, seconds: u32 },
     NewChat { phone: String },
     /// Risponde a chi chiede di scrivere, o a un invito in un gruppo.
     Respond { chat: String, accept: bool },
+    /// Se scaricare foto e file di chi scrive in questa chat. Vuota vale per tutti.
+    AcceptFiles { chat: String, consent: crate::hub::Consent },
     // gruppi
     Info { chat: String },
     CreateGroup { name: String, people: Vec<String> },
@@ -130,7 +134,8 @@ pub enum Action {
     AdReport { id: Vec<u8>, option: Vec<u8> },
     ProfileName { name: String },
     ProfileAbout { text: String },
-    ProfilePhoto { path: PathBuf },
+    /// Senza un file, la foto si toglie.
+    ProfilePhoto { path: Option<PathBuf> },
     Logout,
 }
 
@@ -619,12 +624,17 @@ impl Worker {
                 }
                 store.set_starred(account, &chat, &id, on)?;
             }
-            Action::PinMessage { chat, id } => {
+            Action::PinMessage { chat, id, on } => {
                 let msg = self.message(&chat, &id)?;
                 let (to, sender) = self.people_of(&chat, &msg)?;
                 let target = MessageRef::new(&to, MessageId::new(&id)?, Some(&sender), msg.from_me)?;
-                client.pin_message(&target, PinDuration::Days7).await?;
-                self.done(t!("Messaggio fissato per 7 giorni", "Message pinned for 7 days"));
+                if on {
+                    client.pin_message(&target, PinDuration::Days7).await?;
+                    self.done(t!("Messaggio fissato per 7 giorni", "Message pinned for 7 days"));
+                } else {
+                    client.unpin_message(&target).await?;
+                    self.done(t!("Messaggio non più fissato", "Message unpinned"));
+                }
             }
             Action::Forward { chat, id, to } => {
                 if self.message(&chat, &id)?.once > 0 {
@@ -810,8 +820,9 @@ impl Worker {
                 self.hub.changed();
             }
             Action::Asked { .. } => bail!("si apre prima di arrivare qui"),
-            Action::Respond { .. } => bail!("riguarda solo Tacitus"),
+            Action::Respond { .. } | Action::AcceptFiles { .. } => bail!("riguarda solo Tacitus"),
             Action::Camera { on } => crate::calls::look(&self.hub, on).await?,
+            Action::Share { .. } => bail!(t!("lo schermo si può condividere solo nelle chiamate Tacitus", "the screen can only be shared in Tacitus calls")),
             Action::OtherCamera => crate::calls::change_camera(&self.hub).await?,
             Action::HangUp => crate::calls::hang_up(&self.hub, client).await?,
             Action::Microphone { on } => crate::calls::mute(&self.hub, !on).await?,
@@ -1004,7 +1015,11 @@ impl Worker {
                 client.profile().set_status_text(&text).await?;
                 self.done(t!("Informazioni aggiornate", "About text updated"));
             }
-            Action::ProfilePhoto { path } => {
+            Action::ProfilePhoto { path: None } => {
+                client.profile().remove_profile_picture().await?;
+                self.done(t!("Foto tolta", "Photo removed"));
+            }
+            Action::ProfilePhoto { path: Some(path) } => {
                 let photo = tokio::task::spawn_blocking(move || square_jpeg(&path)).await??;
                 client.profile().set_profile_picture(photo).await?;
                 self.done(t!("Foto aggiornata", "Photo updated"));
@@ -1106,6 +1121,7 @@ impl Worker {
                 let id = self.hub.store.canonical(&self.account, &phone_first(&p.jid, p.phone_number.as_ref()));
                 let me = Some(&p.jid) == lid.as_ref() || Some(&p.jid) == pn.as_ref() || p.phone_number.as_ref() == pn.as_ref() && pn.is_some();
                 Member {
+                    online: false,
                     name: if me { t!("Tu", "You").into() } else { self.hub.store.name(&self.account, &id) },
                     admin: !matches!(p.participant_type, ParticipantType::Member),
                     address: p.jid.to_non_ad().to_string(),

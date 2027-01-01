@@ -27,7 +27,10 @@ Un'app leggera per macOS, Windows e Linux che tiene più account WhatsApp, Teleg
 - Dettagli dei gruppi: persone, permessi, media, community, chi ha letto (WhatsApp)
 - Ora di lettura dei tuoi messaggi e ultimo accesso, quando l’altra persona non li nasconde. WhatsApp dice l’ultimo accesso solo se anche tu ti mostri in linea mentre usi Piuma: si accende nelle impostazioni
 - Chiamate WhatsApp con cancellazione dell’eco e videochiamate sperimentali
-- Chiamate e videochiamate Tacitus, a due e di gruppo, cifrate da un capo all’altro. Se qualcuno condivide lo schermo, lo vedi
+- Chiamate e videochiamate Tacitus, a due e di gruppo, cifrate da un capo all’altro, con la condivisione dello schermo e un volume per ogni persona. Per mostrare il tuo schermo serve macOS 14 sul Mac, e PipeWire su Linux
+- Il resto di Tacitus: messaggi fissati, foto del profilo e nome utente, note per te, e un link o un codice QR per farti aggiungere. Le chat fissate o archiviate e i gruppi silenziati sono gli stessi su tutti i tuoi dispositivi
+- Le prime foto e i primi video di un contatto Tacitus aspettano il tuo sì, e puoi bloccare i file di una persona o di tutti
+- Chi è in linea ha un pallino verde nell’elenco delle chat e tra le persone di un gruppo. Su WhatsApp si vede solo nella chat aperta, e solo se ti mostri in linea anche tu
 - Microfono, altoparlanti e fotocamera a scelta, anche durante una chiamata. Senza microfono puoi comunque ascoltare. Il permesso si chiede prima della prima chiamata: sul Mac lo chiede il sistema, su Windows e Linux lo chiede Piuma. Se il sistema blocca l’accesso, Piuma dice dove sbloccarlo
 - Lettore interno per video H.264 in file MP4, MOV e M4V su Windows e Linux
 - Foto dei messaggi e del profilo da ingrandire con un clic
@@ -135,7 +138,7 @@ Altri siti vengono contattati solo per queste funzioni:
 ## Cosa manca
 
 - Chiamate su Telegram
-- Condividere il proprio schermo in chiamata, e spostare una chiamata Tacitus da un tuo dispositivo a un altro
+- Condividere il proprio schermo nelle chiamate WhatsApp, e spostare una chiamata Tacitus da un tuo dispositivo a un altro
 - Chiamate Tacitus sulle reti che bloccano il traffico UDP
 - Aggiungere altri dispositivi a un'identità Tacitus creata in Piuma
 - Chiamate di gruppo WhatsApp sugli account per cui WhatsApp non le ha attivate dai computer

@@ -58,6 +58,8 @@ pub struct Call {
     /// Nella chiamata passa anche il video.
     pub video: bool,
     pub camera: bool,
+    /// Gli altri vedono il mio schermo.
+    pub sharing: bool,
     /// L'altra persona chiede di passare al video.
     pub asked: bool,
     /// Si entra con un link: gli altri arrivano quando lo ricevono.
@@ -91,6 +93,8 @@ pub struct Calls {
     count: AtomicU64,
     /// Ultima immagine di ciascuno, da mostrare; niente vuol dire che ha spento il video.
     pictures: Mutex<HashMap<String, Option<ColorImage>>>,
+    /// Chi si vuole sentire più forte o più piano. Vale finché Piuma resta aperta.
+    volumes: Mutex<HashMap<String, f32>>,
     pub wire: Wire,
     /// Perché l'ultima chiamata non è riuscita, per chi l'ha chiesta da fuori.
     trouble: Mutex<Option<String>>,
@@ -108,6 +112,14 @@ impl Call {
 }
 
 impl Calls {
+    pub fn volume(&self, person: &str) -> f32 {
+        self.volumes.lock().unwrap_or_else(|p| p.into_inner()).get(person).copied().unwrap_or(1.0)
+    }
+
+    pub fn set_volume(&self, person: &str, volume: f32) {
+        self.volumes.lock().unwrap_or_else(|p| p.into_inner()).insert(person.into(), volume);
+    }
+
     pub fn trouble(&self) -> MutexGuard<'_, Option<String>> {
         self.trouble.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -160,7 +172,7 @@ impl Calls {
         self.pictures().clear();
         self.wire.clear();
         let (account, chat, name, id) = (account.into(), chat.into(), name.into(), id.into());
-        *line = Line { call: Some(Call { account, chat, name, stage, video, camera: false, asked: false, link: false, people: 0, muted: false, agent: false, since: None, number, id }), ..Line::default() };
+        *line = Line { call: Some(Call { account, chat, name, stage, video, camera: false, sharing: false, asked: false, link: false, people: 0, muted: false, agent: false, since: None, number, id }), ..Line::default() };
         Some(number)
     }
 
@@ -533,10 +545,10 @@ async fn follow(hub: &Arc<Hub>, account: &str, number: u64, handle: CallHandle, 
                 hub.changed();
             }
             // Alcuni telefoni parlano in Opus, che la libreria non decodifica: un lettore per ciascuno.
-            Some(CallEvent::ForeignAudio(packet)) => hear(&mut opus, &sound, OTHER.into(), &packet),
+            Some(CallEvent::ForeignAudio(packet)) => hear(&mut opus, &sound, OTHER.into(), &packet, 1.0),
             Some(CallEvent::ForeignGroupAudio(frame)) => {
                 let who = frame.device.as_ref().or(frame.sender.as_ref()).map(ToString::to_string).unwrap_or_default();
-                hear(&mut opus, &sound, who, &frame.data);
+                hear(&mut opus, &sound, who, &frame.data, 1.0);
             }
             Some(CallEvent::VideoKeyframeNeeded) => {
                 if let Some(camera) = &hub.calls.line().camera {
@@ -601,14 +613,15 @@ async fn follow(hub: &Arc<Hub>, account: &str, number: u64, handle: CallHandle, 
     }
 }
 
-pub fn hear(readers: &mut HashMap<String, audio::Decoder>, sound: &Sound, who: String, packet: &[u8]) {
+/// `volume` è quanto si vuole sentire questa persona: 1 è com'è arrivata.
+pub fn hear(readers: &mut HashMap<String, audio::Decoder>, sound: &Sound, who: String, packet: &[u8], volume: f32) {
     if !readers.contains_key(&who) {
         let Ok(new) = audio::Decoder::new() else { return };
         readers.insert(who.clone(), new);
     }
     let mut heard = Vec::new();
     if readers.get_mut(&who).is_some_and(|d| d.decode(packet, &mut heard).is_ok()) {
-        let voice = resample(&heard, 48_000, RATE).iter().map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16).collect();
+        let voice = resample(&heard, 48_000, RATE).iter().map(|s| ((s * volume).clamp(-1.0, 1.0) * 32767.0) as i16).collect();
         let _ = sound.others.try_send((who, voice));
     }
 }

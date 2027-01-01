@@ -18,6 +18,7 @@ use crate::calls::{self, OTHER, RATE, Sound, Stage};
 use crate::camera::Camera;
 use crate::devices::Kind;
 use crate::hub::{Hub, Notice};
+use crate::share::Share;
 use crate::{notify, permission};
 
 /// Quanto squilla una chiamata prima di arrendersi, come sul sito.
@@ -43,6 +44,8 @@ pub(super) enum Ask {
     Camera(Option<Camera>),
     /// Si sta passando a un'altra fotocamera: agli altri non si dice niente.
     Swap,
+    /// Lo schermo da mostrare, o niente se si è smesso.
+    Screen(Option<Share>),
     Muted,
     Frame(Value),
     People(Vec<Place>),
@@ -56,6 +59,7 @@ struct Desk {
     key: String,
     post: mpsc::UnboundedSender<Ask>,
     frames: async_channel::Sender<Vec<u8>>,
+    shots: async_channel::Sender<Vec<u8>>,
 }
 
 /// Le chiamate di questo collegamento: quella aperta e quelle in corso nei gruppi.
@@ -91,6 +95,7 @@ struct Seat {
     video: bool,
     asks: mpsc::UnboundedReceiver<Ask>,
     frames: async_channel::Receiver<Vec<u8>>,
+    shots: async_channel::Receiver<Vec<u8>>,
     post: mpsc::UnboundedSender<Ask>,
 }
 
@@ -133,8 +138,9 @@ impl Line {
         let number = self.hub.calls.open(&self.account, chat, &name, stage, if stage == Stage::Incoming { id } else { "" }, video)?;
         let (post, asks) = mpsc::unbounded_channel();
         let (camera, frames) = async_channel::bounded(8);
-        state.calls.desk = Some(Desk { number, key: if group { chat } else { id }.into(), post: post.clone(), frames: camera });
-        Some(Seat { number, chat: chat.into(), id: id.into(), group, video, asks, frames, post })
+        let (screen, shots) = async_channel::bounded(8);
+        state.calls.desk = Some(Desk { number, key: if group { chat } else { id }.into(), post: post.clone(), frames: camera, shots: screen });
+        Some(Seat { number, chat: chat.into(), id: id.into(), group, video, asks, frames, shots, post })
     }
 
     /// Qualcuno sta chiamando. Prima di far squillare si legge la proposta: se non si può, non si potrebbe nemmeno rispondere.
@@ -331,6 +337,18 @@ impl Line {
         self.post(Ask::Camera(Some(camera)))
     }
 
+    /// Che cosa mostrare si sceglie nella finestra del sistema. Chi ci ripensa non cambia niente.
+    pub(super) async fn share_screen(&self, on: bool) -> Result<()> {
+        if !on {
+            return self.post(Ask::Screen(None));
+        }
+        let (shots, post) = self.desk(|d| (d.shots.clone(), d.post.clone()))?;
+        match Share::open(shots, move || drop(post.send(Ask::Screen(None)))).await? {
+            Some(share) => self.post(Ask::Screen(Some(share))),
+            None => Ok(()),
+        }
+    }
+
     /// Passa alla fotocamera scelta adesso, senza che gli altri vedano il video fermarsi.
     pub(super) async fn change_camera(&self) -> Result<()> {
         if !self.hub.calls.current().is_some_and(|c| c.camera) {
@@ -412,6 +430,7 @@ struct Room {
     voice: audio::Encoder,
     readers: HashMap<String, audio::Decoder>,
     camera: Option<Camera>,
+    screen: Option<Share>,
     pictures: async_channel::Sender<Seen>,
     /// Segnali da rileggere tra poco: la chiave o la persona non c'è ancora.
     later: Vec<(Instant, Value)>,
@@ -458,6 +477,7 @@ impl Room {
             voice: audio::Encoder::for_calls(RATE)?,
             readers: HashMap::new(),
             camera: None,
+            screen: None,
             pictures,
             later: Vec::new(),
             answered: None,
@@ -539,12 +559,15 @@ impl Room {
         Ok(self.peers.len() - 1)
     }
 
-    /// Che cosa mando adesso: lo schermo da qui non si condivide.
+    /// Che cosa mando adesso, e su quali righe della descrizione.
     fn state_of(&self, n: usize) -> Value {
-        let on = self.camera.is_some();
-        let mut state = json!({"video": on, "cameraVideo": on, "screenShare": false, "dualVideoSupported": true, "audioMuto": self.muted()});
+        let (camera, screen) = (self.camera.is_some(), self.screen.is_some());
+        let mut state = json!({"video": camera || screen, "cameraVideo": camera, "screenShare": screen, "dualVideoSupported": true, "audioMuto": self.muted()});
         if let Some(camera) = self.peers[n].link.camera_name() {
             state["cameraMid"] = json!(camera);
+        }
+        if let Some(line) = self.peers[n].link.screen_name().filter(|_| screen) {
+            state["screenMid"] = json!(line);
         }
         state
     }
@@ -598,7 +621,7 @@ impl Room {
 
     async fn invite(mut self) -> Result<()> {
         let n = self.add(None)?;
-        let sdp = self.peers[n].link.offer(false).context("proposta vuota")?;
+        let sdp = self.peers[n].link.offer(false, false).context("proposta vuota")?;
         self.peers[n].line = first_line(&sdp);
         let offer = self.describe(n, "call.offer", &sdp)?;
         let invited = async {
@@ -723,7 +746,12 @@ impl Room {
                 Ok(voice) = self.microphone.recv() => self.speak(&voice)?,
                 Ok(frame) = self.seat.frames.recv() => {
                     for peer in self.peers.iter_mut().filter(|_| self.camera.is_some()) {
-                        peer.link.film(&frame)?;
+                        peer.link.film(&frame, false)?;
+                    }
+                }
+                Ok(frame) = self.seat.shots.recv() => {
+                    for peer in self.peers.iter_mut().filter(|_| self.screen.is_some()) {
+                        peer.link.film(&frame, true)?;
                     }
                 }
                 () = tokio::time::sleep_until(next.into()) => {}
@@ -757,6 +785,13 @@ impl Room {
                 self.camera = None;
                 calls::dark_again(self.hub(), self.seat.number);
                 self.show_film();
+                self.announce();
+            }
+            Ask::Screen(screen) => {
+                self.screen = screen;
+                let on = self.screen.is_some();
+                self.change(|c| c.sharing = on);
+                self.peers.iter_mut().for_each(|p| p.tries = 0);
                 self.announce();
             }
             Ask::Refresh(who) => {
@@ -1041,7 +1076,7 @@ impl Room {
 
     /// Una proposta nuova: la prima in un gruppo, o un cambio a chiamata aperta.
     fn propose(&mut self, n: usize, restart: bool) -> Result<()> {
-        let Some(sdp) = self.peers[n].link.offer(restart) else { return Ok(()) };
+        let Some(sdp) = self.peers[n].link.offer(restart, self.screen.is_some()) else { return Ok(()) };
         let peer = &mut self.peers[n];
         if peer.line.is_empty() {
             peer.line = first_line(&sdp);
@@ -1104,7 +1139,7 @@ impl Room {
             } else if !self.seat.group {
                 bail!(t!("La chiamata è caduta: il collegamento si è interrotto", "The call dropped: the connection was lost"));
             }
-        } else if self.camera.is_some() && peer.connected && !peer.link.can_film() && peer.tries < 3 {
+        } else if peer.connected && peer.tries < 3 && (self.camera.is_some() && !peer.link.can_film() || self.screen.is_some() && !peer.link.can_share()) {
             // La riga del video non c'era, o l'altro non l'aspettava: ci si riaccorda.
             self.peers[n].tries += 1;
             done = self.propose(n, false);
@@ -1119,6 +1154,15 @@ impl Room {
         Ok(next)
     }
 
+    /// A qualcuno serve un'immagine completa.
+    fn refresh(&self, screen: bool) {
+        match (&self.camera, &self.screen) {
+            (_, Some(mine)) if screen => mine.refresh(),
+            (Some(mine), _) if !screen => mine.refresh(),
+            _ => {}
+        }
+    }
+
     fn learn(&mut self, n: usize, news: News) -> Result<()> {
         match news {
             News::Candidate(way) if self.peers[n].known => self.tell_way(n, &way)?,
@@ -1129,20 +1173,16 @@ impl Room {
                 if !self.seat.group {
                     self.change(|c| (c.stage, c.since) = (Stage::Talking, Some(c.since.unwrap_or_else(Instant::now))));
                 }
-                if let Some(camera) = &self.camera {
-                    camera.refresh();
-                }
+                self.refresh(false);
+                self.refresh(true);
             }
             News::Cut => self.peers[n].cut = Some(Instant::now()),
             News::Back => (self.peers[n].cut, self.peers[n].restarts) = (None, 0),
-            News::Refresh => {
-                if let Some(camera) = &self.camera {
-                    camera.refresh();
-                }
-            }
+            News::Refresh { screen } => self.refresh(screen),
             News::Voice(packet) => {
                 if let (Some(sound), Some(place)) = (&self.sound, &self.peers[n].place) {
-                    calls::hear(&mut self.readers, sound, place_key(place), &packet);
+                    let volume = self.line.hub.calls.volume(&place.0);
+                    calls::hear(&mut self.readers, sound, place_key(place), &packet, volume);
                 }
             }
             News::Picture { screen, data, turn } => {

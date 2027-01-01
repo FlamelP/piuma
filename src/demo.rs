@@ -178,7 +178,7 @@ pub fn animate(hub: &Hub) {
         l.about = "In montagna quando posso".into();
     });
     hub.update_live(&accounts[2].id, &id(2), |l| l.typing = Some((String::new(), false, now)));
-    let member = |name: &str, admin, me| Member { id: format!("{name}@s.whatsapp.net"), name: name.into(), admin, me, address: String::new() };
+    let member = |name: &str, admin, me| Member { id: format!("{name}@s.whatsapp.net"), name: name.into(), admin, me, online: ["Giulia Conti", "Luca Neri"].contains(&name), address: String::new() };
     let people = |mine| {
         let mut all = vec![member("Tu", mine, true), member("Anna Rossi", true, false)];
         all.extend(["Giulia Conti", "Luca Neri", "Marco Bianchi", "Nonna Pina", "Paolo Greco", "Sara Riva"].map(|n| member(n, false, false)));

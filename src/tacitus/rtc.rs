@@ -137,6 +137,7 @@ fn show_picture(key: &mut SFrameReceiver, frame: &[u8]) -> Result<Vec<u8>> {
 struct Mine {
     voice: SFrameSender,
     camera: SFrameSender,
+    screen: SFrameSender,
 }
 
 struct Theirs {
@@ -197,7 +198,7 @@ pub enum News {
     Voice(Vec<u8>),
     Picture { screen: bool, data: Vec<u8>, turn: u8 },
     /// L'altro ha bisogno di un'immagine completa per ripartire.
-    Refresh,
+    Refresh { screen: bool },
 }
 
 pub struct Link {
@@ -214,6 +215,8 @@ pub struct Link {
     /// Le righe della descrizione che l'altro ha dichiarato: fotocamera e schermo.
     pub camera: Option<String>,
     pub screen: Option<String>,
+    /// La riga su cui va il proprio schermo, che si aggiunge la prima volta che si condivide.
+    shared: Option<Mid>,
     videos: Vec<Mid>,
     /// Le righe di una proposta non ancora accettata: la libreria annuncia solo quelle aggiunte dall'altro.
     promised: Vec<(MediaKind, Mid)>,
@@ -258,13 +261,13 @@ impl Link {
             let scouts = servers.iter().filter(|s| s.address.is_ipv4() == home.is_ipv4()).map(|s| Scout::new(s.clone(), now)).collect();
             plugs.push(Plug { home, socket, reader, scouts });
         }
-        Ok(Self { rtc, plugs, pending: None, started: now, spoken: 0, mine: None, theirs: None, plain: false, camera: None, screen: None, videos: Vec::new(), voices: Vec::new(), promised: Vec::new(), asked: None, news: VecDeque::new(), next: now })
+        Ok(Self { rtc, plugs, pending: None, started: now, spoken: 0, mine: None, theirs: None, plain: false, camera: None, screen: None, shared: None, videos: Vec::new(), voices: Vec::new(), promised: Vec::new(), asked: None, news: VecDeque::new(), next: now })
     }
 
     /// Cambia la chiave con cui si cifra da qui in poi.
     pub fn lock(&mut self, secret: &Secret, number: u8) -> Result<()> {
         let key = |kind| anyhow::Ok(SFrameSender::new(&derive_peer_media_epoch_secret(secret, kind)?, number));
-        self.mine = Some(Mine { voice: key("audio")?, camera: key("video")? });
+        self.mine = Some(Mine { voice: key("audio")?, camera: key("video")?, screen: key("screen")? });
         Ok(())
     }
 
@@ -292,9 +295,9 @@ impl Link {
     }
 
     /// Una proposta: la prima volta con voce e video, così accendere la fotocamera dopo non richiede altro.
-    pub fn offer(&mut self, restart: bool) -> Option<String> {
+    pub fn offer(&mut self, restart: bool, share: bool) -> Option<String> {
         let camera = self.camera_line();
-        let (voices, ready) = (self.voices.is_empty(), self.can_film());
+        let (voices, ready, shared) = (self.voices.is_empty(), self.can_film(), self.shared);
         let mut promised = Vec::new();
         let mut change = self.rtc.sdp_api();
         if voices {
@@ -304,6 +307,16 @@ impl Link {
             Some(mid) if !ready => change.set_direction(mid, Direction::SendRecv),
             Some(_) => {}
             None => promised.push((MediaKind::Video, change.add_media(MediaKind::Video, Direction::SendRecv, Some("piuma".into()), None, None))),
+        }
+        match shared {
+            None if share => {
+                let mid = change.add_media(MediaKind::Video, Direction::SendOnly, Some("piuma-schermo".into()), None, None);
+                self.shared = Some(mid);
+                promised.push((MediaKind::Video, mid));
+            }
+            // L'altro l'aveva spenta: si riaccende.
+            Some(mid) if share => change.set_direction(mid, Direction::SendOnly),
+            _ => {}
         }
         if restart {
             change.ice_restart(true);
@@ -328,6 +341,8 @@ impl Link {
     /// Nessuno ha risposto alla proposta: si resta com'era.
     pub fn give_up(&mut self) {
         self.pending = None;
+        // Una riga mai accettata non esiste.
+        self.shared = self.shared.filter(|mid| !self.promised.iter().any(|p| p.1 == *mid));
         self.promised.clear();
     }
 
@@ -356,16 +371,25 @@ impl Link {
     fn camera_line(&self) -> Option<Mid> {
         let named = |name: &Option<String>| self.videos.iter().copied().find(|mid| name.as_deref() == Some(&mid.to_string()));
         let screen = named(&self.screen);
-        named(&self.camera).filter(|mid| Some(*mid) != screen).or_else(|| self.videos.iter().copied().find(|mid| Some(*mid) != screen))
+        let free = |mid: &Mid| Some(*mid) != screen && Some(*mid) != self.shared;
+        named(&self.camera).filter(free).or_else(|| self.videos.iter().copied().find(free))
     }
 
     pub fn camera_name(&self) -> Option<String> {
-        self.camera_line().or(self.promised.iter().find(|p| p.0 == MediaKind::Video).map(|p| p.1)).map(|mid| mid.to_string())
+        self.camera_line().or(self.promised.iter().find(|p| p.0 == MediaKind::Video && Some(p.1) != self.shared).map(|p| p.1)).map(|mid| mid.to_string())
     }
 
     /// C'è già una riga su cui mandare la fotocamera, senza doversi riaccordare.
     pub fn can_film(&self) -> bool {
         self.camera_line().and_then(|mid| self.rtc.media(mid)).is_some_and(|m| m.direction().is_sending())
+    }
+
+    pub fn screen_name(&self) -> Option<String> {
+        self.shared.map(|mid| mid.to_string())
+    }
+
+    pub fn can_share(&self) -> bool {
+        self.shared.and_then(|mid| self.rtc.media(mid)).is_some_and(|m| m.direction().is_sending())
     }
 
     /// Un pacchetto di voce, e quanti campioni a 48 kHz dura.
@@ -381,11 +405,18 @@ impl Link {
         Ok(())
     }
 
-    pub fn film(&mut self, frame: &[u8]) -> Result<()> {
-        let Some(mid) = self.camera_line().filter(|_| self.rtc.is_connected() && self.can_film()) else { return Ok(()) };
+    /// Un fotogramma della fotocamera, o dello schermo: ognuno ha la sua riga e la sua chiave.
+    pub fn film(&mut self, frame: &[u8], screen: bool) -> Result<()> {
+        let (line, ready) = if screen { (self.shared, self.can_share()) } else { (self.camera_line(), self.can_film()) };
+        let Some(mid) = line.filter(|_| ready && self.rtc.is_connected()) else { return Ok(()) };
         let Some(writer) = self.rtc.writer(mid) else { return Ok(()) };
         let Some(pt) = h264(writer.payload_params().map(|p| (p.pt(), p.spec()))) else { return Ok(()) };
-        let data = if self.plain { frame.to_vec() } else { hide_picture(&mut self.mine.as_mut().context("chiave mancante")?.camera, frame)? };
+        let data = if self.plain {
+            frame.to_vec()
+        } else {
+            let mine = self.mine.as_mut().context("chiave mancante")?;
+            hide_picture(if screen { &mut mine.screen } else { &mut mine.camera }, frame)?
+        };
         let at = MediaTime::new(self.started.elapsed().as_micros() as u64 * 9 / 100, Frequency::NINETY_KHZ);
         writer.write(pt, Instant::now(), at, data)?;
         self.next = Instant::now();
@@ -491,7 +522,7 @@ impl Link {
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => self.news.push_back(News::Cut),
             Event::IceConnectionStateChange(IceConnectionState::Connected | IceConnectionState::Completed) => self.news.push_back(News::Back),
             Event::MediaAdded(new) => self.added(new.kind, new.mid),
-            Event::KeyframeRequest(_) => self.news.push_back(News::Refresh),
+            Event::KeyframeRequest(request) => self.news.push_back(News::Refresh { screen: Some(request.mid) == self.shared }),
             Event::MediaData(got) if self.voices.contains(&got.mid) => {
                 let opened = if self.plain { Some(got.data.to_vec()) } else { self.theirs.as_mut().and_then(|t| t.voice.decrypt_frame(&got.data).ok()) };
                 self.news.extend(opened.map(News::Voice));

@@ -6,7 +6,7 @@ use egui_phosphor::regular as icon;
 use super::theme::{Theme, bold, bold_font, check, icon_button, line, lines, primary};
 use super::{App, Panel, local, open_file, text};
 use crate::actions::Action;
-use crate::hub::{GroupInfo, Live};
+use crate::hub::{Consent, GroupInfo, Live};
 use crate::store::{ChatRow, Kind, Msg, Network, Shelf, role};
 
 /// Quante righe si vedono prima di "Mostra tutti".
@@ -76,6 +76,24 @@ impl App {
                 if !tacitus {
                     self.last_seen(ui, chat, &live);
                 }
+            }
+            if tacitus && chat.role == role::PLAIN {
+                section(ui, t!("Foto e file", "Photos and files"), None);
+                card(ui, |ui| {
+                    for (consent, text) in [
+                        (Consent::Ask, t!("Chiedi per foto e video", "Ask about photos and videos")),
+                        (Consent::Allow, t!("Accetta sempre", "Always accept")),
+                        (Consent::Block, t!("Blocca tutti i file", "Block all files")),
+                    ] {
+                        let on = live.files == consent;
+                        let glyph = if on { icon::RADIO_BUTTON } else { icon::CIRCLE };
+                        let choice = ui.add(egui::Button::new(format!("{glyph}  {text}")).frame(false));
+                        choice.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, text));
+                        if choice.clicked() && !on {
+                            self.act(&chat.account, Action::AcceptFiles { chat: chat.id.clone(), consent });
+                        }
+                    }
+                });
             }
             section(ui, t!("Sfondo", "Wallpaper"), None);
             card(ui, |ui| self.wall_picker(ui, &super::wall::key(&chat.account, &chat.id)));
@@ -154,6 +172,7 @@ impl App {
                     _ if chat.visiting => &[],
                     _ if matches!(chat.role, role::TACITUS_REQUEST | role::TACITUS_INVITE) => &[],
                     _ if chat.role == role::TACITUS_WAITING => &[DELETE],
+                    _ if chat.role == role::TACITUS_NOTES => &[CLEAR],
                     (true, _, true) => &[CLEAR, LEAVE],
                     (true, ..) if chat.network == Network::Tacitus => &[CLEAR, LEAVE],
                     _ if chat.network == Network::Tacitus && live.blocked => &[CLEAR, DELETE],
@@ -444,6 +463,10 @@ impl App {
                 }
                 let square = Rect::from_min_size(rect.min + vec2(0.0, 6.0), vec2(30.0, 30.0));
                 self.face(ui, square, &chat.account, &member.id, &member.name);
+                let here = self.hub.here(&chat.account, member);
+                if here {
+                    super::list::dot(ui, square, t.wash(response.hovered() || response.has_focus()));
+                }
                 let room = rect.right() - if member.admin { 52.0 } else { 0.0 };
                 let name = line(ui, &member.name, pos2(square.right() + 10.0, rect.top() + 12.0), room, FontId::proportional(14.0), t.ink);
                 if member.admin {
@@ -452,6 +475,7 @@ impl App {
                     ui.painter().text(tag.center(), Align2::CENTER_CENTER, "Admin", bold_font(11.0), t.ink);
                 }
                 let spoken = if member.admin { tf!("{}, amministratore", "{}, admin", member.name) } else { member.name.clone() };
+                let spoken = if here { tf!("{spoken}, in linea", "{spoken}, online") } else { spoken };
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &spoken));
                 if member.me {
                     continue;

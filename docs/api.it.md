@@ -79,7 +79,7 @@ Le chiamate `GET` prendono i valori dall'indirizzo, le `POST` da un oggetto JSON
 | `POST /v1/polls` | Invia un sondaggio: `question`, `options` (da 2 a 12) e `multiple`. Solo WhatsApp |
 | `POST /v1/votes` | Vota nel sondaggio `id` le risposte in `options`; vuoto, toglie il voto. Solo WhatsApp |
 | `POST /v1/star` | Segna il messaggio `id` come importante; con `on: false` toglie il segno. Solo WhatsApp |
-| `POST /v1/pin` | Fissa il messaggio `id` nella chat |
+| `POST /v1/pin` | Fissa il messaggio `id` nella chat; con `"on": false` lo toglie |
 | `POST /v1/retry` | Riprova a inviare il messaggio `id`, se non è partito |
 | `POST /v1/download` | Scarica il file del messaggio `id` e dice dove si trova. Uno sticker con il suono ha anche `sound`, il percorso del suo audio |
 | `POST /v1/typing` | Mostra che stai scrivendo; con `on: false` smette |

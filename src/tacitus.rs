@@ -2,11 +2,14 @@
 //! La cifratura è quella ufficiale di `tacitus-protocol`; qui ci sono il collegamento e la conservazione delle chiavi.
 
 mod calls;
+mod consent;
 mod content;
 mod devices;
 mod files;
 mod groups;
 mod pairing;
+mod personal;
+mod portraits;
 mod relay;
 mod rtc;
 
@@ -26,13 +29,15 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_websockets::{ClientBuilder, Limits, Message};
 
 use crate::actions::{Action, safe_name};
-use crate::hub::{Hub, Notice, Status};
+use crate::hub::{Consent, Hub, Notice, Status};
 use crate::pulse;
 use crate::queue::{self, Carried, Letter, Refused};
 use crate::store::{self, Kind, ME, Msg, PollOption, Store, delivery, role};
 use crate::telegram::{Command, ask};
 use content::{Body, Item};
 use devices::{Heard, News};
+pub use consent::{asks, consent};
+pub use personal::NOTES;
 
 /// Il server pubblico, già scritto nel campo: chi ne usa un altro lo cambia.
 pub const SERVER: &str = "tacitus.ethos-adamas.it";
@@ -277,6 +282,13 @@ pub fn server_address(given: &str) -> Option<String> {
     }
 }
 
+/// Il link con cui chi usa lo stesso server può aggiungere questa persona.
+pub fn invite_link(store: &Store, account: &str, id: &str) -> Option<String> {
+    let (_, keys) = kept(store, account, "me").ok()?.pop()?;
+    let keys: Keys = serde_json::from_str(&keys).ok()?;
+    Some(format!("{}/#add={id}", keys.server))
+}
+
 /// L'identificativo, da solo o dentro un link da condividere.
 pub fn person_id(given: &str) -> Option<String> {
     let given = given.trim();
@@ -440,6 +452,7 @@ async fn connect(
         }
     });
     line.present(&challenge)?;
+    hub.save(account, line.recall_consents());
     for who in &line.state().blocked {
         hub.update_live(account, who, |live| live.blocked = true);
     }
@@ -485,6 +498,7 @@ async fn connect(
                         tasks.spawn(async move { joining.join_groups().await });
                     }
                     Some("queue.drained") => {
+                        line.open_notes();
                         hub.set_status(account, Status::Online);
                         for bulky in [false, true] {
                             tasks.spawn(queue::run(hub.clone(), account.to_string(), line.clone(), bulky));
@@ -856,7 +870,9 @@ impl Line {
                     live.online = online;
                 });
                 self.meet(state, &who);
+                self.announce(state, &who);
             }
+            "identity.nickname.updated" => self.renamed(&text(&frame["nickname"])),
             "handshake.received" if !state.drained => state.early.push(frame.clone()),
             "handshake.received" => self.handshake(state, frame)?,
             "message.received" => self.letter(state, frame)?,
@@ -944,11 +960,8 @@ impl Line {
             return Ok(());
         }
         let payload = wire::reconnect_receipt_payload(&raw(&place.0)?, &raw(&self.me.id)?)?;
-        let content = json!({"type": "reconnect.receipt", "signature": encode(&self.me.sign(&payload)?), "profilePhoto": null});
-        let Some(session) = state.sessions.get_mut(place) else { return Ok(()) };
-        let body = seal(session, &Body::Content(content.to_string()), now_ms(), &message_id())?;
-        self.tell(addressed("message.send", place, &body));
-        Ok(())
+        let known = self.portrait_of(&place.0).map(|portrait| portrait.id());
+        self.whisper(state, place, &json!({"type": "reconnect.receipt", "signature": encode(&self.me.sign(&payload)?), "profilePhoto": known}))
     }
 
     fn letter(&self, state: &mut State, frame: &Value) -> Result<()> {
@@ -974,7 +987,9 @@ impl Line {
             }
         };
         let item = content::read(&plain);
-        if let Item::Receipt(signature) = &item {
+        let mut news = None;
+        if let Item::Receipt(signature, known) = &item {
+            news = known.clone();
             let session = state.sessions.get(&place).context("sessione")?;
             let (nickname, public) = (session.peer_nickname().context("nome")?.to_string(), session.peer_public_key().context("chiave")?);
             wire::verify_reconnect_receipt(&raw(&self.me.id)?, &IdentityDocument::new(&nickname, public.clone())?, &B64.decode(signature)?)?;
@@ -983,7 +998,18 @@ impl Line {
                 self.save(|c| self.keep_contact(c, who, contact));
             }
         }
-        self.store_item(who, who, &plain.message_id, plain.created_at, item, state.drained, |c| keep(c, &self.account, "session", &place_key(&place), &saved))
+        let item = match item {
+            Item::Portrait(portrait) => {
+                self.hang(state, who, portrait)?;
+                Item::Other
+            }
+            item => item,
+        };
+        self.store_item(who, who, &plain.message_id, plain.created_at, item, state.drained, |c| keep(c, &self.account, "session", &place_key(&place), &saved))?;
+        if let Some(known) = news {
+            self.portrait_known(state, &place, &known);
+        }
+        Ok(())
     }
 
     /// Mette in archivio ciò che è arrivato, insieme alle chiavi già avanzate: o tutto o niente.
@@ -1047,7 +1073,24 @@ impl Line {
                 }
                 hub.store.batch(advance)
             }
-            Item::Receipt(_) | Item::Other => hub.store.batch(advance),
+            Item::Pin { target, at } => {
+                let exists = known(&target).is_some();
+                if exists {
+                    self.hear(chat, &target, News::Pin(sender.into(), at));
+                }
+                hub.store.batch(|c| {
+                    advance(c)?;
+                    if exists { store::pin_message(c, account, chat, &target, at) } else { Ok(()) }
+                })
+            }
+            Item::Answer { target, accepted } => {
+                if alert && !accepted && known(&target).is_some_and(|m| m.from_me) {
+                    let name = hub.store.name(account, sender);
+                    hub.notify(Notice::Failed(tf!("{name} non accetta le foto e i file che mandi", "{name} doesn't accept the photos and files you send")));
+                }
+                hub.store.batch(advance)
+            }
+            Item::Receipt(..) | Item::Portrait(_) | Item::Other => hub.store.batch(advance),
         };
         hub.save(account, result);
         if let Some((target, names)) = votes {
@@ -1088,6 +1131,9 @@ impl Line {
 
     /// Cifra per ogni dispositivo dell'altra persona e consegna al server. Dice se è già arrivato o se aspetta lì.
     async fn deliver(&self, chat: &str, id: &str, body: &Body) -> Result<i64> {
+        if chat == NOTES {
+            return Ok(delivery::SENT);
+        }
         let group = self.state().groups.contains_key(chat) || self.hub.store.chat(&self.account, chat).is_some_and(|c| c.role == role::TACITUS_GROUP);
         if group {
             return self.deliver_to_group(chat, id, body).await;
@@ -1173,6 +1219,19 @@ impl Line {
 
     async fn execute(self: &Arc<Self>, action: Action) {
         let quiet = matches!(action, Action::Read { .. } | Action::Download { auto: true, .. });
+        if let Action::Download { chat, id, .. } = &action
+            && let (Some(row), Some(msg)) = (self.hub.store.chat(&self.account, chat), self.hub.store.message(&self.account, chat, id))
+            && let refused @ (Consent::Ask | Consent::Block) = consent(&self.hub, &row, &msg)
+        {
+            if !quiet {
+                self.hub.notify(Notice::Failed(if refused == Consent::Ask {
+                    t!("Prima accetta foto e video di questo contatto", "Accept this contact's photos and videos first").into()
+                } else {
+                    t!("I file di questa persona sono bloccati", "This person's files are blocked").into()
+                }));
+            }
+            return;
+        }
         let file = if let Action::Download { id, .. } = &action { Some(id.clone()) } else { None };
         if let Err(e) = self.act(action).await {
             if let Some(id) = file {
@@ -1193,6 +1252,7 @@ impl Line {
             // Cose che riguardano solo questo computer, o che Tacitus non ha.
             Action::Archive { .. } | Action::Mute { .. } | Action::PinChat { .. } | Action::MarkUnread { .. } => {
                 crate::actions::anticipate(store, account, &action)?;
+                self.share_habit(&action);
             }
             Action::Open { .. } | Action::Picture { .. } | Action::Typing { .. } | Action::ShowOnline { .. } | Action::LinkPicture { .. } | Action::ReadTime { .. } | Action::Reactors { .. } => {}
             Action::Read { chat } => {
@@ -1214,6 +1274,7 @@ impl Line {
             Action::Download { chat, id, .. } => self.download(&chat, &id).await?,
             Action::NewChat { phone } => self.request(&phone).await?,
             Action::Respond { chat, accept } => self.respond(&chat, accept).await?,
+            Action::AcceptFiles { chat, consent } => self.choose_consent(&chat, consent)?,
             Action::SaveContact { chat, first, last } => {
                 let full = format!("{first} {last}").trim().to_string();
                 store.batch(|c| {
@@ -1243,6 +1304,29 @@ impl Line {
                 self.deliver_now(&chat, &message_id(), &Body::Content(content.to_string())).await?;
                 store.react(account, &chat, &id, ME, &emoji)?;
                 self.share_reaction(&chat, &id, &self.me.id, &emoji);
+            }
+            Action::ProfileName { name } => {
+                let name = wire::normalize_nickname(&name).map_err(|_| anyhow!(t!("servono da 3 a 24 lettere, numeri o _", "use 3 to 24 letters, numbers or _")))?;
+                let at = now_ms();
+                let signature = self.me.sign(&wire::nickname_update_payload(&raw(&self.me.id)?, &name, at)?)?;
+                self.ask(json!({"type": "identity.nickname.update", "nickname": name, "updated_at": at, "signature": encode(&signature)})).await?;
+                self.renamed(&name);
+                self.share(json!({"kind": "identita.nickname", "nickname": name, "aggiornatoIl": at}), None);
+                self.hub.notify(Notice::Done(t!("Nome aggiornato", "Name updated").into()));
+            }
+            Action::ProfilePhoto { path } => {
+                let gone = path.is_none();
+                self.new_portrait(path).await?;
+                self.hub.notify(Notice::Done(if gone { t!("Foto tolta", "Photo removed") } else { t!("Foto aggiornata", "Photo updated") }.into()));
+            }
+            Action::PinMessage { id, .. } if !shared(&id) => bail!(t!("questo avviso non si può fissare", "this notice can't be pinned")),
+            Action::PinMessage { chat, id, on } => {
+                let (id, at) = (content::first_of_album(&id), now_ms());
+                let content = json!({"type": "chat.pin", "targetMessageId": id, "pinned": on, "pinnedAt": at});
+                self.deliver_now(&chat, &message_id(), &Body::Content(content.to_string())).await?;
+                let at = on.then_some(at);
+                store.pin_message(account, &chat, id, at)?;
+                self.share_pin(&chat, id, &self.me.id, at);
             }
             Action::Poll { chat, question, options, multiple } => {
                 if !self.state().groups.contains_key(&chat) {
@@ -1291,6 +1375,7 @@ impl Line {
             Action::HangUp => self.hang_up(),
             Action::Microphone { on } => self.mute(!on),
             Action::Camera { on } => self.look(on).await?,
+            Action::Share { on } => self.share_screen(on).await?,
             Action::OtherCamera => self.change_camera().await?,
             Action::Agent { on } => {
                 if !on {

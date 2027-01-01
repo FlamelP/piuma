@@ -148,6 +148,9 @@ pub struct App {
     /// Messaggi da leggere per account, senza le chat silenziate.
     unread: HashMap<String, i64>,
     messages: Vec<Msg>,
+    /// I messaggi fissati nella chat aperta, dal più recente, e quello mostrato in cima.
+    pins: Vec<String>,
+    pin: usize,
     /// Chi ha letto, sotto l'ultimo messaggio letto da ciascuno.
     readers: HashMap<String, Vec<Reader>>,
     /// Chat fissata che si sta trascinando.
@@ -290,6 +293,8 @@ impl App {
             chats: Vec::new(),
             unread: HashMap::new(),
             messages: Vec::new(),
+            pins: Vec::new(),
+            pin: 0,
             readers: HashMap::new(),
             held: None,
             giphy: Giphy::default(),
@@ -704,7 +709,7 @@ impl App {
                 self.open = None;
                 self.messages.clear();
             }
-            "tacitus-server" | "tacitus-nome" | "tacitus-collega" | "tacitus-codice" | "tacitus-tolto" | "tacitus-id" | "tacitus-richiesta" | "tacitus-attesa" | "tacitus-nuova" | "tacitus-chiamata" => {
+            "tacitus-server" | "tacitus-nome" | "tacitus-collega" | "tacitus-codice" | "tacitus-tolto" | "tacitus-id" | "tacitus-richiesta" | "tacitus-attesa" | "tacitus-nuova" | "tacitus-chiamata" | "tacitus-schermo" | "tacitus-note" | "tacitus-foto" | "tacitus-scelta" => {
                 let Ok(account) = self.hub.store.add_account(Network::Tacitus) else { return };
                 let (id, who) = (account.id.clone(), "7K3QD-M2XVA-9TBRE-4HWNC-P8JZG5");
                 self.answer = if scene == "tacitus-server" { crate::tacitus::SERVER.into() } else { String::new() };
@@ -719,6 +724,7 @@ impl App {
                 let _ = self.hub.store.set_setting(&format!("me {id}"), who);
                 let _ = self.hub.store.batch(|c| {
                     crate::store::put_chat(c, &id, who, Some("luca_neri"), jiff::Timestamp::now().as_second(), Some(1))?;
+                    c.execute("INSERT INTO tacitus VALUES(?1,'me','',?2)", [&id, r#"{"server":"https://tacitus.example.com","nickname":"","born":"","p256":"","mldsa":"","device":""}"#])?;
                     crate::store::put_role(c, &id, who, crate::store::role::TACITUS_REQUEST, "")
                 });
                 self.accounts = self.hub.store.accounts().unwrap_or_default();
@@ -739,7 +745,7 @@ impl App {
                         self.open_chat(chat);
                     }
                 }
-                if scene == "tacitus-chiamata" {
+                if matches!(scene, "tacitus-chiamata" | "tacitus-schermo") {
                     let _ = self.hub.store.batch(|c| {
                         crate::store::put_chat(c, &id, who, Some("Gita di domenica"), jiff::Timestamp::now().as_second(), Some(0))?;
                         crate::store::put_name(c, &id, "luca", "luca_neri", 2)?;
@@ -750,6 +756,45 @@ impl App {
                     if let Some(chat) = self.hub.store.chat(&id, who) {
                         self.open_chat(chat);
                     }
+                }
+                if matches!(scene, "tacitus-foto" | "tacitus-scelta") {
+                    let ago = |s| jiff::Timestamp::now().as_second() - s;
+                    let words = Msg { id: "a".into(), ts: ago(90), sender: who.into(), text: "Guarda che tramonto ieri".into(), status: crate::store::delivery::DELIVERED, ..Default::default() };
+                    let photo = Msg { id: "b".into(), ts: ago(60), kind: Kind::Image, text: String::new(), ..words.clone() };
+                    let _ = self.hub.store.batch(|c| {
+                        crate::store::put_role(c, &id, who, crate::store::role::PLAIN, "")?;
+                        crate::store::put_message(c, &id, who, &words, false)?;
+                        crate::store::put_message(c, &id, who, &photo, false).map(drop)
+                    });
+                    if let Some(chat) = self.hub.store.chat(&id, who) {
+                        self.open_chat(chat);
+                    }
+                    if scene == "tacitus-scelta" {
+                        self.show_panel(Panel::Info);
+                    }
+                }
+                if scene == "tacitus-note" {
+                    let notes = [("Chiavi di casa dalla vicina", 9000), ("Regalo per Sara: il libro sulle mappe", 5000), ("Treno di venerdì alle 17:42, binario 3", 1200)];
+                    let _ = self.hub.store.batch(|c| {
+                        crate::store::put_chat(c, &id, crate::tacitus::NOTES, Some(t!("Messaggi salvati", "Saved messages")), 0, None)?;
+                        crate::store::put_role(c, &id, crate::tacitus::NOTES, crate::store::role::TACITUS_NOTES, "")?;
+                        for (n, (text, ago)) in notes.into_iter().enumerate() {
+                            let note = Msg { id: n.to_string(), ts: jiff::Timestamp::now().as_second() - ago, from_me: true, text: text.into(), status: crate::store::delivery::SENT, ..Default::default() };
+                            crate::store::put_message(c, &id, crate::tacitus::NOTES, &note, false)?;
+                        }
+                        crate::store::pin_message(c, &id, crate::tacitus::NOTES, "0", Some(1))?;
+                        crate::store::pin_message(c, &id, crate::tacitus::NOTES, "2", Some(2))
+                    });
+                    if let Some(chat) = self.hub.store.chat(&id, crate::tacitus::NOTES) {
+                        self.open_chat(chat);
+                    }
+                }
+                // Io mostro il mio schermo, e Luca il suo.
+                if scene == "tacitus-schermo" && let Some(number) = self.hub.calls.open(&id, who, "Gita di domenica", crate::calls::Stage::Talking, "demo", true) {
+                    self.hub.calls.pose(number, 3);
+                    self.hub.calls.change(number, |c| c.sharing = true);
+                    let page = |i: usize| if (i / 320) % 12 > 6 && i % 320 > 30 && i % 320 < 90 + (i / 320 / 12 * 37) % 200 { Color32::from_gray(90) } else { Color32::from_gray(240) };
+                    self.hub.calls.show(number, "luca/schermo", Some(egui::ColorImage::new([320, 180], (0..320 * 180).map(page).collect())));
                 }
                 if scene == "tacitus-nuova" {
                     self.filter = Some(id);
@@ -1037,7 +1082,11 @@ impl App {
             Some(chat) => self.hub.store.messages(&chat.account, &chat.id, self.shown).unwrap_or_default(),
             None => Vec::new(),
         };
+        self.pins = self.open.as_ref().map(|c| self.hub.store.pins(&c.account, &c.id)).unwrap_or_default();
         self.transcripts = self.open.as_ref().map(|c| self.hub.store.transcripts(&c.account, &c.id)).unwrap_or_default();
+        for msg in &mut self.messages {
+            msg.pinned = self.pins.contains(&msg.id);
+        }
         self.readers.clear();
         let Some(chat) = self.open.as_ref().filter(|c| !c.is_channel()) else { return };
         let since = self.messages.iter().map(|m| m.ts).min().unwrap_or_default();
@@ -1082,6 +1131,7 @@ impl App {
         self.view = View::Chat;
         self.panel = None;
         self.shown = PAGE;
+        self.pin = 0;
         self.read_to = 0;
         self.reply = None;
         self.editing = None;
@@ -1577,6 +1627,9 @@ impl App {
         if self.updated() && !self.demo {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        for path in self.hub.take_redrawn() {
+            self.pictures.forget(&path);
+        }
         self.pictures.collect(ui.ctx());
         if let Some((account, chat, file)) = self.giphy.collect() {
             match file {
@@ -1791,8 +1844,7 @@ fn day_inside(ts: i64) -> String {
 
 /// "In linea" o l'ultimo accesso; `whole` se non c'è già un titolo che lo dice. Vuoto se non si sa.
 fn presence(live: &Live, whole: bool) -> String {
-    let still = live.online && (live.expires == 0 || live.expires > Timestamp::now().as_second());
-    if still {
+    if live.here() {
         return t!("In linea", "Online").into();
     }
     if let Some(seen) = live.online.then_some(live.expires).or(live.last_seen) {
@@ -2364,6 +2416,14 @@ mod tests {
         assert_eq!(presence(&live(true, now + 60), true), "In linea");
         assert!(presence(&live(true, now - 60), true).starts_with("Ultimo accesso"));
         assert_eq!(presence(&live(false, 0), true), "");
+        let hub = Hub::new(Store::in_memory().unwrap(), std::env::temp_dir(), Default::default());
+        hub.update_live("tg-1", "7", |l| *l = live(true, now + 60));
+        let member = |id: &str, online, me| crate::hub::Member { id: id.into(), online, me, ..Default::default() };
+        assert!(hub.is_online("tg-1", "7") && !hub.is_online("tg-1", "8") && !hub.is_online("tg-2", "7"));
+        assert!(hub.here("tg-1", &member("7", false, false)) && hub.here("tg-1", &member("8", true, false)));
+        assert!(!hub.here("tg-1", &member("7", true, true)), "chi guarda non si conta");
+        hub.update_live("tg-1", "7", |l| l.expires = now - 1);
+        assert!(!hub.is_online("tg-1", "7"));
         assert_eq!(presence(&Live { vague: Some(Vague::Week), ..Default::default() }, false), "In settimana");
     }
 

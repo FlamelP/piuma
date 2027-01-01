@@ -46,6 +46,11 @@ mod preview;
 mod pulse;
 mod queue;
 mod scribe;
+#[cfg(target_os = "linux")]
+#[path = "altrove/pipewire.rs"]
+mod pipewire;
+#[cfg_attr(not(target_os = "macos"), path = "altrove/share.rs")]
+mod share;
 mod sticker;
 mod store;
 mod system;

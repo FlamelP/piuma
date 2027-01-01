@@ -24,7 +24,9 @@ use crate::video::{BGRA, picture, settings};
 
 const H264: u32 = 0x6176_6331;
 /// Il ritmo che la libreria si aspetta da chi non ne dichiara un altro.
-const RATE: i32 = 15;
+pub const RATE: i32 = 15;
+/// Quanto può occupare al secondo il video della fotocamera.
+const BITS: i32 = 700_000;
 const START: [u8; 4] = [0, 0, 0, 1];
 
 type Show = Box<dyn Fn(ColorImage) + Send + Sync>;
@@ -35,7 +37,7 @@ struct Exit {
     key: Arc<AtomicBool>,
 }
 
-struct Encoder {
+pub struct Encoder {
     session: CFRetained<vt::VTCompressionSession>,
     exit: Box<Exit>,
     count: i64,
@@ -45,7 +47,7 @@ struct Encoder {
 unsafe impl Send for Encoder {}
 
 impl Encoder {
-    fn new(width: i32, height: i32, frames: async_channel::Sender<Vec<u8>>, key: Arc<AtomicBool>) -> Result<Self> {
+    pub fn new(width: i32, height: i32, bits: i32, frames: async_channel::Sender<Vec<u8>>, key: Arc<AtomicBool>) -> Result<Self> {
         let exit = Box::new(Exit { frames, key });
         // SAFETY: `exit` sta fermo in memoria e vive più della sessione, che si chiude in `drop`.
         unsafe {
@@ -58,7 +60,7 @@ impl Encoder {
                 (vt::kVTCompressionPropertyKey_RealTime, CFBoolean::new(true)),
                 (vt::kVTCompressionPropertyKey_ProfileLevel, vt::kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel),
                 (vt::kVTCompressionPropertyKey_AllowFrameReordering, CFBoolean::new(false)),
-                (vt::kVTCompressionPropertyKey_AverageBitRate, &number(700_000)),
+                (vt::kVTCompressionPropertyKey_AverageBitRate, &number(bits)),
                 (vt::kVTCompressionPropertyKey_MaxKeyFrameInterval, &number(RATE * 4)),
                 (vt::kVTCompressionPropertyKey_ExpectedFrameRate, &number(RATE)),
             ];
@@ -73,7 +75,7 @@ impl Encoder {
         }
     }
 
-    fn encode(&mut self, image: &cv::CVPixelBuffer) {
+    pub fn encode(&mut self, image: &cv::CVPixelBuffer) {
         let key = self.exit.key.swap(false, Ordering::Relaxed);
         // SAFETY: l'immagine è viva per tutta la chiamata; la sessione la trattiene se le serve dopo.
         unsafe {
@@ -332,7 +334,7 @@ impl Eye {
         let mut encoder = self.encoder.lock().unwrap_or_else(|p| p.into_inner());
         if encoder.is_none() {
             let (width, height) = (cv::CVPixelBufferGetWidth(&image) as i32, cv::CVPixelBufferGetHeight(&image) as i32);
-            match Encoder::new(width, height, self.frames.clone(), self.key.clone()) {
+            match Encoder::new(width, height, BITS, self.frames.clone(), self.key.clone()) {
                 Ok(new) => *encoder = Some(new),
                 Err(e) => return eprintln!("video: {e:#}"),
             }
@@ -386,7 +388,7 @@ impl Camera {
         let key = Arc::new(AtomicBool::new(true));
         let (wish, out) = (key.clone(), frames.clone());
         std::thread::spawn(move || {
-            let mut encoder = Encoder::new(320, 240, out, wish.clone()).unwrap();
+            let mut encoder = Encoder::new(320, 240, BITS, out, wish.clone()).unwrap();
             // Finisce quando la fotocamera si spegne.
             for step in 0u32.. {
                 if Arc::strong_count(&wish) <= 2 {
@@ -489,7 +491,7 @@ mod tests {
     #[test]
     fn il_video_va_e_torna() {
         let (frames, received) = async_channel::bounded(32);
-        let mut encoder = Encoder::new(320, 240, frames, Arc::new(AtomicBool::new(true))).unwrap();
+        let mut encoder = Encoder::new(320, 240, BITS, frames, Arc::new(AtomicBool::new(true))).unwrap();
         for step in 0..10u8 {
             let image = image::RgbaImage::from_fn(320, 240, |x, _| image::Rgba(if x < 160 { [220, 30, 30, 255] } else { [20, 20, 120 + step, 255] }));
             // SAFETY: crea un'immagine nuova, copiata dalla nostra.

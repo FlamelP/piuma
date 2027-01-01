@@ -79,7 +79,7 @@ Any other service works, including one that runs on this computer: Piuma only ne
 | `POST /v1/polls` | Sends a poll: `question`, `options` (2 to 12) and `multiple`. WhatsApp only |
 | `POST /v1/votes` | Votes for `options` in poll `id`; an empty list removes the vote. WhatsApp only |
 | `POST /v1/star` | Stars message `id`; `on: false` removes the star. WhatsApp only |
-| `POST /v1/pin` | Pins message `id` in the chat |
+| `POST /v1/pin` | Pins message `id` in the chat; with `"on": false`, unpins it |
 | `POST /v1/retry` | Tries to send message `id` again, if it didn't go out |
 | `POST /v1/download` | Downloads the file of message `id` and says where it is. A sticker with sound also has `sound`, the path of its audio |
 | `POST /v1/typing` | Shows that you're typing; `on: false` stops |
