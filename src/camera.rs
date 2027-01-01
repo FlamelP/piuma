@@ -359,6 +359,9 @@ impl Session {
     }
 }
 
+#[cfg(test)]
+pub static PRETEND: AtomicBool = AtomicBool::new(false);
+
 /// La fotocamera accesa. Si spegne quando questo valore sparisce.
 pub struct Camera {
     session: Option<Session>,
@@ -368,9 +371,34 @@ pub struct Camera {
 
 impl Camera {
     pub async fn open(frames: async_channel::Sender<Vec<u8>>, show: impl Fn(ColorImage) + Send + Sync + 'static) -> Result<Self> {
+        #[cfg(test)]
+        if PRETEND.load(Ordering::Relaxed) {
+            return Ok(Self::pretend(frames));
+        }
         crate::permission::ask(Kind::Camera).await?;
         // L'avvio può durare qualche decimo di secondo.
         tokio::task::spawn_blocking(move || autoreleasepool(|_| Self::start(frames, Box::new(show)))).await?
+    }
+
+    /// Nelle prove: un video inventato, metà rosso e metà blu, compresso come quello vero.
+    #[cfg(test)]
+    fn pretend(frames: async_channel::Sender<Vec<u8>>) -> Self {
+        let key = Arc::new(AtomicBool::new(true));
+        let (wish, out) = (key.clone(), frames.clone());
+        std::thread::spawn(move || {
+            let mut encoder = Encoder::new(320, 240, out, wish.clone()).unwrap();
+            // Finisce quando la fotocamera si spegne.
+            for step in 0u32.. {
+                if Arc::strong_count(&wish) <= 2 {
+                    return;
+                }
+                let image = image::RgbaImage::from_fn(320, 240, |x, _| image::Rgba(if x < 160 { [220, 30, 30, 255] } else { [20, 20, 120 + (step % 60) as u8, 255] }));
+                // SAFETY: crea un'immagine nuova, copiata dalla nostra.
+                encoder.encode(&unsafe { crate::video::fill(&image, 320, 240) }.unwrap());
+                std::thread::sleep(std::time::Duration::from_millis(66));
+            }
+        });
+        Self { session: None, key, frames }
     }
 
     fn start(frames: async_channel::Sender<Vec<u8>>, show: Show) -> Result<Self> {

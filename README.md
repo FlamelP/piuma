@@ -27,6 +27,7 @@ A lightweight desktop app for macOS, Windows and Linux that keeps several WhatsA
 - Group details: people, permissions, shared media, communities, who read your message (WhatsApp)
 - When your messages were read and when people were last seen, unless they hide it. WhatsApp only shares last seen if you also show when you're online while using Piuma, which you can turn on in Settings
 - WhatsApp voice calls with echo cancellation and experimental video calls
+- Tacitus voice and video calls, one to one and in groups, encrypted end to end. If someone shares their screen, you see it
 - Choose your microphone, speakers and camera, even during a call. Without a microphone you can still listen. You're asked for permission before the first call: by the system on macOS, by Piuma on Windows and Linux. If the system blocks access, Piuma tells you where to allow it
 - Built-in video player for H.264 video in MP4, MOV and M4V files on Windows and Linux
 - Click any photo or profile picture to zoom in
@@ -36,7 +37,7 @@ A lightweight desktop app for macOS, Windows and Linux that keeps several WhatsA
 - A wallpaper for all chats, or a different one for each
 - Voice message transcription and dictation, done on your computer with [Whisper](https://github.com/ggml-org/whisper.cpp)
 - Optional MCP server that lets an AI read your WhatsApp chats and prepare drafts. With three more permissions it can send messages and tidy up chats, send files and voice messages, and make phone calls, speaking in your place. All are off by default, and it can never delete, block or leave groups. Settings has the steps for Claude, Claude Code, ChatGPT, Codex, Gemini CLI, Cursor, VS Code and LM Studio; any other app that runs local MCP servers can use it too
-- [Local API](docs/api.md) for your own programs: do everything you do in a chat, get a webhook for every message, and speak in WhatsApp calls, for example with an ElevenLabs voice. The docs can also be read in the app or downloaded. Off by default
+- [Local API](docs/api.md) for your own programs: do everything you do in a chat, get a webhook for every message, and speak in WhatsApp and Tacitus calls, for example with an ElevenLabs voice. The docs can also be read in the app or downloaded. Off by default
 - Interface in English and Italian, light and dark
 
 With real accounts linked it uses roughly 110 to 310 MB of memory on macOS, measured on one Apple silicon Mac. It hasn't been measured on Windows or Linux.
@@ -118,6 +119,7 @@ Other sites are contacted only for these features:
 | --- | --- |
 | Previews of links you write | the linked site |
 | Previews of links you receive | the linked site, unless you limit it to YouTube and Vimeo in Settings. Links that look personal, such as confirmations and invites, are never opened |
+| Tacitus calls | the device of the person you're talking to, which sees your network address, or the relay of your Tacitus server |
 | GIF search | GIPHY, with your own key |
 | Whisper model download | Hugging Face |
 | Checking for and downloading updates | GitHub |
@@ -132,7 +134,9 @@ Other sites are contacted only for these features:
 
 ## Not there yet
 
-- Telegram and Tacitus calls
+- Telegram calls
+- Sharing your own screen in a call, and moving a Tacitus call from one of your devices to another
+- Tacitus calls on networks that block UDP
 - Adding other devices to a Tacitus identity created in Piuma
 - WhatsApp group calls on accounts where WhatsApp hasn't enabled them for computers
 - Telegram Premium's custom emoji in reactions: ✨ appears in their place

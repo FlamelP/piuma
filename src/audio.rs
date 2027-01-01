@@ -17,25 +17,35 @@ const FRAME: usize = 960;
 /// Anticipo dichiarato nell'intestazione, in campioni a 48 kHz.
 const PRESKIP: u16 = 312;
 
-struct Encoder(*mut opus::OpusEncoder);
+pub struct Encoder(*mut opus::OpusEncoder);
 
 impl Encoder {
     /// `purpose` è `OPUS_APPLICATION_VOIP` per la voce, `OPUS_APPLICATION_AUDIO` per il resto.
     fn new(purpose: i32) -> Result<Self> {
+        Self::at(RATE, purpose)
+    }
+
+    /// Per le chiamate: la voce esce dal microfono a 16 kHz.
+    pub fn for_calls(rate: u32) -> Result<Self> {
+        Self::at(rate, opus::OPUS_APPLICATION_VOIP)
+    }
+
+    fn at(rate: u32, purpose: i32) -> Result<Self> {
         let mut error = 0;
         // SAFETY: parametri validi; il puntatore viene liberato una sola volta in `drop`.
-        let encoder = unsafe { opus::opus_encoder_create(RATE as i32, 1, purpose, &mut error) };
+        let encoder = unsafe { opus::opus_encoder_create(rate as i32, 1, purpose, &mut error) };
         if error != opus::OPUS_OK || encoder.is_null() {
             bail!(t!("codificatore audio non disponibile", "audio encoder not available"));
         }
         Ok(Self(encoder))
     }
 
-    fn encode(&mut self, frame: &[f32; FRAME]) -> Result<Vec<u8>> {
+    /// `frame` dura quanto un pacchetto Opus: da 2,5 a 60 ms.
+    pub fn encode(&mut self, frame: &[f32]) -> Result<Vec<u8>> {
         let mut packet = vec![0; 1500];
-        // SAFETY: `frame` contiene FRAME campioni mono e `packet` ha la lunghezza dichiarata.
+        // SAFETY: `frame` contiene i campioni mono dichiarati e `packet` ha la lunghezza dichiarata.
         let len = unsafe {
-            opus::opus_encode_float(self.0, frame.as_ptr(), FRAME as i32, packet.as_mut_ptr(), packet.len() as i32)
+            opus::opus_encode_float(self.0, frame.as_ptr(), frame.len() as i32, packet.as_mut_ptr(), packet.len() as i32)
         };
         if len < 0 {
             bail!(tf!("codifica audio non riuscita ({len})", "audio encoding failed ({len})"));
@@ -44,6 +54,9 @@ impl Encoder {
         Ok(packet)
     }
 }
+
+// SAFETY: il codificatore non è legato al filo che lo ha creato, e si usa solo con accesso esclusivo.
+unsafe impl Send for Encoder {}
 
 impl Drop for Encoder {
     fn drop(&mut self) {

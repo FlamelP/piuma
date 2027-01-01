@@ -302,6 +302,32 @@ impl Line {
         keep(c, &self.account, "group", gid, &serde_json::to_string(group).unwrap_or_default())
     }
 
+    /// Cifra un segnale di chiamata per un dispositivo del gruppo.
+    pub(super) fn seal_in_group(&self, state: &mut State, gid: &str, place: &Place, content: &str) -> Result<String> {
+        let group = state.groups.get_mut(gid).filter(|g| g.active && g.members.contains_key(&place.0) && !state.blocked.contains(&place.0)).context(super::NotYet)?;
+        let session = group.keys.pairs.get_mut(place).filter(|s| s.is_ready()).context(super::NotYet)?;
+        let body = session.encrypt_content(content, now_ms())?;
+        self.save_keys(gid, group);
+        Ok(body)
+    }
+
+    pub(super) fn open_in_group(&self, state: &mut State, gid: &str, place: &Place, body: &str) -> Result<String> {
+        let group = state.groups.get_mut(gid).filter(|g| g.active && g.members.contains_key(&place.0) && !state.blocked.contains(&place.0)).context("non è nel gruppo")?;
+        let session = group.keys.pairs.get_mut(place).filter(|s| s.is_ready()).context(super::NotYet)?;
+        let plain = session.decrypt(body)?;
+        let content = plain.content.clone().unwrap_or_else(|| plain.text.clone());
+        self.save_keys(gid, group);
+        Ok(content)
+    }
+
+    /// La sessione con quel dispositivo si è persa da una delle due parti: se ne apre un'altra, ma non di continuo.
+    pub(super) fn repair_in_group(&self, state: &mut State, gid: &str, place: &Place) {
+        let Some(group) = state.groups.get_mut(gid).filter(|g| g.active && g.members.contains_key(&place.0)) else { return };
+        if group.keys.greeted.get(place).is_none_or(|at| at.elapsed() > Duration::from_secs(3)) {
+            self.greet_member(gid, &mut group.keys, place);
+        }
+    }
+
     fn save_keys(&self, gid: &str, group: &Group) {
         match group.keys.pack() {
             Ok(packed) => self.save(|c| {
@@ -530,6 +556,8 @@ impl Line {
                     lost = true;
                     self.hub.save(account, self.hub.store.clear_chat(account, &gid, true));
                 }
+                "group.call.state" | "group.call.participant_joined" | "group.call.participant_left" => self.gathering(&mut state.calls, kind, &gid, frame, state.drained),
+                "group.call.signal" => state.calls.pass(&gid, frame),
                 "group.pairwise.received" => self.pairwise(&gid, group, frame, state.drained)?,
                 "group.message.received" => self.group_letter(&gid, group, frame, state.drained)?,
                 _ => {}

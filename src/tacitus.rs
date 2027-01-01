@@ -1,11 +1,14 @@
 //! Tacitus: chat cifrate da persona a persona, su un server scelto da chi lo usa.
 //! La cifratura è quella ufficiale di `tacitus-protocol`; qui ci sono il collegamento e la conservazione delle chiavi.
 
+mod calls;
 mod content;
 mod devices;
 mod files;
 mod groups;
 mod pairing;
+mod relay;
+mod rtc;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -426,6 +429,7 @@ async fn connect(
     let (mut sink, mut stream) = socket.split();
     let (out, mut outgoing) = mpsc::unbounded_channel::<Message>();
     let line = Arc::new(Line::new(hub, account, me, out)?);
+    let _calls = calls::Cable(line.clone());
     // Finiscono con questo collegamento: al prossimo la coda riparte da dove era rimasta.
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(async move {
@@ -461,6 +465,9 @@ async fn connect(
                 let Some(frame) = message.as_text().and_then(|t| serde_json::from_str::<Value>(t).ok()) else { continue };
                 line.take(&frame)?;
                 line.share_heard();
+                if let Some(ring) = line.take_ring() {
+                    tokio::spawn(calls::incoming(line.clone(), ring));
+                }
                 for gid in line.take_due() {
                     let line = line.clone();
                     tasks.spawn(async move { line.repay(&gid).await });
@@ -559,6 +566,7 @@ struct State {
     groups: HashMap<String, groups::Group>,
     devices: devices::Devices,
     answers: HashMap<String, oneshot::Sender<Result<Value, Denied>>>,
+    calls: calls::Board,
 }
 
 /// Un collegamento riuscito, con tutto ciò che serve a cifrare.
@@ -664,6 +672,18 @@ impl Line {
         Ok(answer.context(t!("il server non risponde", "the server isn't answering"))???)
     }
 
+    /// Due persone che si accettano: il server lo annuncia a tutte e due e non dà altra risposta.
+    async fn ask_to_meet(&self, who: &str, frame: Value) -> Result<()> {
+        let (tell, met) = oneshot::channel();
+        self.state().answers.insert(who.into(), tell);
+        let done = tokio::select! {
+            answer = self.ask(frame) => answer.map(drop),
+            _ = met => Ok(()),
+        };
+        self.state().answers.retain(|_, tell| !tell.is_closed());
+        done
+    }
+
     /// Risponde alla domanda del server, e gli dice chi si è bloccato e chi si conosce già.
     fn present(&self, challenge: &Value) -> Result<()> {
         let me = &self.me;
@@ -723,6 +743,7 @@ impl Line {
     fn welcomed(&self, frame: &Value) {
         let mut state = self.state();
         state.token = text(&frame["media_token"]);
+        state.calls.servers = relay::listed(&frame["ice_servers"]);
         // Chi è stato bloccato da un altro dispositivo lo è anche qui.
         for who in texts(&frame["blocked_ids"]) {
             if raw(&who).is_ok() && !state.blocked.contains(&who) && let Err(e) = self.shut_out(&mut state, &who, true) {
@@ -793,6 +814,9 @@ impl Line {
                 let online = contact.online;
                 self.hub.update_live(account, &who, |live| (live.online, live.contact) = (online, true));
                 self.meet(state, &who);
+                if let Some(met) = state.answers.remove(&who) {
+                    let _ = met.send(Ok(Value::Null));
+                }
             }
             "contact.state" | "contact.removed" => {
                 let active = frame["active"] == true;
@@ -836,6 +860,8 @@ impl Line {
             "handshake.received" if !state.drained => state.early.push(frame.clone()),
             "handshake.received" => self.handshake(state, frame)?,
             "message.received" => self.letter(state, frame)?,
+            "call.invited" => self.invited_to_call(state, frame)?,
+            "call.accepted" | "call.ice" | "call.media_state" | "call.ended" => state.calls.pass(&text(&frame["call_id"]), frame),
             _ => {}
         }
         Ok(())
@@ -1145,7 +1171,7 @@ impl Line {
         state.contacts.get(id).and_then(|c| c.receipt.as_ref()).map(|r| r.nickname.clone()).unwrap_or_else(|| self.hub.store.name(&self.account, id))
     }
 
-    async fn execute(&self, action: Action) {
+    async fn execute(self: &Arc<Self>, action: Action) {
         let quiet = matches!(action, Action::Read { .. } | Action::Download { auto: true, .. });
         let file = if let Action::Download { id, .. } = &action { Some(id.clone()) } else { None };
         if let Err(e) = self.act(action).await {
@@ -1161,7 +1187,7 @@ impl Line {
         self.hub.changed();
     }
 
-    async fn act(&self, action: Action) -> Result<()> {
+    async fn act(self: &Arc<Self>, action: Action) -> Result<()> {
         let (hub, store, account) = (&self.hub, &self.hub.store, self.account.as_str());
         match action {
             // Cose che riguardano solo questo computer, o che Tacitus non ha.
@@ -1260,6 +1286,18 @@ impl Line {
             Action::RemoveMember { chat, id } => self.remove_member(&chat, &id).await?,
             Action::SetAdmin { chat, id, on } => self.set_admin(&chat, &id, on).await?,
             Action::Leave { chat } => self.leave_group(&chat).await?,
+            Action::Call { chat, video, agent, .. } => self.call(&chat, video, agent).await?,
+            Action::Answer { camera, agent } => self.pick_up(camera, agent).await?,
+            Action::HangUp => self.hang_up(),
+            Action::Microphone { on } => self.mute(!on),
+            Action::Camera { on } => self.look(on).await?,
+            Action::OtherCamera => self.change_camera().await?,
+            Action::Agent { on } => {
+                if !on {
+                    crate::permission::ask(crate::devices::Kind::Microphone).await?;
+                }
+                hub.calls.hand(on);
+            }
             _ => bail!(t!("Tacitus non ha questa funzione", "Tacitus doesn't have this feature")),
         }
         Ok(())
@@ -1283,7 +1321,7 @@ impl Line {
                 store::put_chat(c, account, &who, None, now(), None)?;
                 store::put_role(c, account, &who, role::TACITUS_WAITING, "")
             })?;
-            if let Err(e) = self.ask(json!({"type": "contact.request", "tacitus_id": who, "pow_nonce": nonce})).await {
+            if let Err(e) = self.ask_to_meet(&who, json!({"type": "contact.request", "tacitus_id": who, "pow_nonce": nonce})).await {
                 self.drop_request(&who);
                 return Err(e);
             }
@@ -1300,10 +1338,12 @@ impl Line {
         if self.state().groups.contains_key(chat) {
             return self.answer_invite(chat, accept).await;
         }
-        self.ask(json!({"type": "contact.request.respond", "tacitus_id": chat, "action": if accept { "accept" } else { "decline" }})).await?;
-        if !accept {
-            self.drop_request(chat);
+        let frame = json!({"type": "contact.request.respond", "tacitus_id": chat, "action": if accept { "accept" } else { "decline" }});
+        if accept {
+            return self.ask_to_meet(chat, frame).await;
         }
+        self.ask(frame).await?;
+        self.drop_request(chat);
         Ok(())
     }
 

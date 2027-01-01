@@ -118,6 +118,10 @@ pub enum State {
 
 /// Aspetta la risposta, se è la prima volta.
 pub async fn ask(kind: Kind) -> Result<()> {
+    // Nelle prove non c'è nessuno a cui chiedere.
+    if cfg!(test) {
+        return Ok(());
+    }
     if state(kind) == State::Unknown {
         let _ = request(kind).recv().await;
     }

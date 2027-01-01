@@ -127,6 +127,7 @@ impl App {
             .frame(Frame::new().inner_margin(Margin { left: 12, right: 12, top: 6, bottom: 12 }))
             .show(ui, |ui| self.composer(ui, &chat, cover));
         self.elsewhere(ui, &chat);
+        self.join_bar(ui, &chat);
         if chat.role == crate::store::role::TELEGRAM_BOT
             && let Some(ad) = self.hub.live(&chat.account, &chat.id).ads.first()
         {
@@ -213,21 +214,34 @@ impl App {
         if icon_button(&mut tools, icon::MAGNIFYING_GLASS, t!("Cerca nella chat", "Search in chat")).clicked() {
             self.toggle_panel(Panel::Search);
         }
-        if whatsapp && !chat.is_channel() && !live.blocked {
+        let tacitus = chat.network == Network::Tacitus && matches!(chat.role, role::PLAIN | role::TACITUS_GROUP);
+        if (whatsapp || tacitus) && !chat.is_channel() && !live.blocked {
             // Un clic in più: far squillare qualcuno per sbaglio non si annulla.
             let phone = icon_button(&mut tools, icon::PHONE, t!("Chiama", "Call"));
             egui::Popup::menu(&phone).show(|ui| {
-                if chat.is_group() {
-                    ui.weak(t!("Chiamando squilla a tutto il gruppo", "Calling rings the whole group"));
+                // Su Tacitus la chiamata arriva solo a chi è collegato, e nei gruppi non squilla: si entra.
+                let note = match (tacitus, chat.is_group()) {
+                    (true, true) if live.in_call.is_empty() => t!("Non squilla: chi è in linea riceve un avviso", "It doesn't ring: people online get a notification"),
+                    (true, false) if !live.online => t!("Si può chiamare solo chi è in linea", "You can only call people who are online"),
+                    (false, true) => t!("Chiamando squilla a tutto il gruppo", "Calling rings the whole group"),
+                    _ => "",
+                };
+                if !note.is_empty() {
+                    ui.weak(note);
                 }
-                let mut choices = vec![(tf!("Chiama {}", "Call {}", chat.title), false, false), (tf!("Videochiama {}", "Video call {}", chat.title), true, false)];
-                if chat.is_group() {
+                let mut choices = if live.in_call.is_empty() {
+                    vec![(tf!("Chiama {}", "Call {}", chat.title), false, false), (tf!("Videochiama {}", "Video call {}", chat.title), true, false)]
+                } else {
+                    vec![(t!("Entra nella chiamata", "Join the call").into(), false, false), (t!("Entra con il video", "Join with video").into(), true, false)]
+                };
+                if whatsapp && chat.is_group() {
                     choices.push((t!("Chiama con un link", "Call with a link").into(), false, true));
                     choices.push((t!("Videochiama con un link", "Video call with a link").into(), true, true));
                 }
                 for (text, video, link) in choices {
                     let glyph = if link { icon::LINK } else if video { icon::VIDEO_CAMERA } else { icon::PHONE };
-                    if ui.button(format!("{glyph}  {text}")).clicked() {
+                    let reachable = whatsapp || chat.is_group() || live.online;
+                    if ui.add_enabled(reachable, egui::Button::new(format!("{glyph}  {text}"))).clicked() {
                         self.act(&chat.account, Action::Call { chat: chat.id.clone(), video, link, agent: false });
                         ui.close();
                     }
@@ -434,7 +448,7 @@ impl App {
         let Some(player) = self.player.as_ref().filter(|p| (&p.from.0, &p.from.1) != (&chat.account, &chat.id)) else { return };
         let t = Theme::of(ui);
         let (mut stop, mut back) = (false, false);
-        Frame::new().fill(t.side).corner_radius(14).inner_margin(Margin::symmetric(6, 3)).show(ui, |ui| {
+        Frame::new().fill(t.side).corner_radius(14).outer_margin(Margin::symmetric(12, 0)).inner_margin(Margin::symmetric(6, 3)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let (glyph, name) = if player.paused() { (icon::PLAY, t!("Riprendi", "Resume")) } else { (icon::PAUSE, t!("Pausa", "Pause")) };
                 if icon_button(ui, glyph, name).clicked() {
@@ -457,6 +471,37 @@ impl App {
         } else if back && let Some(row) = self.hub.store.chat(&from.0, &from.1) {
             self.open_chat(row);
             self.jump(ui.ctx(), id);
+        }
+    }
+
+    /// Nei gruppi Tacitus una chiamata non squilla: si vede che c'è, e si entra da qui.
+    fn join_bar(&mut self, ui: &mut Ui, chat: &ChatRow) {
+        let inside = self.hub.live(&chat.account, &chat.id).in_call;
+        if inside.is_empty() || self.hub.calls.current().is_some_and(|c| c.account == chat.account && c.chat == chat.id) {
+            return;
+        }
+        let t = Theme::of(ui);
+        let mine = self.hub.store.setting(&format!("me {}", chat.account)).unwrap_or_default();
+        let name = |id: &String| if *id == mine { t!("tu, da un altro dispositivo", "you, on another device").to_string() } else { self.hub.store.name(&chat.account, id) };
+        let text = match inside.as_slice() {
+            [one] => tf!("Chiamata in corso: {}", "Ongoing call: {}", name(one)),
+            [one, two] => tf!("Chiamata in corso: {} e {}", "Ongoing call: {} and {}", name(one), name(two)),
+            [one, rest @ ..] => tf!("Chiamata in corso: {} e altre {} persone", "Ongoing call: {} and {} others", name(one), rest.len()),
+            [] => return,
+        };
+        let cover = self.cover(&chat.account);
+        let mut join = false;
+        Frame::new().fill(t.side).corner_radius(14).outer_margin(Margin::symmetric(12, 0)).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon::PHONE).size(16.0).color(t.ink));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    join = super::theme::primary(ui, t!("Entra", "Join"), cover, true);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(RichText::new(text).color(t.ink)).truncate()));
+                });
+            });
+        });
+        if join {
+            self.act(&chat.account, Action::Call { chat: chat.id.clone(), video: false, link: false, agent: false });
         }
     }
 

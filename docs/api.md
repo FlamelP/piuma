@@ -1,6 +1,6 @@
 # Piuma API
 
-Other programs on your computer can read your chats, send messages, make phone calls and get a request whenever something happens. It covers every WhatsApp and Telegram account linked to Piuma.
+Other programs on your computer can read your chats, send messages, make phone calls and get a request whenever something happens. It covers every WhatsApp, Telegram and Tacitus account linked to Piuma.
 
 It's off by default. Turn it on in Settings, under "AI and programs", and copy the key from there. Piuma has to be open.
 
@@ -103,12 +103,12 @@ Errors look like `{"error": "chat not found"}`, with the matching HTTP code: 400
 
 ## Calls
 
-WhatsApp only. One call at a time.
+WhatsApp and Tacitus. One call at a time.
 
 | Call | |
 | --- | --- |
 | `GET /v1/calls` | The current call. `state` is `incoming`, `connecting`, `calling`, `ringing`, `talking` or `none` |
-| `POST /v1/calls` | Calls a chat, a person or a group. Optional: `agent`, `video`, `link` |
+| `POST /v1/calls` | Calls a chat, a person or a group. Optional: `agent`, `video`, `link` (WhatsApp groups only) |
 | `POST /v1/calls/answer` | Answers the incoming one. Optional: `agent`, `camera` |
 | `POST /v1/calls/end` | Hangs up, or declines. An agent finishes its sentence first, unless you pass `now: true` |
 | `POST /v1/calls/mute` | Turns off the microphone, or the agent's voice; `on: false` turns it back on |

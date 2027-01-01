@@ -1,6 +1,6 @@
 # API di Piuma
 
-Gli altri programmi sul tuo computer possono leggere le chat, inviare messaggi, telefonare ed essere chiamati ogni volta che succede qualcosa. Vale per tutti gli account WhatsApp e Telegram collegati a Piuma.
+Gli altri programmi sul tuo computer possono leggere le chat, inviare messaggi, telefonare ed essere chiamati ogni volta che succede qualcosa. Vale per tutti gli account WhatsApp, Telegram e Tacitus collegati a Piuma.
 
 All'inizio è spenta. Si accende nelle Impostazioni, in "AI e programmi", e da lì si copia anche la chiave. Piuma deve essere aperta.
 
@@ -103,12 +103,12 @@ Gli errori sono fatti così: `{"error": "chat non trovata"}`, con il codice HTTP
 
 ## Chiamate
 
-Solo WhatsApp. Una chiamata alla volta.
+WhatsApp e Tacitus. Una chiamata alla volta.
 
 | Chiamata | |
 | --- | --- |
 | `GET /v1/calls` | La chiamata in corso. `state` vale `incoming`, `connecting`, `calling`, `ringing`, `talking` o `none` |
-| `POST /v1/calls` | Chiama una chat, persona o gruppo. Facoltativi: `agent`, `video`, `link` |
+| `POST /v1/calls` | Chiama una chat, persona o gruppo. Facoltativi: `agent`, `video`, `link` (solo gruppi WhatsApp) |
 | `POST /v1/calls/answer` | Risponde a quella in arrivo. Facoltativi: `agent`, `camera` |
 | `POST /v1/calls/end` | Riaggancia, o rifiuta. Un agente finisce prima la frase, a meno di passare `now: true` |
 | `POST /v1/calls/mute` | Spegne il microfono, o la voce dell'agente; con `on: false` si torna a sentire |

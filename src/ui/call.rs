@@ -42,7 +42,7 @@ impl App {
         }
         let t = Theme::of(ui);
         let state = self.call_state(ui, &call);
-        let group = call.chat.ends_with("@g.us");
+        let group = self.hub.store.chat(&call.account, &call.chat).is_some_and(|c| c.is_group());
         let film = call.video && call.stage != Stage::Incoming;
         let ctx = ui.ctx().clone();
         let mut asked = (None, false);
@@ -174,7 +174,11 @@ impl App {
                 if call.agent {
                     return tf!("{time}, parla un'AI", "{time}, an AI is speaking");
                 }
-                if call.people > 1 { tf!("{time}, {} persone", "{time}, {} people", call.people) } else { time }
+                match call.people {
+                    0 => time,
+                    1 => t!("Aspetti che entri qualcuno", "Waiting for someone to join").into(),
+                    people => tf!("{time}, {people} persone", "{time}, {people} people"),
+                }
             }
             _ => t!("Mi collego", "Connecting").into(),
         }
@@ -208,8 +212,12 @@ impl App {
             } else {
                 egui::Image::new(texture).paint_at(ui, Rect::from_center_size(place.center(), size * fit));
             }
-            if group && who != OTHER {
-                let name = ui.painter().layout_no_wrap(self.hub.store.name(&call.account, who), bold_font(13.0), Color32::WHITE);
+            // Su Tacitus una persona può mostrare anche lo schermo, e ha un riquadro per dispositivo.
+            let (person, screen) = (who.split('/').next().unwrap_or(who), who.ends_with("/schermo"));
+            if group && person != OTHER || screen {
+                let name = if person == OTHER { call.name.clone() } else { self.hub.store.name(&call.account, person) };
+                let name = if screen { tf!("Schermo di {name}", "{name}'s screen") } else { name };
+                let name = ui.painter().layout_no_wrap(name, bold_font(13.0), Color32::WHITE);
                 let tag = Rect::from_min_size(pos2(place.left() + 8.0, place.bottom() - name.size().y - 16.0), name.size() + vec2(16.0, 8.0));
                 ui.painter().rect_filled(tag, 8.0, Color32::from_black_alpha(170));
                 ui.painter().galley(tag.min + vec2(8.0, 4.0), name, Color32::WHITE);
@@ -254,8 +262,8 @@ fn buttons(ui: &mut Ui, t: &Theme, call: &Call, group: bool) -> Option<Action> {
         }
         return action;
     }
-    // Una chiamata di gruppo nata a voce resta a voce: WhatsApp non la fa cambiare da qui.
-    if call.stage == Stage::Talking && (call.video || !group) {
+    // Una chiamata di gruppo nata a voce resta a voce: WhatsApp non la fa cambiare da qui. Su Tacitus invece si può.
+    if call.stage == Stage::Talking && (call.video || !group || !call.chat.ends_with("@g.us")) {
         let (glyph, name) = match (call.camera, call.asked) {
             (true, _) => (icon::VIDEO_CAMERA, t!("Spegni la fotocamera", "Turn the camera off")),
             (false, true) => (icon::VIDEO_CAMERA_SLASH, t!("Accetta il video", "Accept video")),

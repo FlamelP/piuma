@@ -27,6 +27,7 @@ Un'app leggera per macOS, Windows e Linux che tiene più account WhatsApp, Teleg
 - Dettagli dei gruppi: persone, permessi, media, community, chi ha letto (WhatsApp)
 - Ora di lettura dei tuoi messaggi e ultimo accesso, quando l’altra persona non li nasconde. WhatsApp dice l’ultimo accesso solo se anche tu ti mostri in linea mentre usi Piuma: si accende nelle impostazioni
 - Chiamate WhatsApp con cancellazione dell’eco e videochiamate sperimentali
+- Chiamate e videochiamate Tacitus, a due e di gruppo, cifrate da un capo all’altro. Se qualcuno condivide lo schermo, lo vedi
 - Microfono, altoparlanti e fotocamera a scelta, anche durante una chiamata. Senza microfono puoi comunque ascoltare. Il permesso si chiede prima della prima chiamata: sul Mac lo chiede il sistema, su Windows e Linux lo chiede Piuma. Se il sistema blocca l’accesso, Piuma dice dove sbloccarlo
 - Lettore interno per video H.264 in file MP4, MOV e M4V su Windows e Linux
 - Foto dei messaggi e del profilo da ingrandire con un clic
@@ -36,7 +37,7 @@ Un'app leggera per macOS, Windows e Linux che tiene più account WhatsApp, Teleg
 - Uno sfondo per tutte le chat, o uno diverso per ognuna
 - Trascrizione dei vocali e dettatura, fatte sul tuo computer con [Whisper](https://github.com/ggml-org/whisper.cpp)
 - Server MCP facoltativo: un'AI può leggere le chat WhatsApp e preparare bozze. Con altri tre permessi può inviare e organizzare le chat, inviare file e vocali, e telefonare parlando al posto tuo. Sono tutti spenti finché non li accendi, e non può mai eliminare, bloccare o uscire dai gruppi. Nelle Impostazioni ci sono i passaggi per Claude, Claude Code, ChatGPT, Codex, Gemini CLI, Cursor, VS Code e LM Studio; vale anche per gli altri programmi che usano server MCP locali
-- [API locale](docs/api.it.md) per i tuoi programmi: fare tutto ciò che fai tu in chat, farsi avvisare a ogni messaggio e parlare nelle chiamate WhatsApp, per esempio con una voce di ElevenLabs. La documentazione si legge anche in Piuma, o si scarica. Spenta finché non la accendi
+- [API locale](docs/api.it.md) per i tuoi programmi: fare tutto ciò che fai tu in chat, farsi avvisare a ogni messaggio e parlare nelle chiamate WhatsApp e Tacitus, per esempio con una voce di ElevenLabs. La documentazione si legge anche in Piuma, o si scarica. Spenta finché non la accendi
 - Interfaccia in italiano e inglese, chiara e scura
 
 Con account veri collegati usa all'incirca da 110 a 310 MB di memoria su macOS, misurati su un solo Mac Apple silicon. Su Windows e Linux non è stata misurata.
@@ -118,6 +119,7 @@ Altri siti vengono contattati solo per queste funzioni:
 | --- | --- |
 | Anteprima dei link che scrivi | il sito del link |
 | Anteprima dei link che ricevi | il sito del link, se dalle impostazioni non la limiti a YouTube e Vimeo. I link che sembrano personali, come conferme e inviti, non vengono mai aperti |
+| Chiamate Tacitus | il dispositivo di chi parla con te, che vede il tuo indirizzo di rete, oppure il ponte del tuo server Tacitus |
 | Ricerca di GIF | GIPHY, con la tua chiave |
 | Modello di Whisper | Hugging Face |
 | Ricerca e scaricamento degli aggiornamenti | GitHub |
@@ -132,7 +134,9 @@ Altri siti vengono contattati solo per queste funzioni:
 
 ## Cosa manca
 
-- Chiamate su Telegram e Tacitus
+- Chiamate su Telegram
+- Condividere il proprio schermo in chiamata, e spostare una chiamata Tacitus da un tuo dispositivo a un altro
+- Chiamate Tacitus sulle reti che bloccano il traffico UDP
 - Aggiungere altri dispositivi a un'identità Tacitus creata in Piuma
 - Chiamate di gruppo WhatsApp sugli account per cui WhatsApp non le ha attivate dai computer
 - Emoji personalizzate di Telegram Premium nelle reazioni: al loro posto compare ✨

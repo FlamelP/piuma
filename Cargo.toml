@@ -1,6 +1,6 @@
 [package]
 name = "piuma"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 description = "Lightweight native desktop client for multiple WhatsApp, Telegram and Tacitus accounts"
 license = "MIT"
@@ -31,7 +31,7 @@ unsafe-libopus = "0.2"
 ogg = "0.9"
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 qrcode = { version = "0.15", default-features = false }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 whatsapp-rust = { version = "0.9", features = ["voip-mlow", "voip-relay-native"] }
 async-channel = "2"
 tiny_http = { version = "0.12.0", default-features = false }
@@ -46,6 +46,11 @@ tokio-websockets = { version = "0.13", features = ["client", "rustls-webpki-root
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 aes-gcm = "0.11"
+# Le chiamate di Tacitus viaggiano in WebRTC: str0m fa i pacchetti, i collegamenti li apre Piuma.
+str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
+flate2 = "1"
+md-5 = "0.11"
+sha1 = "0.11"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

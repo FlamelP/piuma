@@ -384,16 +384,23 @@ fn call(hub: &Hub, by: By, name: &str, arguments: &Value) -> Outcome {
     let current = || hub.calls.current().ok_or_else(|| Fault(409, t!("non c'è nessuna chiamata", "there's no call").into()));
     // Un'AI non ha una voce sua: se chiama lei, parla lei.
     let agent = by == By::Ai || flag(arguments, "agent").unwrap_or(false);
+    // Come le chat, anche le chiamate di Tacitus restano chiuse alle AI.
+    if by == By::Ai && hub.calls.current().is_some_and(|c| store.accounts().is_ok_and(|all| all.iter().any(|a| a.id == c.account && a.network == Network::Tacitus))) {
+        return fault(403, t!("Le chat di Tacitus non sono aperte alle AI.", "Tacitus chats aren't open to AIs."));
+    }
     match name {
         "" => {}
         "start" => {
             let chat = place(store, arguments)?;
-            if chat.network != Network::WhatsApp {
-                return fault(409, t!("le chiamate ci sono solo su WhatsApp", "calls only work on WhatsApp"));
+            if chat.network == Network::Telegram {
+                return fault(409, t!("le chiamate ci sono solo su WhatsApp e Tacitus", "calls only work on WhatsApp and Tacitus"));
             }
             let (video, link) = (flag(arguments, "video").unwrap_or(false), flag(arguments, "link").unwrap_or(false));
             if video && agent {
                 return fault(400, t!("un agente chiama solo a voce", "an agent can only make voice calls"));
+            }
+            if link && !chat.id.ends_with("@g.us") {
+                return fault(400, t!("il link della chiamata c'è solo nei gruppi WhatsApp", "call links only exist in WhatsApp groups"));
             }
             if hub.calls.current().is_some() {
                 return fault(409, t!("C'è già una chiamata in corso", "There's already a call in progress"));

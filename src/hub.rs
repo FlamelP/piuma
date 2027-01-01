@@ -62,6 +62,8 @@ pub struct Live {
     /// Su Telegram: è tra i contatti salvati.
     pub contact: bool,
     pub group: Option<GroupInfo>,
+    /// Su Tacitus: chi è nella chiamata di gruppo in corso, me compreso.
+    pub in_call: Vec<String>,
     /// Su Tacitus: chi non ha ancora potuto leggere qualcosa che ho scritto da qui.
     pub unreached: Vec<String>,
     /// Messaggi sponsorizzati da Telegram, e quando sono stati chiesti.
@@ -291,7 +293,7 @@ impl Hub {
     /// Senza collegamento non si sa più chi è in linea.
     pub fn forget_online(&self, account: &str) {
         let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
-        live.iter_mut().filter(|((a, _), _)| a == account).for_each(|(_, l)| l.online = false);
+        live.iter_mut().filter(|((a, _), _)| a == account).for_each(|(_, l)| (l.online, l.in_call) = (false, Vec::new()));
     }
 
     /// La chat aperta, di cui interessa sapere se l'altra persona è in linea.

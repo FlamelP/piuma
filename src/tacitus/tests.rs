@@ -1,6 +1,7 @@
 use std::future::Future;
 
 use super::*;
+use crate::calls::Stage;
 use crate::store::Network;
 
 #[test]
@@ -397,6 +398,163 @@ fn gruppi() {
         people(&anna, 2).await;
         anna.act(Action::Leave { chat: gid.clone() });
         wait("gruppo chiuso", || sara.hub.live(&sara.account, &gid).group.is_none().then_some(())).await;
+    });
+}
+
+/// Un suono da mandare: due secondi di una nota sola.
+fn note(hz: f32) -> Vec<i16> {
+    (0..32_000).map(|n| ((n as f32 * hz * std::f32::consts::TAU / 16_000.0).sin() * 12_000.0) as i16).collect()
+}
+
+/// Quanto di quella nota c'è in ciò che si è sentito (Goertzel), da 0 a 1.
+fn share_of(heard: &[i16], hz: f32) -> f32 {
+    let k = 2.0 * (hz * std::f32::consts::TAU / 16_000.0).cos();
+    let (mut a, mut b, mut all) = (0.0f32, 0.0f32, 0.0f32);
+    for s in heard {
+        let s = f32::from(*s) / 32768.0;
+        (a, b) = (s + k * a - b, a);
+        all += s * s;
+    }
+    (a * a + b * b - k * a * b) / (all * heard.len() as f32 / 2.0).max(1e-6)
+}
+
+impl Someone {
+    fn stage(&self) -> Option<Stage> {
+        self.hub.calls.current().map(|c| c.stage)
+    }
+
+    async fn at(&self, stage: Option<Stage>) {
+        wait(&format!("chiamata {stage:?}"), || (self.stage() == stage).then_some(())).await;
+    }
+
+    /// Una voce che parla finché non la si è sentita.
+    async fn hears(&self, from: &Someone, hz: f32) {
+        let mut start = self.hub.calls.wire.end();
+        wait(&format!("si sente {hz}"), || {
+            if !from.hub.calls.wire.waiting() {
+                from.hub.calls.wire.say(&note(hz));
+            }
+            let (heard, end) = self.hub.calls.wire.after(start);
+            if heard.len() < 8000 {
+                return None;
+            }
+            start = end;
+            (share_of(&heard, hz) > 0.3).then_some(())
+        })
+        .await;
+    }
+
+    async fn sees(&self, who: &str) {
+        let mut last = Vec::new();
+        let found = async {
+            wait(&format!("si vede {who}"), || {
+                let images = self.hub.calls.take_pictures();
+                last = images.keys().cloned().collect();
+                images.into_iter().find(|(w, i)| w.starts_with(who) && i.is_some()).and_then(|(_, i)| i)
+            })
+            .await
+        };
+        let image = found.await;
+        let [w, h] = image.resolution();
+        let (left, right) = (image.pixels()[h / 2 * w + w / 8], image.pixels()[h / 2 * w + w * 7 / 8]);
+        assert!(left.r() > 150 && right.b() > 80 && right.r() < 90, "{left:?} {right:?}");
+    }
+
+    fn call(&self, chat: &str, video: bool) {
+        self.act(Action::Call { chat: chat.into(), video, link: false, agent: true });
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "serve un server Tacitus di prova"]
+fn chiamate_a_due() {
+    crate::camera::PRETEND.store(true, std::sync::atomic::Ordering::Relaxed);
+    play(async {
+        let (anna, luca) = (Someone::new("anna").await, Someone::new("luca").await);
+        befriend(&anna, &luca).await;
+
+        // Rifiutata.
+        anna.call(&luca.me, false);
+        luca.at(Some(Stage::Incoming)).await;
+        anna.at(Some(Stage::Ringing)).await;
+        luca.act(Action::HangUp);
+        tokio::join!(anna.at(None), luca.at(None));
+
+        // A voce, poi con il video di uno, poi di tutti e due.
+        anna.call(&luca.me, false);
+        luca.at(Some(Stage::Incoming)).await;
+        luca.act(Action::Answer { camera: false, agent: true });
+        tokio::join!(anna.at(Some(Stage::Talking)), luca.at(Some(Stage::Talking)));
+        tokio::join!(anna.hears(&luca, 440.0), luca.hears(&anna, 700.0));
+        luca.act(Action::Camera { on: true });
+        anna.sees(crate::calls::OTHER).await;
+        anna.act(Action::Camera { on: true });
+        luca.sees(crate::calls::OTHER).await;
+        luca.act(Action::Camera { on: false });
+        wait("il video di Luca si spegne", || anna.hub.calls.take_pictures().get(crate::calls::OTHER).is_some_and(Option::is_none).then_some(())).await;
+        luca.hears(&anna, 900.0).await;
+
+        // Chi è occupato non squilla.
+        let sara = Someone::new("sara").await;
+        befriend(&sara, &luca).await;
+        sara.call(&luca.me, false);
+        sara.at(Some(Stage::Ringing)).await;
+        sara.at(None).await;
+        assert_eq!(luca.stage(), Some(Stage::Talking));
+        anna.act(Action::HangUp);
+        tokio::join!(anna.at(None), luca.at(None));
+
+        // In video da subito, e chiude chi ha risposto.
+        luca.call(&anna.me, true);
+        anna.at(Some(Stage::Incoming)).await;
+        anna.act(Action::Answer { camera: true, agent: true });
+        tokio::join!(anna.sees(crate::calls::OTHER), luca.sees(crate::calls::OTHER));
+        tokio::join!(anna.hears(&luca, 500.0), luca.hears(&anna, 800.0));
+        anna.act(Action::HangUp);
+        tokio::join!(anna.at(None), luca.at(None));
+    });
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "serve un server Tacitus di prova"]
+fn chiamate_di_gruppo() {
+    crate::camera::PRETEND.store(true, std::sync::atomic::Ordering::Relaxed);
+    play(async {
+        let (anna, luca, sara) = (Someone::new("anna").await, Someone::new("luca").await, Someone::new("sara").await);
+        tokio::join!(befriend(&anna, &luca), befriend(&anna, &sara));
+        anna.act(Action::CreateGroup { name: "Gita".into(), people: vec![luca.me.clone(), sara.me.clone()] });
+        let gid = wait("gruppo", || anna.hub.store.chats(Some(&anna.account), "", store::Section::Chats, 50).unwrap().into_iter().find(|c| c.title == "Gita").map(|c| c.id)).await;
+        for one in [&luca, &sara] {
+            one.becomes(&gid, role::TACITUS_INVITE).await;
+            one.act(Action::Respond { chat: gid.clone(), accept: true });
+            one.becomes(&gid, role::TACITUS_GROUP).await;
+        }
+        let count = |one: &Someone, people: usize| {
+            let (hub, account, gid) = (one.hub.clone(), one.account.clone(), gid.clone());
+            async move { wait(&format!("{people} nella chiamata"), || (hub.live(&account, &gid).in_call.len() == people).then_some(())).await }
+        };
+        anna.call(&gid, false);
+        // Lo sa anche chi non è entrato.
+        count(&sara, 1).await;
+        luca.call(&gid, true);
+        anna.sees(&luca.me).await;
+        tokio::join!(anna.hears(&luca, 440.0), luca.hears(&anna, 700.0));
+        // Con chi entra la chiave cambia, e gli altri continuano a sentirsi.
+        sara.call(&gid, false);
+        tokio::join!(count(&anna, 3), count(&luca, 3));
+        sara.sees(&luca.me).await;
+        sara.hears(&anna, 600.0).await;
+        luca.hears(&sara, 800.0).await;
+        anna.hears(&luca, 1000.0).await;
+        anna.act(Action::HangUp);
+        tokio::join!(count(&luca, 2), count(&anna, 2), anna.at(None));
+        luca.hears(&sara, 500.0).await;
+        sara.hears(&luca, 900.0).await;
+        sara.act(Action::HangUp);
+        luca.act(Action::HangUp);
+        tokio::join!(count(&anna, 0), luca.at(None), sara.at(None));
     });
 }
 

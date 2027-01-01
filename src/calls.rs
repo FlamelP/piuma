@@ -1,4 +1,5 @@
-//! Chiamate e videochiamate di WhatsApp, a due e di gruppo: una alla volta, con microfono, altoparlante e fotocamera del Mac.
+//! Chiamate e videochiamate, a due e di gruppo: una alla volta, con microfono, altoparlante e fotocamera del Mac.
+//! Qui c'è ciò che serve a tutte, e come si chiama su WhatsApp; per Tacitus vedi `tacitus::calls`.
 //! Sul Mac l'eco si toglie con lo stesso componente usato da FaceTime; altrove con quello di WebRTC (`eco`).
 
 use std::collections::{HashMap, VecDeque};
@@ -26,12 +27,12 @@ use crate::notify;
 use crate::permission;
 use crate::wire::Wire;
 
-const RATE: u32 = 16_000;
+pub const RATE: u32 = 16_000;
 /// WhatsApp vuole blocchi da 60 millesimi di secondo esatti.
 const FRAME: usize = 960;
 /// Oltre questo ritardo è meglio saltare un pezzo che sentirsi in differita.
 const LATE: usize = RATE as usize * 2 / 5;
-const UNANSWERED: Duration = Duration::from_secs(60);
+pub const UNANSWERED: Duration = Duration::from_secs(60);
 /// Le immagini della propria fotocamera e, nelle chiamate a due, quelle dell'altra persona.
 pub const ME: &str = "io";
 pub const OTHER: &str = "altro";
@@ -200,6 +201,19 @@ impl Calls {
         ours
     }
 
+    /// Il servizio ha preso in carico la chiamata, con questo numero.
+    pub fn place(&self, number: u64, id: &str) {
+        self.change(number, |c| c.id = id.into());
+    }
+
+    /// Da qui la chiamata sente quando cambiano i dispositivi.
+    pub fn tie(&self, number: u64, sound: &Sound) {
+        let mut line = self.line();
+        if line.call.as_ref().is_some_and(|c| c.number == number) {
+            line.tune = Some(sound.tune.clone());
+        }
+    }
+
     /// Finita da fuori: ha risposto un altro dispositivo, o chi chiamava ha riagganciato.
     fn close_id(&self, account: &str, id: &str) -> Option<Call> {
         let mut line = self.line();
@@ -246,12 +260,12 @@ pub fn ended_elsewhere(hub: &Hub, account: &str, id: &str) {
     }
 }
 
-fn title(hub: &Hub, account: &str, chat: &str) -> String {
+pub fn title(hub: &Hub, account: &str, chat: &str) -> String {
     hub.store.chat(account, chat).map_or_else(|| hub.store.name(account, chat), |c| c.title)
 }
 
 /// Suona finché non si risponde.
-fn ring(hub: Arc<Hub>, number: u64) {
+pub fn ring(hub: Arc<Hub>, number: u64) {
     std::thread::spawn(move || {
         let start = Instant::now();
         let waiting = || hub.calls.current().is_some_and(|c| c.number == number && c.stage == Stage::Incoming);
@@ -272,7 +286,7 @@ fn ring(hub: Arc<Hub>, number: u64) {
 }
 
 /// Accende la fotocamera e ne mostra l'immagine anche qui.
-async fn film(hub: &Arc<Hub>, number: u64, frames: async_channel::Sender<Vec<u8>>) -> Result<Camera> {
+pub async fn film(hub: &Arc<Hub>, number: u64, frames: async_channel::Sender<Vec<u8>>) -> Result<Camera> {
     let shared = hub.clone();
     let camera = Camera::open(frames, move |image| {
         shared.calls.show(number, ME, Some(image));
@@ -285,26 +299,51 @@ async fn film(hub: &Arc<Hub>, number: u64, frames: async_channel::Sender<Vec<u8>
 
 /// Dove arriva il video degli altri: ogni persona ha il suo lettore.
 fn screen(hub: &Arc<Hub>, account: &str, number: u64) -> async_channel::Sender<VideoFrame> {
-    let (sink, frames) = async_channel::bounded::<VideoFrame>(64);
-    let (hub, account) = (hub.clone(), account.to_string());
+    let (shared, known, account) = (hub.clone(), hub.clone(), account.to_string());
+    show_all(
+        hub,
+        number,
+        move |frame: VideoFrame| (frame.sender.as_ref().map_or_else(|| OTHER.to_string(), |s| person(&known, &account, s)), frame.data, frame.orientation),
+        move |_| {
+            if let Some(handle) = shared.calls.line().handle.clone() {
+                handle.request_peer_keyframe(KeyframeUrgency::Immediate);
+            }
+        },
+    )
+}
+
+/// `read` dice di chi è un fotogramma, che cosa contiene e com'è girato; senza niente dentro, il video è spento.
+/// `ask` chiede a quella persona un'immagine completa.
+pub fn show_all<F: Send + 'static>(
+    hub: &Arc<Hub>,
+    number: u64,
+    read: impl Fn(F) -> (String, Vec<u8>, u8) + Send + 'static,
+    ask: impl Fn(&str) + Send + 'static,
+) -> async_channel::Sender<F> {
+    let (sink, frames) = async_channel::bounded::<F>(64);
+    let hub = hub.clone();
     std::thread::spawn(move || {
         let mut decoders: HashMap<String, camera::Decoder> = HashMap::new();
         let mut asked: Option<Instant> = None;
         while let Ok(frame) = frames.recv_blocking() {
-            let who = frame.sender.as_ref().map_or_else(|| OTHER.to_string(), |s| person(&hub, &account, s));
+            let (who, data, turn) = read(frame);
+            if data.is_empty() {
+                decoders.remove(&who);
+                hub.calls.show(number, &who, None);
+                hub.ctx.request_repaint();
+                continue;
+            }
             let decoder = decoders.entry(who.clone()).or_insert_with(camera::Decoder::new);
-            match camera::pool(|| decoder.decode(&frame.data)) {
+            match camera::pool(|| decoder.decode(&data)) {
                 Ok(Some(image)) => {
-                    hub.calls.show(number, &who, Some(camera::upright(image, frame.orientation)));
+                    hub.calls.show(number, &who, Some(camera::upright(image, turn)));
                     hub.ctx.request_repaint();
                 }
                 Ok(None) => {}
                 // Manca l'inizio: lo si richiede, ma non a ogni fotogramma.
                 Err(_) if asked.is_none_or(|at| at.elapsed() > Duration::from_secs(1)) => {
                     asked = Some(Instant::now());
-                    if let Some(handle) = hub.calls.line().handle.clone() {
-                        handle.request_peer_keyframe(KeyframeUrgency::Immediate);
-                    }
+                    ask(&who);
                 }
                 Err(_) => {}
             }
@@ -562,7 +601,7 @@ async fn follow(hub: &Arc<Hub>, account: &str, number: u64, handle: CallHandle, 
     }
 }
 
-fn hear(readers: &mut HashMap<String, audio::Decoder>, sound: &Sound, who: String, packet: &[u8]) {
+pub fn hear(readers: &mut HashMap<String, audio::Decoder>, sound: &Sound, who: String, packet: &[u8]) {
     if !readers.contains_key(&who) {
         let Ok(new) = audio::Decoder::new() else { return };
         readers.insert(who.clone(), new);
@@ -575,7 +614,7 @@ fn hear(readers: &mut HashMap<String, audio::Decoder>, sound: &Sound, who: Strin
 }
 
 /// Spegne la fotocamera di qua e toglie la sua immagine.
-fn dark_again(hub: &Hub, number: u64) {
+pub fn dark_again(hub: &Hub, number: u64) {
     if hub.calls.change(number, |c| c.camera = false) {
         drop(hub.calls.line().camera.take());
         hub.calls.show(number, ME, None);
@@ -684,8 +723,8 @@ pub async fn mute(hub: &Arc<Hub>, on: bool) -> Result<()> {
 }
 
 /// Microfono e altoparlante, aperti finché esiste.
-struct Sound {
-    microphone: async_channel::Receiver<Vec<i16>>,
+pub struct Sound {
+    pub microphone: async_channel::Receiver<Vec<i16>>,
     speaker: async_channel::Sender<Vec<i16>>,
     /// Le voci che la libreria non mescola da sola, con il nome di chi parla.
     others: async_channel::Sender<(String, Vec<i16>)>,
@@ -694,7 +733,7 @@ struct Sound {
 }
 
 impl Sound {
-    async fn open(hub: &Arc<Hub>) -> Result<Self> {
+    pub async fn open(hub: &Arc<Hub>) -> Result<Self> {
         let (voice, microphone) = async_channel::bounded(16);
         let (speaker, heard) = async_channel::bounded(64);
         let (others, apart) = async_channel::bounded(64);

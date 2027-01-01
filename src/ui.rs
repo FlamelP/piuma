@@ -704,7 +704,7 @@ impl App {
                 self.open = None;
                 self.messages.clear();
             }
-            "tacitus-server" | "tacitus-nome" | "tacitus-collega" | "tacitus-codice" | "tacitus-tolto" | "tacitus-id" | "tacitus-richiesta" | "tacitus-attesa" | "tacitus-nuova" => {
+            "tacitus-server" | "tacitus-nome" | "tacitus-collega" | "tacitus-codice" | "tacitus-tolto" | "tacitus-id" | "tacitus-richiesta" | "tacitus-attesa" | "tacitus-nuova" | "tacitus-chiamata" => {
                 let Ok(account) = self.hub.store.add_account(Network::Tacitus) else { return };
                 let (id, who) = (account.id.clone(), "7K3QD-M2XVA-9TBRE-4HWNC-P8JZG5");
                 self.answer = if scene == "tacitus-server" { crate::tacitus::SERVER.into() } else { String::new() };
@@ -735,6 +735,18 @@ impl App {
                         crate::store::put_role(c, &id, who, crate::store::role::PLAIN, "")?;
                         crate::store::put_message(c, &id, who, &waiting, false).map(drop)
                     });
+                    if let Some(chat) = self.hub.store.chat(&id, who) {
+                        self.open_chat(chat);
+                    }
+                }
+                if scene == "tacitus-chiamata" {
+                    let _ = self.hub.store.batch(|c| {
+                        crate::store::put_chat(c, &id, who, Some("Gita di domenica"), jiff::Timestamp::now().as_second(), Some(0))?;
+                        crate::store::put_name(c, &id, "luca", "luca_neri", 2)?;
+                        crate::store::put_name(c, &id, "sara", "sara", 2)?;
+                        crate::store::put_role(c, &id, who, crate::store::role::TACITUS_GROUP, "")
+                    });
+                    self.hub.update_live(&id, who, |live| live.in_call = vec!["luca".into(), "sara".into()]);
                     if let Some(chat) = self.hub.store.chat(&id, who) {
                         self.open_chat(chat);
                     }
